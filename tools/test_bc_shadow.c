@@ -37,6 +37,10 @@ void vk_rp_forget_view(VkImageView v) { (void)v; }
 static int bc3_transcodes, bc5_transcodes;
 static VkComponentMapping last_view_swizzle;
 static VkFormat last_view_fmt;
+#ifdef __ANDROID__
+void vk_mali_rp_forget_image(VkImage img) { (void)img; }
+void vk_mali_rp_flush_clears_for(VkImage img) { (void)img; }
+#endif
 void bc1_to_astc(const uint8_t *bc1, uint8_t *astc, uint64_t n) { (void)bc1, (void)astc, (void)n; }
 void bc3_to_astc(const uint8_t *bc3, uint8_t *astc, uint64_t n) { (void)bc3, (void)astc, (void)n; bc3_transcodes++; }
 void bc5_unorm_to_astc_la(const uint8_t *bc5, uint8_t *astc, uint64_t n) { (void)bc5, (void)astc, (void)n; bc5_transcodes++; }
