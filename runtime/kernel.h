@@ -54,6 +54,9 @@ struct KThread {
     KThread *core0_next;   // a core's runnable queue (c0_m)
     int hle_depth;         // kernel.c kernel_hle_enter: host functions the game has called and not returned from
     bool turn_owed;        // ... and a wait ended inside one: its core's turn is taken back on the way out
+    int32_t host_tid;      // Linux host tid for Track 6 dynamic hot-thread affinity
+    uint64_t aff_cpu_ns;   // previous thread CPU-clock sample for hot-thread ranking
+    bool aff_promoted;     // currently pinned to PLAT_CPU_ROLE_GUEST_HOT
 #endif
 };
 
@@ -80,3 +83,6 @@ void kernel_signal(KObject *o);  // caller holds g_klock
 KEvent *kernel_create_event_pair(uint32_t *writable, uint32_t *readable);
 KThread *kernel_current_thread(void);
 uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize
+#ifdef __ANDROID__
+void kernel_affinity_tick(void);
+#endif
