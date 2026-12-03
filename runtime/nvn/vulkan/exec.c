@@ -2801,26 +2801,6 @@ static void mali_fs_meta_reset(void) {
 
 static void mali_dclear_materialize(const MaliDeferredClear *e) {
     if (!e || !e->image) return;
-    if (e->samples <= 1 && (!e->has_color || e->view_format == e->image_format)) {
-        if (in_pass) {
-            vk_end_pass();
-            st.rt_dirty = true;
-        }
-        VkCommandBuffer cb = vk_cmd();
-        if (e->has_color) {
-            VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, e->mip_level, 1, e->array_layer, 1};
-            vkCmdClearColorImage(cb, e->image, VK_IMAGE_LAYOUT_GENERAL, &e->color, 1, &rg);
-            return;
-        }
-        VkImageSubresourceRange rg = {(e->has_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
-                                          (e->has_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u),
-                                      e->mip_level, 1, e->array_layer, 1};
-        if (rg.aspectMask) {
-            VkClearDepthStencilValue ds = {e->depth_val, e->stencil_val};
-            vkCmdClearDepthStencilImage(cb, e->image, VK_IMAGE_LAYOUT_GENERAL, &ds, 1, &rg);
-        }
-        return;
-    }
     VkImageAspectFlags aspect = e->has_color ? VK_IMAGE_ASPECT_COLOR_BIT : e->image_aspect;
     VkFormat vfmt = e->has_color ? e->view_format : e->image_format;
     VkImageView v = vk_create_temp_view(e->image, vfmt, e->mip_level, e->array_layer, aspect);
