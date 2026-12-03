@@ -6907,6 +6907,12 @@ bool vk_heap_place(uint64_t size) {
         }
     }
     uint64_t align = g_vk.placed_align > 65536 ? g_vk.placed_align : 65536;
+    const char *hp_env = getenv("LARECOMP_HUGEPAGES");
+    bool want_huge = (!hp_env || !*hp_env || atoi(hp_env) != 0);
+    if (want_huge && !(HEAP_BASE & 0x1FFFFFull)) {
+        uint64_t size_2m = (size + 0x1FFFFFull) & ~0x1FFFFFull;
+        if (size_2m >= size && size_2m <= HEAP_MAX) size = size_2m;
+    }
     size = (size + align - 1) & ~(align - 1);
     if ((HEAP_BASE & (align - 1)) || size > HEAP_MAX) {
         LOG("[vk] heap placement: %llx / %llu MB doesn't fit (alignment %llu)\n", (unsigned long long)HEAP_BASE,
@@ -7011,6 +7017,16 @@ bool vk_heap_place(uint64_t size) {
         (unsigned long long)(size >> 20), !memfd ? "placed" : ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ? "a dma-buf mapped" : "an exported file mapped", (unsigned long long)HEAP_BASE, type,
         (unsigned)mp.memoryTypes[type].propertyFlags,
         (unsigned long long)(g_vk.props.limits.maxStorageBufferRange >> 20), gwin_mode ? "; draws reach global memory through windows" : "");
+    if (want_huge) {
+        int hp_rc = -1, hp_err = ENOTSUP;
+#ifdef MADV_HUGEPAGE
+        hp_rc = madvise((void *)(uintptr_t)HEAP_BASE, (size_t)size, MADV_HUGEPAGE);
+        hp_err = hp_rc ? errno : 0;
+#endif
+        LOG("[vk] guest heap hugepage advise (%llu MB at %llx): %s (rc=%d, errno=%d)\n",
+            (unsigned long long)(size >> 20), (unsigned long long)HEAP_BASE,
+            hp_rc == 0 ? "ok" : strerror(hp_err), hp_rc, hp_err);
+    }
     return true;
 }
 #undef NOT_PLACED

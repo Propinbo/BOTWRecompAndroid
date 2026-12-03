@@ -337,6 +337,8 @@ static double g_vfr_real, g_vfr_given, g_vfr_smooth, g_vfr_last_step, g_vfr_slow
 static int g_vfr_last_target = -1, g_vfr_last_mode = -1, g_vfr_fits;
 static uint32_t g_vfr_last_iv;
 static uint64_t g_vfr_nframe;
+static uint32_t g_vfr_ratio_bits;
+static uint64_t g_vfr_addr;
 
 RT_ON_RESET(framepace_reset) {
     g_step = 1.0f;
@@ -352,9 +354,37 @@ RT_ON_RESET(framepace_reset) {
     g_vfr_fits = 0;
     g_vfr_last_iv = 0;
     g_vfr_nframe = 0;
+    __atomic_store_n(&g_vfr_ratio_bits, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vfr_addr, 0ull, __ATOMIC_RELAXED);
 }
 
 uint32_t framepace_interval(void) { return g_vfr_iv; }
+
+float framepace_vfr_ratio(void) {
+    if (!framepace_on()) return 0.0f;
+    uint32_t bits = __atomic_load_n(&g_vfr_ratio_bits, __ATOMIC_RELAXED);
+    if (!bits) return 0.0f;
+    float r = 0.0f;
+    memcpy(&r, &bits, 4);
+    return isfinite(r) && r > 0.0f ? r : 0.0f;
+}
+
+uint64_t framepace_vfr_addr(void) {
+    return __atomic_load_n(&g_vfr_addr, __ATOMIC_RELAXED);
+}
+
+uint32_t rt_effect_dt_190(uint32_t fallback_bits) {
+    static int env_on = -1;
+    if (env_on < 0) env_on = env_int("LARECOMP_EFFECT_DT", 1) != 0;
+    if (!env_on || !framepace_on()) return fallback_bits;
+    float r = framepace_vfr_ratio();
+    if (r <= 0.0f) return fallback_bits;
+    if (r < 0.25f) r = 0.25f;
+    if (r > 2.0f) r = 2.0f;
+    uint32_t bits = 0;
+    memcpy(&bits, &r, 4);
+    return bits;
+}
 
 void rt_vfr_update(uint64_t vfr) {
     extern bool g_benchmark;
@@ -471,6 +501,10 @@ void rt_vfr_update(uint64_t vfr) {
     VF(uint32_t, vfr, VFR_INTERVAL) = iv;
     VF(uint8_t, vfr, VFR_CHANGED) = g_vfr_last_iv && iv != g_vfr_last_iv;
     g_vfr_last_iv = g_vfr_iv = iv;
+    uint32_t ratio_bits = 0;
+    memcpy(&ratio_bits, &ratio, 4);
+    __atomic_store_n(&g_vfr_ratio_bits, ratio_bits, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vfr_addr, vfr, __ATOMIC_RELAXED);
     if (log_every > 0 && g_vfr_nframe++ % (uint64_t)log_every == 0)
         LOG("[framepace] target %d fps, %.2f ms since the last update (avg %.2f), ratio %.3f, interval %u, owed "
             "%.2f ms%s%s\n", framepace_target(), s * 1e3, g_vfr_smooth * 1e3, ratio, iv,

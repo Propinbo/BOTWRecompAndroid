@@ -252,6 +252,8 @@ static void log_to_logcat(void) {
 // Called by runtime/main.c before main() with GUEST_LO / GUEST_HI, while the window has no place yet (GUEST_LO = 0):
 // picks one (the lowest 4 GB-aligned free hole above 4 GB and below 2^39) and sets g_guest_lo. Called with a set
 // window (it never moves while the process lives), it claims exactly that range, as on Linux.
+static void plat_advise_hugepage(uint64_t lo, uint64_t hi, bool log_it);
+
 bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     log_to_logcat();
     if (!g_guest_lo) {
@@ -261,6 +263,7 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
             return false;
         }
         g_guest_lo = base;
+        plat_advise_hugepage(base, base + (hi - lo), true);
         const char *app = getenv("LARECOMP_APP");  // (the activity: version, versionCode, phone, Android)
         if (app && *app) fprintf(stderr, "BOTWRecompAndroid %s\n", app);
         fprintf(stderr, "[android] guest window %#llx-%#llx\n", (unsigned long long)base, (unsigned long long)(base + hi - lo));
@@ -284,6 +287,7 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == MAP_FAILED) return false;
     if (p != (void *)(uintptr_t)lo) { munmap(p, hi - lo); return false; }
+    plat_advise_hugepage(lo, hi, false);
     return true;
 }
 
@@ -300,8 +304,10 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi) {
         memset(wt_state + ((a - wt_lo) >> 12), 0, (size_t)((e - a) >> 12));
         wt_unlock();
     }
-    return mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
-                -1, 0) == (void *)(uintptr_t)lo;
+    bool ok = mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
+                   -1, 0) == (void *)(uintptr_t)lo;
+    if (ok) plat_advise_hugepage(lo, hi, false);
+    return ok;
 }
 
 void plat_commit(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
@@ -330,6 +336,50 @@ static bool wt_broken;  // (an mprotect failed - out of memory mappings: no new 
 static void wt_lock(void) { while (atomic_flag_test_and_set_explicit(&wt_spin, memory_order_acquire)) {} }
 static void wt_unlock(void) { atomic_flag_clear_explicit(&wt_spin, memory_order_release); }
 
+static bool plat_hugepages_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("LARECOMP_HUGEPAGES");
+        cached = (!e || !*e || atoi(e) != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static void plat_advise_hugepage_span(uint64_t lo, uint64_t hi, int *last_rc, int *last_err, uint64_t *advised_bytes) {
+    uint64_t a = (lo + 0x1FFFFFull) & ~0x1FFFFFull;
+    uint64_t e = hi & ~0x1FFFFFull;
+    if (e <= a) return;
+#ifdef MADV_HUGEPAGE
+    int rc = madvise((void *)(uintptr_t)a, (size_t)(e - a), MADV_HUGEPAGE);
+    int err = rc ? errno : 0;
+    *last_rc = rc;
+    *last_err = err;
+    if (rc == 0) *advised_bytes += (e - a);
+#else
+    (void)a;
+    (void)e;
+    *last_rc = -1;
+    *last_err = ENOTSUP;
+#endif
+}
+
+// Opt 2 MB-aligned anonymous guest spans into THP while excluding any write-tracked 4 KB window.
+static void plat_advise_hugepage(uint64_t lo, uint64_t hi, bool log_it) {
+    if (!plat_hugepages_enabled() || hi <= lo) return;
+    uint64_t advised = 0;
+    int rc = 0, err = 0;
+    if (wt_state && lo < wt_hi && hi > wt_lo) {
+        if (lo < wt_lo) plat_advise_hugepage_span(lo, wt_lo, &rc, &err, &advised);
+        if (hi > wt_hi) plat_advise_hugepage_span(wt_hi, hi, &rc, &err, &advised);
+    } else {
+        plat_advise_hugepage_span(lo, hi, &rc, &err, &advised);
+    }
+    if (log_it) {
+        fprintf(stderr, "[android] hugepage advise %#llx-%#llx: %llu MB (rc=%d, errno=%d)\n",
+                (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)(advised >> 20), rc, err);
+    }
+}
+
 void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
     if (wt_state || getenv("LARECOMP_NO_WRITE_TRACKING")) return;
     lo &= ~0xFFFull;
@@ -338,6 +388,9 @@ void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
     if (!s) return;
     wt_lo = lo; wt_hi = hi;
     wt_state = s;
+#ifdef MADV_NOHUGEPAGE
+    if (hi > lo) madvise((void *)(uintptr_t)lo, (size_t)(hi - lo), MADV_NOHUGEPAGE);
+#endif
     {  // (read here, not in the fault handler: getenv isn't signal-safe)
         const char *e = getenv("LARECOMP_WT_FAULT_RUN_KB");
         long kb = e ? atol(e) : 1024;

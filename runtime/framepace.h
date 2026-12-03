@@ -31,3 +31,6 @@ int rt_frame_wait(void);
 void rt_vfr_update(uint64_t vfr);
 // The game's clock's interval as the runtime last set it (1, 2, 3: its 60, 30, 20 fps ways)
 uint32_t framepace_interval(void);
+float framepace_vfr_ratio(void);
+uint64_t framepace_vfr_addr(void);
+uint32_t rt_effect_dt_190(uint32_t fallback_bits);
