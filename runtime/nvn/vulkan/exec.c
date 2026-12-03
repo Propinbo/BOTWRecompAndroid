@@ -205,7 +205,7 @@ static _Atomic uint64_t sw_submitted;
 static void *seq_waiter(void *arg) {
     (void)arg;
 #ifdef __ANDROID__
-    plat_thread_unpin();
+    if (plat_thread_unpin) plat_thread_unpin();
 #endif
     for (;;) {
         pthread_mutex_lock(&sw_m);
@@ -1686,16 +1686,16 @@ static void *worker(void *a) {
     (void)a;
 #ifdef __ANDROID__
     prctl(PR_SET_NAME, "vk-shaderc", 0, 0, 0);
-    int aff_mode = plat_cpu_affinity_mode();
-    plat_worker_thread_pin();
+    int aff_mode = plat_cpu_affinity_mode ? plat_cpu_affinity_mode() : 0;
+    if (plat_worker_thread_pin) plat_worker_thread_pin();
 #endif
     for (;;) {
         Job *j = mw_job_pop_active(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, &jobs_active);
 #ifdef __ANDROID__
-        int cur_mode = plat_cpu_affinity_mode();
+        int cur_mode = plat_cpu_affinity_mode ? plat_cpu_affinity_mode() : 0;
         if (cur_mode != aff_mode) {
             aff_mode = cur_mode;
-            plat_worker_thread_pin();
+            if (plat_worker_thread_pin) plat_worker_thread_pin();
         }
 #endif
         j->fn(j->arg);
@@ -1726,16 +1726,16 @@ static void *translator(void *a) {
     (void)a;
 #ifdef __ANDROID__
     prctl(PR_SET_NAME, "vk-xlat", 0, 0, 0);
-    int aff_mode = plat_cpu_affinity_mode();
-    plat_worker_thread_pin();
+    int aff_mode = plat_cpu_affinity_mode ? plat_cpu_affinity_mode() : 0;
+    if (plat_worker_thread_pin) plat_worker_thread_pin();
 #endif
     for (;;) {
         Job *j = mw_job_pop_active(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, &tjobs_active);
 #ifdef __ANDROID__
-        int cur_mode = plat_cpu_affinity_mode();
+        int cur_mode = plat_cpu_affinity_mode ? plat_cpu_affinity_mode() : 0;
         if (cur_mode != aff_mode) {
             aff_mode = cur_mode;
-            plat_worker_thread_pin();
+            if (plat_worker_thread_pin) plat_worker_thread_pin();
         }
 #endif
         j->fn(j->arg);

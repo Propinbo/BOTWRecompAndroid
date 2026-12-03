@@ -29,6 +29,10 @@ uint64_t plat_now_ns(void) {
 void plat_commit(uint64_t a, uint64_t s) { (void)a, (void)s; }
 void plat_thread_unpin(void) {}
 void plat_guest_thread_affinity(void) {}
+int plat_cpu_affinity_mode(void) { return 0; }
+bool plat_adpf_guests_enabled(void) { return false; }
+bool plat_thread_pin_role(int32_t tid, int role) { (void)tid; (void)role; return true; }
+void plat_adpf_set_guest_tids(const int32_t *tids, int count) { (void)tids; (void)count; }
 void plat_print_backtrace(void) {}
 const char *plat_symbol(uint64_t a, uint64_t *o) { (void)a, (void)o; return NULL; }
 void rt_fatal_message(const char *fmt, ...) { (void)fmt; abort(); }

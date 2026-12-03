@@ -95,8 +95,6 @@ void widescreen_backdrop_seen(uint64_t h) { (void)h; }
 void widescreen_scene_ubo(const float *u, uint64_t s) { (void)u, (void)s; }
 float widescreen_effect_stretch(uint64_t h) { (void)h; return 1.0f; }
 bool framepace_in_menu(void) { return false; }
-bool framepace_on(void) { return true; }
-int framepace_target(void) { return 30; }
 uint64_t framepace_period_ns(void) { return 33333333ull; }
 int framepace_env_target_fps(void) { return -1; }
 bool framepace_is_between_mode(void) { return false; }
@@ -178,6 +176,10 @@ const Settings *settings_get(void) { return &g_settings; }
 int64_t plat_avail_ram_mb(void) { return 8192; }
 int64_t plat_total_ram_mb(void) { return 12288; }
 void plat_frame_work_gpu(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a, (void)b, (void)c, (void)d; }
+int plat_cpu_affinity_mode(void) { return 0; }
+bool plat_worker_thread_pin(void) { return false; }
+void plat_thread_unpin(void) {}
+void kernel_affinity_tick(void) {}
 
 static void guest_mark_dirty(const void *p, size_t size) {
     uint64_t a = (uint64_t)(uintptr_t)p;
