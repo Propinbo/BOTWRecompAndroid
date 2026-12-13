@@ -1,43 +1,39 @@
 # BOTWRecompAndroid Platform Status
 
-Last updated: `2026-11-27` (`Europe/Moscow`)
+Last updated: `2026-12-13` (`Europe/Moscow`)
 
-## Upstream & Repository Baseline
+## Upstream & Baseline
 
-- **Newest upstream release:** `mamcjr/BOTWRecompAndroid` **`v0.5.1-beta`** (`da30d45dac467ce1b7d65e034cc33560ff67ae94`, `versionCode 54`; `upstream/main`).
-- **Fork `main`:** `da30d45dac467ce1b7d65e034cc33560ff67ae94` (`main == origin/main == upstream/main`).
-- **Pre-pivot safety tags:** `backup/pre-odin3-pivot` (`208746b`), `backup/pre-odin3-pivot-mali-40fps` (`109f6d7`).
+- **Latest `upstream/main`:** `ddd35eceea43c92672aec123cc3d50f9e5464c6c` (`v0.7.1-beta`; PR wave off `d97e093` `v0.7.0-beta+1`, `0` conflicts).
+- **Root `main`:** `6096566e` (`v0.6.4-beta+38` local base); tags `backup/pre-odin3-pivot` (`208746b`), `backup/pre-odin3-pivot-mali-40fps` (`109f6d7`), `archive/20261213/pr-586-pre-v070` (`40ccf68`), `archive/20261213/s6-v071-lecture-visuals` (`0affee2`).
 
 ## Active Worktrees & Branches
 
 | Worktree | Branch | HEAD | Purpose |
 |---|---|---|---|
-| Root `.` | `main` | `da30d45` | Clean `v0.5.1-beta` baseline & `.agents/`/`.mali/` docs |
-| `.mali/worktrees/warm-cache-pipe-fastpath` | `feat/vk-warm-cache-fastpath` | `63c9e1a` | **OPEN PR #529** (rebased `da30d45`, FPS-scaled fastpath + peek) |
-| `.mali/worktrees/fix-narrow-shadow-539` | `fix/narrow-shadow-539` | `6bccdbf` | **OPEN PR #543** (rebased `da30d45`, `#539` 1.9.0 frustum fovy) |
-| `.mali/worktrees/mali-bc-astc` | `feat/mali-bc-astc` | `9a4e8a6` | **OPEN PR #579** (rebased `da30d45`, `BC3`/`BC5` -> ASTC 4x4) |
-| `.mali/worktrees/pr-mali-renderpass-opt` | `feat/mali-rp-merge-store-opt` | `40ccf68` | **OPEN PR #586** (rebased `da30d45`, `r49+` dclear + `STORE_OP_NONE`) |
-| `.mali/worktrees/pr-mali-shader-cleanup` | `feat/mali-spirv-cleanup-discard` | `53dd248` | **CLOSED PR #582** (no cold/60 FPS win on `SM-X730`; archived) |
-| `.mali/worktrees/fix-android-nintendo-gyro` | `fix/android-nintendo-gyro` | `d038d38` | **MERGED PR #545** (in `v0.5.1-beta`) |
-| `.mali/worktrees/pr-a-40fps-120hz-pacer` | `feat/android-40fps-120hz-pacer` | `0f75d15` | **Stage A `PR-A`** (`40 FPS + 120 Hz` pacer + dynamic `ADPF` + `16px`) |
-| `.mali/worktrees/pr-b-cpu-affinity` | `feat/android-cpu-affinity-worker-isolation` | `3b45216` | **Stage A `PR-B`** (Oryon `6+2` `mode=3` + Mali `4+3+1` affinity) |
-| `.mali/worktrees/odin3-stage-ab` / `odin3-stage-cd` | `feat/odin3-stage-*` | `0898253`/`6d3df97` | Odin 3 Stage A-D play-ready stack (`SM8750` defaults) |
-| `.mali/worktrees/mali-40fps-opt` | `feat/mali-40fps-opt` | `109f6d7` | Consolidated Mali 40 FPS + Track 6 source (`SM-X730` stock) |
-| Legacy dev wts (`mali-renderpass-opt`, `mali-shader-opt`, `mali-direct-heap`, `mali-cpu-thermals`, `op13-turnip-opt`, archived `11`) | Parked | `f856e65`.. | Historical dev branches |
+| Root `.` | `main` | `6096566` | `v0.6.4-beta+38` base & `.agents/`/`.mali/` docs |
+| `.mali/worktrees/s6-v071-lecture-visuals` | `feat/mali-s6-v071-lecture-visuals` | `0affee2` | **`s6-v071` Daily Driver** (`v0.7.1-beta` + Visual Pack + Lecture Auto-Suspend + `PGO`) |
+| `.mali/worktrees/s5-main-hdrfix` | `feat/mali-s5-main-hdrfix` | `6f99cf8` | Prior Stage S5 daily rollback (`Layers 1–9` + HDR10/SGSR1/SFU) |
+| `.mali/worktrees/s5-tabs11-master` | `feat/mali-s5-tabs11-master` | `6f81dfa` | Stage S5 (`v0.6.1-beta`) rollback checkpoint |
+| `.mali/worktrees/mali-release-061` | `release/mali-0.6.1-beta` | `5816f3c` | **`v0.6.1-beta-mali`** (`SM-X730`) release branch |
+| `.mali/worktrees/{s0..s4,mali-bc-astc}` | `feat/*` | `22d9d87`..`846d1ed` | Closed Stages S0–S4 (`MALI_PROGRESS.md`), prior PR branches |
+| `pr-{1..4}` / `odin3-stage-{g,local}` | `pr/*` / `odin3-*` | `24d3f75`..`3f420b7` | Stage G (`v0.5.3`), Stage H (`3f420b7`, Odin 3 Ultra), archived PRs |
+| `.mali/worktrees/pr-{586-mali-rp-opt,w1-*}` | `feat/*`,`fix/*`,`perf/*` | `5d03c0a`..`dba3c2c` | Upstream Wave (`v0.7.0-beta+1`): Phase 1 live (`#586`,`#739`–`#743`); Phase 2 local |
 
 ## Physical Devices & Backup Guards
 
 | Device | Role | GPU / Driver | Installed App & Verified Backup |
 |---|---|---|---|
-| **Odin 3 (`SM8750`)** *(USB, rooted)* | **Primary** | Adreno 830 (`Turnip Gen8 V39 Patched`) | **`odin3-stage-cd` (`6d3df97`, play-ready)**; `2026-11-27`: `26/26` saves (`0` diffs), INI active, `2686` `.spv` |
-| **Tab S11 (`SM-X730`)** | Protected Secondary | Mali-G925 (`r49p1`) | **`40fps-final`** (`109f6d7`, `98f4649c` restored); `2026-11-27`: `67/67` saves, `23903` `.spv`, `vk_pipelines` `82790ffe` |
-| **OP13 (`CPH2653`)** | Reference | Adreno 830 (`Turnip V38`) | **`v0.4.10-op13`** (`63a4195f`); `2026-11-21`: `83/84` saves, `2707` `.spv` |
+| **Odin 3 (`SM8750`)** *(USB, rooted)* | **Primary** | Adreno 830 (`Turnip-Odin3-BOTW` `ba14a35fbc`) | **`odin3-stage-h-final`** (`3f420b7`, `1b7c18216747`, `40 FPS Ultra`); `27/27` saves (`0` diffs), `10898` `.spv` |
+| **Tab S11 (`SM-X730`)** *(USB, rooted)* | Secondary | Mali-G925 (`r49p1`) | **`s6-v071`** (`0affee2`, `290ab34e3d1d`, Eco `40 FPS`, `botw_tabs11.sh`); `91/91` saves, `30971` `.spv` |
+| **OP13 (`CPH2653`)** | Reference | Adreno 830 (`Turnip V38`) | **`v0.4.10-op13`** (`63a4195f`); `2026-11-21`: `83/84` saves |
 
-Rollback APKs (`.mali/apk/`): `v0.4.12-mali`, `v0.4.11-mali`, `v0.4.10-op13`; `.mali/user-backup/2026-11-27/mali/` (`98f4649c`), Odin 3 stock (`81aaf2cf`) + `odin3-stage-cd-final-signed.apk`.
+Backups (`.mali/user-backup/`): `2026-12-13-pre-s6-deploy/mali/`, `2026-12-13/mali/`, `2026-12-10-pre-final-deploy/mali/`, `2026-11-29-pre-final-deploy/odin3/`.
 
-## Stage A-D & PR Review Progress
+## Stage H, Tab S11 & Upstream PR Progress
 
-- **Open upstream (`MERGEABLE / CLEAN` on `v0.5.1-beta`):** `#529` (`63c9e1a`), `#543` (`6bccdbf`), `#579` (`9a4e8a6`), `#586` (`40ccf68`); `#545` **MERGED**; `#582` **CLOSED** after `53dd248` `SM-X730` A/B (`cold 45.32->44.77 s`, `plat 40.32->40.08`, `zora 42.17->42.30 FPS`, `dye 67.0% >4` tonal shift).
-- **Evidence branch:** `origin/evidence/pr-reviews-2026-11-27` @ `41a4243` (`pr579/*`, `pr586/*`).
-- **Odin 3 Stage C+D (`6d3df97`):** `40.00 FPS` (`low1 39.75-39.85`), `0 >26ms`, `6.79-9.16 W`, `<=62.1 C`, `26/26` saves intact.
-- **Latest ledger (`MALI_PROGRESS.md`):** `2026-11-27` `v051-beta-pr-review-fixes`; `2026-11-26` `mali-40fps-opt`; `2026-11-25` `track5-mali-shader-cleanup-pr582`; `2026-11-24` `v0412-beta-mali-rollout`.
+- **Tab S11 `s6-v071` (`0affee2`, [REPORT.md](.mali/silicon-9400p/s6_v071_lecture_visuals/REPORT.md)):** Rebased onto `v0.7.1-beta` (`ddd35ec`) + Wave 1A + Stage H `1.9.0`; SSAO blur fix + world-3D `lod_bias=-0.585`/`AF 4x` + PQ deband (`shadow_scale=2`/`fp16_frag` opt-in OFF); `X925_SOLO` resume recovery (`0` fallbacks); lecture `botw_tabs11.sh` (`~1.67s` pause/`0` diffs, `65–76 ms` `0x80` resume); 7-scene `IRPGO` `42/42` Bionic & `12/12` Python; `180s` Eco `40.00/40.11 FPS`, `RT 15.80/13.75 ms`, `pw=220`, `91/91` saves, `30,971` `.spv`. Prior: `s5-main-hdrfix` (`6f99cf8`, [REPORT.md](.mali/silicon-9400p/s5_main_hdrfix/REPORT.md)).
+- **Upstream PRs & Odin 3:** `#529`/`#543`/`#545`/`#579` merged; **Phase 1 open on `mamcjr/BOTWRecompAndroid:main`** ([SUMMARY.md](.mali/pr-wave1/SUMMARY.md), [CODE_REVIEW.md](.mali/pr-wave1/CODE_REVIEW.md)):
+  - [#586](https://github.com/mamcjr/BOTWRecompAndroid/pull/586) (`feat/mali-rp-merge-store-opt`, rebased), [#739](https://github.com/mamcjr/BOTWRecompAndroid/pull/739) (`fix/loading-screen-aspect`), [#740](https://github.com/mamcjr/BOTWRecompAndroid/pull/740) (`fix/adreno-multiwindow-gheap-272`), [#741](https://github.com/mamcjr/BOTWRecompAndroid/pull/741) (`fix/vulkan-audit-correctness`), [#742](https://github.com/mamcjr/BOTWRecompAndroid/pull/742) (`fix/audio-sdl3-stream-recovery`), [#743](https://github.com/mamcjr/BOTWRecompAndroid/pull/743) (`perf/runtime-kernel-cmdbuf-threads`).
+  - **Phase 2 staged locally** (`perf/vk-afbc-ubwc-formats`, `perf/vk-caches-crc32c-persistence`) pending `#741` merge. Odin 3 unchanged (`3f420b7`, `1080p@40`).
+- **Latest (`MALI_PROGRESS.md`):** `sm-x730-stage-s6-v071-lecture-visuals`, `sm-x730-s5-main-hdrfix`, `sm-x730-stage-s5-tabs11-master`, `sm-x730-stage-s4-full-soc`, `sm-x730-stage-s3-armv92-pgo`.
