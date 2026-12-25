@@ -3566,9 +3566,18 @@ void audio_on_device_removed(void);
 // before the game goes on, so the time away is never one of its frames)
 static _Atomic unsigned g_background_count;
 unsigned vk_background_count(void) { return g_background_count; }
+static __attribute__((noinline)) void vk_packs_on_background(void) {
+    if (!g_vk.dev) return;
+    extern void vk_pipe_manifest_flush(void);
+    extern void vk_shader_pack_flush(void);
+    extern void vk_astc_pack_drain_and_flush(void);
+    vk_pipe_manifest_flush();
+    vk_shader_pack_flush();
+    vk_astc_pack_drain_and_flush();
+}
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) { g_background_count++; nvn_background(true); audio_on_background(true); }
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) { g_background_count++; nvn_background(true); audio_on_background(true); vk_packs_on_background(); }
     else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) { g_background_count++; nvn_background(false); audio_on_background(false); }
     return true;
 }
