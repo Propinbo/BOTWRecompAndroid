@@ -4,13 +4,18 @@
 
 #include "vk.h"
 
+#ifndef VK_BINDING_INFO_DEFINED
+#define VK_BINDING_INFO_DEFINED
 typedef struct { uint32_t set, binding; VkDescriptorType type; } VkBindingInfo;
+#endif
 
 void vk_shaders_init(void);
 void vk_shader_cache_ensure_dirs(void);
 uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords);  // malloc'd, NULL on error
 uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size_t *nwords, uint64_t *out_hash);
 uint32_t *vk_spirv_load_cached(uint64_t h, size_t *nwords);
+uint32_t *vk_spirv_apply_fp16_sidecar(uint64_t base_h, uint32_t *base_spv, size_t *nwords);
+void vk_spirv_fp16_stats(uint64_t *hits, uint64_t *rewrites, uint64_t *decorated_ids);
 VkShaderModule vk_module(const uint32_t *spv, size_t nwords);
 // Descriptor bindings declared by a SPIR-V module.
 int vk_reflect(const uint32_t *spv, size_t nwords, VkBindingInfo *out, int max);
