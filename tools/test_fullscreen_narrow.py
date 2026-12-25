@@ -30,7 +30,8 @@ PRELUDE = r'''
 #define RT_ON_RESET(name) static void name(void)
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
-enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12 };
+enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12,
+       RES_Q65 = 13, RES_Q68 = 14, RES_Q70 = 15, RES_Q85 = 16 };
 enum { OUT_AUTO = 0 };
 
 static struct { int aspect, res_mode, out_lines; bool center_world_map; int dyn_min; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false, 50};
@@ -170,12 +171,31 @@ int main(int argc, char **argv) {
     /* 16:9 baseline */
     output_scale(1920, 1080, true, 1.0, 10.0, &os);
     eqd(os.shape, 1.0); eqd(os.vw, 1920.0); eqd(os.vh, 1080.0); eqd(os.vx, 0.0); eqd(os.vy, 0.0);
-    /* 16:10 Auto (1080 lines) */
+    /* 16:10 Auto (1600 lines on high-RAM >=2560x1600 tablet, capped at 720 lines under low RAM) */
+    low_ram_flag = false;
     output_scale(2560, 1600, true, 1.0, 10.0, &os);
     eqd(os.shape, 0.9);
     eqd(os.vw, 2560.0); eqd(os.vh, 1600.0); eqd(os.vx, 0.0); eqd(os.vy, 0.0);
+    eqd(os.sy * 1080.0, 1600.0); eqd(os.sx * 1920.0, 2560.0);
     eqd(os.sx / os.sy, 0.9);
     eqd(os.scene_sx / os.scene_sy, 0.9);
+    low_ram_flag = true;
+    output_scale(2560, 1600, true, 1.0, 10.0, &os);
+    eqd(os.sy * 1080.0, 720.0);
+    low_ram_flag = false;
+    /* snap16 never overshoots output RT dimensions */
+    g_settings.res_mode = RES_Q68;
+    g_settings.out_lines = 1080;
+    output_scale(2560, 1600, true, 1.0, 10.0, &os);
+    assert(os.scene_sy * 900.0 <= os.sy * 1080.0 + 0.5);
+    assert(os.scene_sx * 1600.0 <= os.sx * 1920.0 + 0.5);
+    g_settings.res_mode = RES_Q75;
+    g_settings.out_lines = OUT_AUTO;
+    output_scale(2560, 1600, true, 1.0, 10.0, &os);
+    eqd(os.sy * 1080.0, 1600.0);
+    eqd(os.scene_sy * 900.0, 1200.0);
+    eqd(os.scene_sx * 1600.0, 1920.0);
+    g_settings.res_mode = RES_MATCH;
     /* 16:10 Match display (out_lines = 1600 -> sy * 1080 = 1600) */
     g_settings.out_lines = 1600;
     output_scale(2560, 1600, true, 1.0, 10.0, &os);
@@ -679,6 +699,7 @@ int main(int argc, char **argv) {
     assert(!widescreen_cropped());
     target.width = 1920; target.height = 1080; pass_w = 2400; pass_h = 1080; vp_sx = 1.25f; vp_sy = 1.0f; vp_ox = 0; vp_oy = 0;
     st.scissor[0][0] = 160; st.scissor[0][1] = 100; st.scissor[0][2] = 1600; st.scissor[0][3] = 880;
+    g_settings.center_world_map = false; assert(!widescreen_cropped());
     sr = run_scissor_blocks();
     assert(sr.offset.x == 200 && sr.extent.width == 2000);
     /* Center world map at 16:9 on a wide screen (#620): the present crops to the middle 16:9 part, the clips not spread */
@@ -883,9 +904,11 @@ def main():
     parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy', 'loading_yflip'])
     args = parser.parse_args()
 
+    out_scale_hdr = (ROOT / 'runtime/nvn/output_scale.h').read_text(encoding='utf-8')
+    out_scale_hdr = re.sub(r'^#(?:pragma\s+once|include\s+[<"][^>"]+[>"])\s*$', '', out_scale_hdr, flags=re.M)
     out_scale_src = (ROOT / 'runtime/nvn/output_scale.c').read_text(encoding='utf-8')
     out_scale_src = re.sub(r'^#include "[^"]+"\s*$', '', out_scale_src, flags=re.M)
-    out_scale_src = 'typedef struct { double sx, sy, scene_sx, scene_sy, shape, vx, vy, vw, vh; } OutScale;\n' + out_scale_src
+    out_scale_src = out_scale_hdr + '\n' + out_scale_src
 
     dev_src = (ROOT / 'runtime/nvn/vulkan/device.c').read_text(encoding='utf-8')
     d_start = dev_src.index('        static bool wt_init;')

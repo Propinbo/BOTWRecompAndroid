@@ -151,6 +151,10 @@ int main(void) {
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
     vk_var = vkey; vk_var.soft_linear_rep_v = 1ull;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
+    vk_var = vkey; vk_var.tex_uint = 1u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
+    vk_var = vkey; vk_var.tex_sint = 1u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
 
     vk_var = vkey; vk_var.perf = MW_PERF_IPA | MW_PERF_VSTRIM;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
@@ -193,6 +197,15 @@ int main(void) {
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
     fk_var = fkey; fk_var.soft_linear_rep_v = 2ull;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.tex_uint = 2u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.tex_sint = 2u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.emulate_linear_inputs = true;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.local_read_slot[0] = 1; fk_var.local_read_att[0] = 0;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    _Static_assert(MW_META_VERSION == 6u, "smeta schema v6 expected for ShaderKey.perf + EXT ROAA");
 
     // w == 0 && i > 4 stop + BRX in dead padding past w == 0 ignored
     uint8_t zero_pad_a[1024], zero_pad_b[1024];
@@ -405,6 +418,13 @@ int main(void) {
     assert(mw_meta_load(dir, h1a, h2a, STAGE_FRAGMENT, &got_spv, &got_vid, &got_gather) == NULL);
 
     bad_hdr.h1 = h1a;
+    bad_hdr.version = 5u;  // legacy v5 .smeta must be rejected cleanly
+    bad_hdr.payload_hash = mw_meta_payload_hash(&bad_hdr, bad_tex, 2);
+    f = fopen(path, "wb");
+    assert(f && fwrite(&bad_hdr, sizeof bad_hdr, 1, f) == 1 && fwrite(bad_tex, sizeof bad_tex, 1, f) == 1);
+    fclose(f);
+    assert(mw_meta_load(dir, h1a, h2a, STAGE_FRAGMENT, &got_spv, &got_vid, &got_gather) == NULL);
+
     bad_hdr.version = MW_META_VERSION + 1;
     bad_hdr.payload_hash = mw_meta_payload_hash(&bad_hdr, bad_tex, 2);
     f = fopen(path, "wb");

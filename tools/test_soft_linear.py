@@ -32,17 +32,20 @@ def extract(text: str, start_marker: str, end_marker: str) -> str:
 def run_wasm_c_checks():
     textures_src = (ROOT / 'runtime/nvn/vulkan/textures.c').read_text()
     exec_src = (ROOT / 'runtime/nvn/vulkan/exec.c').read_text()
+    hotpath_src = (ROOT / 'runtime/nvn/vulkan/render_hotpath.h').read_text()
 
     resolve_fn = extract(textures_src, 'static VkFormat resolve_tex_format(', '\nstatic void create_image(')
     view_fn = extract(textures_src, 'static VkFormat view_format(', '\nVkImageView vk_view(')
     is_int_fn = extract(textures_src, 'bool vk_format_is_int(', '\nstatic _Atomic int g_any_no_linear')
     any_fn = extract(textures_src, 'static _Atomic int g_any_no_linear;', '\n// A format the GPU')
+    filters_fn = extract(textures_src, 'bool vk_format_filters_linear(', '\nVkSampler vk_sampler_nearest(')
+    cand_fn = extract(hotpath_src, 'static inline uint64_t vk_soft_linear_cand_mask(', '\nenum {\n    RSCALE_CACHE_SLOTS')
     mask_fn = extract(exec_src, 'static void stage_fill_soft_linear(', '\nstatic void texture_info(')
-    tex_info_fn = extract(exec_src, 'static void texture_info(', '\nstatic bool is_ubo(')
+    tex_info_fn = extract(exec_src, 'static void texture_info(', '\nstatic VkDescriptorSet stage_set(')
     assert 'static _Atomic int g_any_no_linear;' in textures_src
     assert 'VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT' in textures_src
     assert 'if (!vk_format_is_int(f)) atomic_fetch_or_explicit(&g_any_no_linear, 3, memory_order_relaxed);' in textures_src
-    assert 'memo[ms].tfmt = tfmt;' in tex_info_fn and 'vk_sampled_format(te->tex' not in tex_info_fn
+    assert ('dst->tfmt = tfmt;' in tex_info_fn or 'memo[ms].tfmt = tfmt;' in tex_info_fn) and 'vk_sampled_format(te->tex' not in tex_info_fn
     assert 'if (sl_state == 1) { vkey = vk2; fkey = fk2; pr = sl; }' in exec_src
     assert 'if (sl_state == 1) cp = sl;' in exec_src
     assert '(!pr || atomic_load(&pr->state) == 2)' in exec_src
@@ -94,6 +97,7 @@ typedef struct {
     VkImageAspectFlags aspect;
     bool fixed_fmt;
     VkFormat view_alt;
+    uint8_t soft_linear_state;
 } TexBackend;
 
 enum {
@@ -106,9 +110,16 @@ static struct { NvnDescPool *tpool, *spool; } st;
 static bool mock_filters_linear_91 = false;
 static bool mock_bc_supported = true;
 static bool mock_any_no_linear = true;
+static int mock_format_supports_calls = 0;
 static uint64_t mock_handles[64];
 
+typedef int pthread_mutex_t;
+#define PTHREAD_MUTEX_INITIALIZER 0
+static int pthread_mutex_lock(pthread_mutex_t *m) { (void)m; return 0; }
+static int pthread_mutex_unlock(pthread_mutex_t *m) { (void)m; return 0; }
+
 static const char *getenv(const char *k) { (void)k; return 0; }
+static int atoi(const char *s) { (void)s; return 0; }
 #define LOG(...) ((void)0)
 
 static VkFmt fmt_of(uint32_t nvn_fmt) {
@@ -122,9 +133,12 @@ static VkFmt fmt_of(uint32_t nvn_fmt) {
 }
 static VkFormat vk_format(uint32_t nvn_fmt) { return fmt_of(nvn_fmt).vf; }
 static bool is_bc(VkFormat f) { return f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK; }
-static VkFormat bc_target_ex(VkFormat bc, bool allow_astc, uint32_t *bpp, uint8_t *astc_mode) {
+static bool is_eac(VkFormat f) { return f >= VK_FORMAT_EAC_R11_UNORM_BLOCK && f <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK; }
+static uint32_t bc_out_block(VkFormat bc) { return (bc == VK_FORMAT_BC4_UNORM_BLOCK || bc == VK_FORMAT_BC4_SNORM_BLOCK) ? 8u : 16u; }
+static VkFormat bc_target_ex(VkFormat bc, bool allow_astc, bool allow_eac, uint32_t *bpp, uint8_t *astc_mode) {
     (void)bc;
     (void)allow_astc;
+    (void)allow_eac;
     *bpp = 4;
     if (astc_mode) *astc_mode = VK_BC_ASTC_NONE;
     return VK_FORMAT_R8G8B8A8_UNORM;
@@ -134,14 +148,20 @@ static VkImageAspectFlags aspect_of(uint32_t f) { (void)f; return VK_IMAGE_ASPEC
 static int naliases = 0;
 static NvnTexture *alias_read(NvnTexture *t) { return t; }
 static bool format_supports(VkFormat f, VkFormatFeatureFlags want) {
+    mock_format_supports_calls++;
     if ((want & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) && f == VK_FORMAT_R16G16B16A16_UNORM)
         return mock_filters_linear_91;
     if (is_bc(f)) return mock_bc_supported;
     return true;
 }
+static bool bc_off(void) { return !mock_bc_supported; }
+''' + '\n' + is_int_fn + '\n' + '''
 #define vk_any_format_no_linear vk_any_format_no_linear_prod
 ''' + '\n' + any_fn + r'''
 #undef vk_any_format_no_linear
+#define vk_format_filters_linear vk_format_filters_linear_prod
+''' + '\n' + filters_fn + r'''
+#undef vk_format_filters_linear
 bool vk_any_format_no_linear(void) { return mock_any_no_linear; }
 bool vk_format_filters_linear(VkFormat f) {
     if (f == VK_FORMAT_R16G16B16A16_UNORM) return mock_filters_linear_91;
@@ -154,14 +174,18 @@ static uint64_t shader_texture_handle(int stage, const ShaderTexture *t_) {
     uint32_t idx = (t_->handle_offset - 0x20u) / 8u;
     return idx < 64u ? mock_handles[idx] : 0;
 }
-''' + '\n' + resolve_fn + '\n' + view_fn + '\n' + is_int_fn + '\n' + mask_fn + r'''
+''' + '\n' + resolve_fn + '\n' + view_fn + '\n' + cand_fn + '\n' + mask_fn + r'''
 
-_Static_assert(sizeof(ShaderKey) == 88, "ShaderKey must be 88 bytes with explicit padding");
-_Static_assert(offsetof(ShaderKey, pad_) == 50, "ShaderKey pad_ offset");
+_Static_assert(sizeof(ShaderKey) == 112, "ShaderKey must be 112 bytes with explicit padding");
+_Static_assert(offsetof(ShaderKey, perf) == 51, "ShaderKey perf offset");
+_Static_assert(offsetof(ShaderKey, linear_output_mask) == 52, "ShaderKey linear_output_mask offset");
 _Static_assert(offsetof(ShaderKey, soft_linear) == 56, "ShaderKey soft_linear offset");
 _Static_assert(offsetof(ShaderKey, soft_linear_mip) == 64, "ShaderKey soft_linear_mip offset");
 _Static_assert(offsetof(ShaderKey, soft_linear_rep_u) == 72, "ShaderKey soft_linear_rep_u offset");
 _Static_assert(offsetof(ShaderKey, soft_linear_rep_v) == 80, "ShaderKey soft_linear_rep_v offset");
+_Static_assert(offsetof(ShaderKey, local_read_slot) == 88, "ShaderKey local_read_slot offset");
+_Static_assert(offsetof(ShaderKey, tex_uint) == 104, "ShaderKey tex_uint offset");
+_Static_assert(offsetof(ShaderKey, tex_sint) == 108, "ShaderKey tex_sint offset");
 
 static int cases;
 #define CHECK(cond) do { cases++; if (!(cond)) return -cases; } while (0)
@@ -176,8 +200,8 @@ int check(void) {
     k1.soft_linear_rep_u = 1ULL;
     k1.soft_linear_rep_v = 1ULL;
     const uint8_t *b0 = (const uint8_t *)&k0;
-    for (int i = 0; i < 6; i++) CHECK(k0.pad_[i] == 0 && b0[50 + i] == 0);
-    CHECK(sizeof(ShaderKey) == 88);
+    CHECK(k0.perf == 0 && k0.emulate_linear_inputs == 0 && b0[offsetof(ShaderKey, perf)] == 0);
+    CHECK(sizeof(ShaderKey) == 112);
 
     // 2. vk_sampled_format: backend present vs absent, views, fixed_fmt, BC fallback
     FormatInfo bc_fi = {.bpb = 8, .bw = 4, .bh = 4};
@@ -298,21 +322,26 @@ int check(void) {
     mock_handles[33] = MKH(3, 0);
     si.ntex = 34;
 
+    uint64_t cand = vk_soft_linear_cand_mask(&si);
     ShaderKey sk = {.soft_linear = ~0ULL, .soft_linear_mip = ~0ULL, .soft_linear_rep_u = ~0ULL, .soft_linear_rep_v = ~0ULL};
     mock_any_no_linear = false;
-    stage_fill_soft_linear(1, &si, &sk);
+    stage_fill_soft_linear(1, &si, cand, &sk);
     CHECK(!sk.soft_linear && !sk.soft_linear_mip && !sk.soft_linear_rep_u && !sk.soft_linear_rep_v);
     mock_any_no_linear = true;
 
-    stage_fill_soft_linear(1, &si, &sk);
+    stage_fill_soft_linear(1, &si, cand, &sk);
     uint64_t want = (1ULL << 0) | (1ULL << 8) | (1ULL << 9) | (1ULL << 11) | (1ULL << 12) | (1ULL << 33);
     uint64_t want_mip = (1ULL << 0) | (1ULL << 9) | (1ULL << 11) | (1ULL << 12) | (1ULL << 33);
     CHECK(sk.soft_linear == want && sk.soft_linear_mip == want_mip &&
           sk.soft_linear_rep_u == ((1ULL << 11) | (1ULL << 12)) && sk.soft_linear_rep_v == (1ULL << 12));
+    CHECK(b_r8.soft_linear_state == 2 && b_int.soft_linear_state == 2 &&
+          b_f32.soft_linear_state == 1 && b_r8_mut.soft_linear_state == 0);
 
     // Adreno simulation: vk_format_filters_linear(R16G16B16A16_UNORM) == true -> slots 0, 9, 11, 12 drop out
+    // Physical-device format filter capability is immutable in production; reset per-backend lazy state when flipping mock.
+    b_r8.soft_linear_state = b_int.soft_linear_state = b_f32.soft_linear_state = b_r8_mut.soft_linear_state = 0;
     mock_filters_linear_91 = true;
-    stage_fill_soft_linear(1, &si, &sk);
+    stage_fill_soft_linear(1, &si, cand, &sk);
     CHECK(sk.soft_linear == ((1ULL << 8) | (1ULL << 33)) && sk.soft_linear_mip == (1ULL << 33) &&
           !sk.soft_linear_rep_u && !sk.soft_linear_rep_v);
 
@@ -325,6 +354,25 @@ int check(void) {
     atomic_store_explicit(&g_any_no_linear, 0, memory_order_relaxed);
     mock_filters_linear_91 = false;
     CHECK(vk_any_format_no_linear_prod() && atomic_load_explicit(&g_any_no_linear, memory_order_relaxed) == 3);
+
+    // 6. vk_format_filters_linear production lut[256] + cache[64] + g_any_no_linear sync
+    atomic_store_explicit(&g_any_no_linear, 0, memory_order_relaxed);
+    mock_format_supports_calls = 0;
+    mock_filters_linear_91 = false;
+    CHECK(!vk_format_filters_linear_prod(VK_FORMAT_R16G16B16A16_UNORM));
+    CHECK(mock_format_supports_calls == 1);
+    CHECK(atomic_load_explicit(&g_any_no_linear, memory_order_acquire) == 3);
+    // Repeated lookup hits lut[91] without calling format_supports, even if mock state flips.
+    mock_filters_linear_91 = true;
+    CHECK(!vk_format_filters_linear_prod(VK_FORMAT_R16G16B16A16_UNORM));
+    CHECK(mock_format_supports_calls == 1);
+    CHECK(vk_format_filters_linear_prod(VK_FORMAT_R8G8B8A8_UNORM));
+    CHECK(vk_format_filters_linear_prod(VK_FORMAT_R8G8B8A8_UNORM));
+    CHECK(mock_format_supports_calls == 2);
+    // Extended VkFormat >= 256 hits mutex-guarded cache[64].
+    CHECK(vk_format_filters_linear_prod((VkFormat)1000156000));
+    CHECK(vk_format_filters_linear_prod((VkFormat)1000156000));
+    CHECK(mock_format_supports_calls == 3);
 
     return cases;
 }

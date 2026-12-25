@@ -14406,7 +14406,7 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
     }
     for (int i = 0; i < pr->fi->ntex && i < 64; i++) {  // fragment textures: guest size / format, allocation, scale
         NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
-        const TexBackend *b = t ? (const TexBackend *)t->backend : NULL;
+        TexBackend *b = t ? (TexBackend *)t->backend : NULL;
         if (!t) {
             const ShaderTexture *stx = &pr->fi->tex[i];
             int slot = ((int)stx->handle_offset - 0x20) / 8;

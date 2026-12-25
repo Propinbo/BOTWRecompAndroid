@@ -35,6 +35,7 @@ typedef struct {
     _Atomic int state;
     uint32_t used_s;
     uint64_t used_seq;
+    uint64_t code[2];
 } Prog;
 
 typedef struct {
@@ -54,6 +55,7 @@ typedef struct {
     uint8_t prim_restart;
     uint32_t write_mask[8];
     PipeFx fx;
+    uint8_t rp_roaa_mode, rp_subpass;
 } PipeKey;
 
 typedef struct {
@@ -70,7 +72,7 @@ typedef struct {
 static struct {
     VkDevice dev;
     VkPhysicalDeviceProperties props;
-    bool dyn_render, eds, eds2, divisor, exec_stats, dyn_vi;
+    bool dyn_render, eds, eds2, divisor, exec_stats, dyn_vi, classic_roaa, roaa_color, vrs;
 } g_vk = {
     .props = {.vendorID = 0x13b5, .deviceID = 0xd8300010, .driverVersion = 49,
               .pipelineCacheUUID = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}},
@@ -118,6 +120,7 @@ static bool prewarm_enabled(void) {
 }
 
 static bool sync_shaders(void) { return mock_sync_shaders; }
+static bool stuck_shader(uint64_t a) { (void)a; return false; }
 bool framepace_on_title(void) { return mock_title; }
 bool framepace_in_menu(void) { return mock_menu; }
 bool framepace_in_event(void) { return mock_event; }
@@ -169,6 +172,7 @@ static void run_job(void (*fn)(void *), void *arg) {
     mock_run_job_calls++;
 }
 
+#include "nvn/vulkan/local_read.h"
 #include "nvn/vulkan/pipeline_prewarm.inc"
 
 static Prog make_prog(uint64_t id) {
