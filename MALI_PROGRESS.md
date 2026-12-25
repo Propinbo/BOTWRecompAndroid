@@ -4,6 +4,7 @@ Active indexed English engineering ledger (2026-11-25 to 2026-12-25). Query sele
 
 ## Table of Contents
 
+- [2026-12-25] sm-x730-stage-s12-texhash-smooth — SM-X730 Stage S11-B Async Chunked Texture Re-Hash, `O(1)` WT Skip & `VSTRIM` Inline `.smeta` (DONE)
 - [2026-12-25] sm-x730-stage-s11-tabs11-pacing-vrs — SM-X730 Stage S11-A Unrooted Pacing, Thermal-Aware `ADPF`, Affinity Ablation & Opt-In Static `VRS` (DONE)
 - [2026-12-25] sm-x730-stage-s10-rebase-092 — SM-X730 Stage S10 Unified `v0.9.2-beta` Rebase, Fresh 7-Scene `IRPGO` & Unrooted Deploy (DONE)
 - [2026-12-14] sm-x730-stage-s7-ultra-eco — Stage S7 Ultra (`2x` Shadows Pacer + AFBC Edge AA + Auto PW -> Pure Stock Icon-Tap Retire) (DONE)
@@ -20,6 +21,18 @@ Active indexed English engineering ledger (2026-11-25 to 2026-12-25). Query sele
 - [2026-12-04] sm-x730-stage0-telemetry-hygiene — SM-X730 Stage 0 DualBuck Telemetry, LTPO Re-Poll, Sampler Cache & Harness Fixes (COMPLETE)
 - [2026-12-03] v061-beta-mali-rollout — Consolidated `v0.6.1-beta-mali` Release Build, `21/21` Bionic, `7/7` Python & `SM-X730` Rollout (COMPLETE)
 - Historical Archive Digest (2026-10-30 to 2026-12-03)
+
+---
+
+## [2026-12-25] sm-x730-stage-s12-texhash-smooth — SM-X730 Stage S11-B Async Chunked Texture Re-Hash, `O(1)` WT Skip & `VSTRIM` Inline `.smeta` (DONE)
+
+- **Gate 1 Modular Commits & Unit Tests (`fab8e92`, `c5afdf4`, `05245ab` atop `archive/20261225/s11-tabs11-pacing-vrs` `8c28cbb`, `.mali/worktrees/s12-texhash-smooth`, `0` `su`, `0` `run-as`):**
+  - **Commit 1 (`fab8e92`, `fast_hash.h`, `tex_hash_policy.h`, `vk.h`, `textures.c`, `exec.c`):** Eliminated the phase-locked `~3.00 s` (`120`-frame, `120 % 8 == 0`) `+5.4..+6.5 ms` (max `+10.49 ms`) synchronous `57.3 MiB` texture re-hash burst on `vk-render`: pinned `tcheck_main` to `cpu0-3`, staggered per-slot periodic TTL across `[120..183]` frames, enforced strict `4 MiB` sync budget when async is active, offloaded unwritten periodic full hashes to `tcheck_main` in cancellable `1 MiB` chunks (`vk_fast_hash_words_cancellable()`, `hash_gen` race guard, `!suspect` + `full |= suspect` non-`SIGSEGV` safety, `LARECOMP_TEX_PERIODIC_ASYNC=0` rollback), and added `O(1)` `plat_wt_dirty_gen()` + `vc_epoch` skip (`vk_pages_changed_fast()`).
+  - **Commit 2 (`c5afdf4`, `shader_meta_cache.h`, `shaders.h`, `shaders.c`, `exec.c`):** Re-enabled bounded `3.0 ms/frame` inline warm-program loads under `MW_PERF_VSTRIM` via deterministic `(VS, FS)` pair keys (`mw_vstrim_pair_key()`) keeping `.smeta` v6 (`MW_META_VERSION == 6u`, `168 B` header) intact, gated strictly on both `.smeta` headers AND both `.spv` binaries existing on disk (`vk_spirv_has_cached()`, `prog_inline_warm_ready()`; cold misses punt async; `LARECOMP_VSTRIM_META=0` rollback).
+  - **Commit 3 (`05245ab`, `test_tex_hash_smooth.c`, `test_shader_meta_cache.c`, `test_rt_load_upload.c`, `test_android_runtime.ps1`):** Verified `workspace_check.py pr PASS` (`3` commits, `12` files), **`11/11` host Python PASS**, and **`53/53` unrooted Bionic C PASS** on `SM-X730` (`57.3 MiB` chunk-cancel latency `0.615 ms`, `/data/local/tmp/botwrecompandroid-tests` deleted).
+- **Gate 2 Fresh `7`-Scene `IRPGO` (`0` Warnings) & Cooled Paired Deploy ([REPORT.md](.mali/silicon-9400p/s12_texhash_smooth/REPORT.md)):**
+  - Built instrumented APK (`49f8f65d090a...`), collected `10` `.profraw` traces across `7` scenes (`3` `< 165s` unrooted batches) -> `tabs12_s12.profdata` (`1,542,952` B, `5,760` funcs, `80,272` blocks, `43.23B` counts), and built strict `ThinLTO + IRPGO` Release APK `.mali/apk/s12-texhash-smooth/BOTWRecompAndroid-s12-092-tabs11.apk` (`99,469,867` B, `SHA-256: 768702a90013...`, cert `60fa2a5f...`, **`0` PGO warnings**).
+  - Cooled 3-scene A/B (`TS=0`, `SKIN <= 33.5 °C`, `0` overrides): `kakariko-day` **`40.00 FPS` (`+0.49`), `1% 39.41` (`+3.21`), `0.1% 39.28` (`+4.06`), `GPU 23.51/24.74` (`-1.34/-1.30 ms`), `RT 17.92/20.08` (`-5.97/-5.20 ms`), `skip 67->0`, `prog 287 hits`**; `zora-plaza` **`40.00 FPS`, `GPU 22.15/23.29` (`-1.66/-2.04 ms`), `RT 16.68/18.45`, `CPU 24.0%`, `skip 45->0`, `prog 213 hits`**; `korok-plaza` **`40.00 FPS`, `1% 39.03` (`+0.31`), `0.1% 38.72` (`+1.99`), `RT 15.88/18.55`, `AP 42.5 °C` (`-2.0 °C`), `prog 232 hits`**. All `mod 120` spikes eliminated (`-4.44..-6.28 ms` off periodic peaks; `1,200/1,200` steady frames `<= 25.97 ms`), screenshots spotless, cold icon launch `629 ms` (`0` errors, `Auto PW 147 nits`, `60.1 MB` `vk_pipelines`), janitor `0` `_bench_*`, `0` SHA diffs vs `2026-12-25/tabs11` backup, `39,375` `.spv`/`.smeta` & `10` saves intact.
 
 ---
 
