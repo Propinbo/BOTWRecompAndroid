@@ -27,6 +27,7 @@
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
 #include "bc_parallel.h"
+#include "astc_pack.h"
 #include "../bc_eac.h"
 #include "bc4_decode_spv.h"
 #endif
@@ -1059,45 +1060,74 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
     VkSpan s = vk_transient(out_size, 16);
     bool measure_decode = bench_on();
     uint64_t decode_start = (decode_ns || measure_decode) ? SDL_GetTicksNS() : 0;
-    if (bpp) {
-        bc_decode(b->bc_vf, blocks, wb, hb, bsize, s.ptr, bpp);
-    } else {
-        uint64_t nblocks = (uint64_t)wb * hb;
-        int threads = bc_parallel_threads_cfg();
-        if (nblocks <= UINT32_MAX && vk_bc_parallel_should_split(b->bc_vf, wb, hb, true, threads)) {
-            BcAstcTask task = {b->bc_vf, blocks, s.ptr, dst_eac};
-            WdMark wm = vk_wd_enter(WD_R_BC_DECODE, (uint64_t)b->bc_vf);
-            vk_bc_pool_run(&g_bc_pool, bc_astc_task, &task, (uint32_t)nblocks, 256, threads);
-            vk_wd_leave(wm);
-        } else if (dst_eac) {
-            switch (b->bc_vf) {
-            case VK_FORMAT_BC4_UNORM_BLOCK: bc4_to_eac(blocks, s.ptr, nblocks, 0); break;
-            case VK_FORMAT_BC4_SNORM_BLOCK: bc4_to_eac(blocks, s.ptr, nblocks, 1); break;
-            case VK_FORMAT_BC5_UNORM_BLOCK: bc5_to_eac(blocks, s.ptr, nblocks, 0); break;
-            case VK_FORMAT_BC5_SNORM_BLOCK: bc5_to_eac(blocks, s.ptr, nblocks, 1); break;
-            default: break;
-            }
+
+    AstcPack *apk = vk_astc_pack_global();
+    bool apk_allow_low_ratio = false;
+    bool apk_eligible = apk && out_size <= ASTC_PACK_MAX_RAW &&
+                        astc_pack_format_eligible((uint32_t)b->bc_vf, (uint32_t)b->format, wb, hb,
+                                                  vk_astc_pack_bc1_large_enabled(), &apk_allow_low_ratio);
+    uint64_t apk_hi = 0, apk_lo = 0;
+    bool apk_hit = false;
+    if (apk_eligible) {
+        uint64_t in_bytes = (uint64_t)wb * (uint64_t)hb * (uint64_t)bsize;
+        uint8_t dmode = dst_eac ? 3u : b->bc_astc_mode;
+        astc_pack_make_key((uint32_t)b->bc_vf, (uint32_t)b->format, dmode, wb, hb, blocks, (size_t)in_bytes,
+                           &apk_hi, &apk_lo);
+        apk_hit = astc_pack_lookup(apk, apk_hi, apk_lo, s.ptr, (size_t)out_size);
+    }
+
+    if (!apk_hit) {
+        /* Decode into cached RAM when enqueueing to astc_pack so we never read back from the
+         * write-combined Vulkan staging ring, then stream sequentially into s.ptr and hand ownership
+         * of cached_dst directly to the async writer. */
+        uint8_t *cached_dst = (apk_eligible && astc_pack_can_enqueue(apk, (size_t)out_size))
+                                  ? (uint8_t *)malloc((size_t)out_size)
+                                  : NULL;
+        void *decode_dst = cached_dst ? (void *)cached_dst : s.ptr;
+        if (bpp) {
+            bc_decode(b->bc_vf, blocks, wb, hb, bsize, decode_dst, bpp);
         } else {
-            switch (b->bc_vf) {
-            case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK:
-                bc3_to_astc(blocks, s.ptr, nblocks);
-                break;
-            case VK_FORMAT_BC5_UNORM_BLOCK:
-                bc5_unorm_to_astc_la(blocks, s.ptr, nblocks);
-                break;
-            default:
-                bc1_to_astc(blocks, s.ptr, nblocks);
-                break;
+            uint64_t nblocks = (uint64_t)wb * hb;
+            int threads = bc_parallel_threads_cfg();
+            if (nblocks <= UINT32_MAX && vk_bc_parallel_should_split(b->bc_vf, wb, hb, true, threads)) {
+                BcAstcTask task = {b->bc_vf, blocks, decode_dst, dst_eac};
+                WdMark wm = vk_wd_enter(WD_R_BC_DECODE, (uint64_t)b->bc_vf);
+                vk_bc_pool_run(&g_bc_pool, bc_astc_task, &task, (uint32_t)nblocks, 256, threads);
+                vk_wd_leave(wm);
+            } else if (dst_eac) {
+                switch (b->bc_vf) {
+                case VK_FORMAT_BC4_UNORM_BLOCK: bc4_to_eac(blocks, decode_dst, nblocks, 0); break;
+                case VK_FORMAT_BC4_SNORM_BLOCK: bc4_to_eac(blocks, decode_dst, nblocks, 1); break;
+                case VK_FORMAT_BC5_UNORM_BLOCK: bc5_to_eac(blocks, decode_dst, nblocks, 0); break;
+                case VK_FORMAT_BC5_SNORM_BLOCK: bc5_to_eac(blocks, decode_dst, nblocks, 1); break;
+                default: break;
+                }
+            } else {
+                switch (b->bc_vf) {
+                case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK:
+                    bc3_to_astc(blocks, decode_dst, nblocks);
+                    break;
+                case VK_FORMAT_BC5_UNORM_BLOCK:
+                    bc5_unorm_to_astc_la(blocks, decode_dst, nblocks);
+                    break;
+                default:
+                    bc1_to_astc(blocks, decode_dst, nblocks);
+                    break;
+                }
+            }
+            if (dst_eac) {
+                static uint64_t next_log = 1024;
+                uint64_t n = bc_eac_fits();
+                if (n >= next_log) {
+                    next_log = n * 2;
+                    LOG("[vk] EAC palettes fitted: %llu (warm-up %llu, state %d, phase %d)\n", (unsigned long long)n,
+                        (unsigned long long)bc_eac_warm_fits(), bc_eac_warm_state(), bc_eac_warm_phase());
+                }
             }
         }
-        if (dst_eac) {
-            static uint64_t next_log = 1024;
-            uint64_t n = bc_eac_fits();
-            if (n >= next_log) {
-                next_log = n * 2;
-                LOG("[vk] EAC palettes fitted: %llu (warm-up %llu, state %d, phase %d)\n", (unsigned long long)n,
-                    (unsigned long long)bc_eac_warm_fits(), bc_eac_warm_state(), bc_eac_warm_phase());
-            }
+        if (cached_dst) {
+            memcpy(s.ptr, cached_dst, (size_t)out_size);
+            astc_pack_enqueue_owned(apk, apk_hi, apk_lo, cached_dst, (size_t)out_size, apk_allow_low_ratio);
         }
     }
     if (decode_start) {
@@ -1273,6 +1303,8 @@ void vk_textures_reset(void) {
     vk_tex_budget_reset(&tex_hash_budget);
 #ifdef __ANDROID__
     vk_bc_shadows_destroy();
+    vk_astc_pack_report("reboot");
+    vk_astc_pack_drain_and_flush();
 #endif
     LOG("[vk] reboot: %d textures released\n", n);
 }

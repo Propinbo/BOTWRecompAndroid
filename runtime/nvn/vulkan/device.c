@@ -3461,7 +3461,11 @@ static void quick_exit_handler(void) {
 #endif
         if (trace) LOG("[vk] exit: saving the pipeline cache\n");
         extern void vk_shader_pack_flush(void);
+        extern void vk_astc_pack_report(const char *where);
+        extern void vk_astc_pack_drain_and_flush(void);
         vk_shader_pack_flush();
+        vk_astc_pack_report("exit");
+        vk_astc_pack_drain_and_flush();
         vk_pipeline_cache_save();
     }
     if (trace) LOG("[vk] exit: terminating\n");
@@ -4027,8 +4031,10 @@ int ui_run(void) {
             if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) {
                 extern void vk_prewarm_flush_now(void);  // (exec.c, pipeline_prewarm.inc: the learned pipeline list, if it grew)
                 extern void vk_shader_pack_flush(void);
+                extern void vk_astc_pack_drain_and_flush(void);
                 vk_prewarm_flush_now();
                 vk_shader_pack_flush();
+                vk_astc_pack_drain_and_flush();
                 vk_pipeline_cache_save();  // (may not come back)
             }
             if (e.type == SDL_EVENT_AUDIO_DEVICE_REMOVED) audio_on_device_removed();
