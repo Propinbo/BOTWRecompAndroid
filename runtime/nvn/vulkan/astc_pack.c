@@ -304,6 +304,218 @@ static bool apk_validate_rec(const AstcPackRecHdr *rh, uint64_t expect_gen, uint
     return vk_pack_crc32c(rh, offsetof(AstcPackRecHdr, header_crc)) == rh->header_crc;
 }
 
+static uint64_t apk_compute_data_end(const AstcPack *p) {
+    uint64_t end = sizeof(AstcPackFileHdr);
+    for (uint32_t s = 0; s < p->num_segs; s++) {
+        if (!p->seg_gen[s]) continue;
+        uint64_t seg_pos = apk_align16(p->seg_write_pos[s]);
+        if (seg_pos > p->seg_bytes) seg_pos = p->seg_bytes;
+        uint64_t seg_end = apk_seg_base(p, s) + seg_pos;
+        if (seg_end > end) end = seg_end;
+    }
+    return apk_align16(end);
+}
+
+/* Caller must hold write_lock. Invalidates any persisted trailing footer before mutating segments so
+ * an ungraceful crash always falls back to the segment-header scan and never reads stale wrap-around state. */
+static void apk_invalidate_footer_locked(AstcPack *p) {
+    if (!p || !p->footer_on_disk || p->fd < 0) return;
+    static const uint8_t zeros[16] = {0};
+    (void)apk_pwrite_all(p->fd, zeros, sizeof zeros, p->footer_data_end);
+    (void)ftruncate(p->fd, (off_t)p->footer_data_end);
+    p->footer_on_disk = false;
+    atomic_store_explicit(&p->footer_dirty, true, memory_order_release);
+}
+
+/* Caller must hold write_lock. Serializes only live compacted slots matching active segment generations
+ * into a single-read trailing index footer so cold opens stay < 5 ms even at full 768 MiB. */
+static bool apk_write_footer_locked(AstcPack *p) {
+    if (!p || p->fd < 0) return false;
+    pthread_rwlock_rdlock(&p->idx_lock);
+    size_t cap = p->cap;
+    uint32_t live = 0;
+    for (size_t i = 0; i < cap; i++) {
+        const AstcPackSlot *s = &p->slots[i];
+        if (s->occupied && s->raw_size && s->seg_idx < p->num_segs &&
+            p->seg_gen[s->seg_idx] != 0 && s->gen_id == p->seg_gen[s->seg_idx]) {
+            live++;
+        }
+    }
+    AstcPackSlot *arr = live ? (AstcPackSlot *)calloc((size_t)live, sizeof *arr) : NULL;
+    if (live && !arr) {
+        pthread_rwlock_unlock(&p->idx_lock);
+        return false;
+    }
+    uint32_t n = 0;
+    for (size_t i = 0; i < cap && n < live; i++) {
+        const AstcPackSlot *s = &p->slots[i];
+        if (!s->occupied || !s->raw_size || s->seg_idx >= p->num_segs ||
+            !p->seg_gen[s->seg_idx] || s->gen_id != p->seg_gen[s->seg_idx])
+            continue;
+        arr[n] = *s;
+        arr[n].pad = 0;
+        arr[n].pad2 = 0;
+        n++;
+    }
+    pthread_rwlock_unlock(&p->idx_lock);
+
+    uint64_t data_end = apk_compute_data_end(p);
+    uint8_t sentinel[16];
+    memset(sentinel, 0, sizeof sentinel);
+    memcpy(sentinel, ASTC_PACK_TABLE_MAGIC, 7);
+
+    bool ok = apk_pwrite_all(p->fd, sentinel, sizeof sentinel, data_end);
+    uint64_t table_off = data_end + sizeof sentinel;
+    uint64_t table_bytes = (uint64_t)n * sizeof(AstcPackSlot);
+    if (ok && table_bytes) {
+        ok = apk_pwrite_all(p->fd, arr, (size_t)table_bytes, table_off);
+    }
+
+    AstcPackFooter ft;
+    memset(&ft, 0, sizeof ft);
+    memcpy(ft.magic, ASTC_PACK_FOOTER_MAGIC, 7);
+    ft.version = ASTC_PACK_VERSION;
+    ft.num_segs = p->num_segs;
+    ft.seg_bytes = p->seg_bytes;
+    ft.data_end = data_end;
+    ft.table_bytes = table_bytes;
+    ft.next_gen = p->next_gen;
+    for (uint32_t s = 0; s < ASTC_PACK_NUM_SEGS; s++) {
+        ft.seg_gen[s] = p->seg_gen[s];
+        ft.seg_write_pos[s] = p->seg_gen[s] ? p->seg_write_pos[s] : 0ull;
+    }
+    ft.entry_count = n;
+    ft.active_seg = p->active_seg;
+    ft.table_crc = table_bytes ? vk_pack_crc32c(arr, (size_t)table_bytes) : 0u;
+    ft.footer_crc = vk_pack_crc32c(&ft, offsetof(AstcPackFooter, footer_crc));
+    free(arr);
+
+    uint64_t ft_off = table_off + table_bytes;
+    if (ok) ok = apk_pwrite_all(p->fd, &ft, sizeof ft, ft_off);
+    if (ok && ftruncate(p->fd, (off_t)(ft_off + sizeof ft)) != 0) ok = false;
+    if (ok) {
+        p->footer_data_end = data_end;
+        p->footer_on_disk = true;
+        atomic_store_explicit(&p->footer_dirty, false, memory_order_release);
+    }
+    return ok;
+}
+
+static bool apk_try_load_footer(AstcPack *p, int fd, uint64_t fsz) {
+    const uint64_t min_sz = sizeof(AstcPackFileHdr) + 16ull + sizeof(AstcPackFooter);
+    if (fsz < min_sz) return false;
+
+    AstcPackFooter ft;
+    if (!apk_pread_all(fd, &ft, sizeof ft, fsz - sizeof ft)) return false;
+    if (memcmp(ft.magic, ASTC_PACK_FOOTER_MAGIC, 8) != 0 || ft.version != ASTC_PACK_VERSION) return false;
+    if (ft.num_segs != p->num_segs || ft.seg_bytes != p->seg_bytes) return false;
+    if (vk_pack_crc32c(&ft, offsetof(AstcPackFooter, footer_crc)) != ft.footer_crc) return false;
+    if (ft.data_end < sizeof(AstcPackFileHdr) || ft.entry_count > 2000000u) return false;
+    if (ft.table_bytes != (uint64_t)ft.entry_count * sizeof(AstcPackSlot)) return false;
+    if (ft.data_end + 16ull + ft.table_bytes + sizeof(AstcPackFooter) != fsz) return false;
+    if (ft.active_seg >= p->num_segs || !ft.seg_gen[ft.active_seg]) return false;
+
+    /* Validate per-segment generation headers on disk (<= 8 tiny 64 B reads) so wrap-around evictions
+     * after an ungraceful crash can never be masked by a stale EOF footer. */
+    uint64_t max_gen = 0;
+    for (uint32_t s = 0; s < p->num_segs; s++) {
+        uint64_t base = apk_seg_base(p, s);
+        if (ft.seg_gen[s] != 0) {
+            if (ft.seg_write_pos[s] < sizeof(AstcPackSegHdr) || ft.seg_write_pos[s] > p->seg_bytes) return false;
+            if (base + ft.seg_write_pos[s] > ft.data_end) return false;
+            for (uint32_t j = 0; j < s; j++) {
+                if (ft.seg_gen[j] == ft.seg_gen[s]) return false;
+            }
+            AstcPackSegHdr sh;
+            if (!apk_pread_all(fd, &sh, sizeof sh, base)) return false;
+            if (sh.magic != ASTC_PACK_SEG_MAGIC || sh.seg_idx != s || sh.gen_id != ft.seg_gen[s] ||
+                vk_pack_crc32c(&sh, offsetof(AstcPackSegHdr, header_crc)) != sh.header_crc)
+                return false;
+            if (ft.seg_gen[s] > max_gen) max_gen = ft.seg_gen[s];
+        } else {
+            if (ft.seg_write_pos[s] != 0) return false;
+            if (base + sizeof(AstcPackSegHdr) <= ft.data_end) {
+                AstcPackSegHdr sh;
+                if (!apk_pread_all(fd, &sh, sizeof sh, base)) return false;
+                if (sh.magic == ASTC_PACK_SEG_MAGIC && sh.seg_idx == s && sh.gen_id != 0 &&
+                    vk_pack_crc32c(&sh, offsetof(AstcPackSegHdr, header_crc)) == sh.header_crc)
+                    return false;
+            }
+        }
+    }
+    if (!max_gen || ft.seg_gen[ft.active_seg] != max_gen || ft.next_gen != max_gen + 1ull) return false;
+
+    /* Probe 1 record header at active_seg's cursor to detect unindexed records written before a power cut.
+     * Requires both header_crc AND rec.gen_id == ft.seg_gen[active_seg], so leftover bytes from an evicted
+     * older generation never cause false fallback scans. */
+    {
+        uint64_t abase = apk_seg_base(p, ft.active_seg);
+        uint64_t arel = apk_align16(ft.seg_write_pos[ft.active_seg]);
+        uint64_t alim = (abase + p->seg_bytes <= ft.data_end) ? p->seg_bytes
+                        : (ft.data_end > abase ? ft.data_end - abase : 0ull);
+        if (arel + sizeof(AstcPackRecHdr) <= alim) {
+            AstcPackRecHdr probe;
+            if (!apk_pread_all(fd, &probe, sizeof probe, abase + arel)) return false;
+            if (apk_validate_rec(&probe, ft.seg_gen[ft.active_seg], arel, alim)) return false;
+        }
+    }
+
+    size_t total_read = (size_t)(16ull + ft.table_bytes);
+    uint8_t *buf = (uint8_t *)malloc(total_read);
+    if (!buf) return false;
+    bool ok = apk_pread_all(fd, buf, total_read, ft.data_end) &&
+              memcmp(buf, ASTC_PACK_TABLE_MAGIC, 8) == 0;
+    const AstcPackSlot *entries = (const AstcPackSlot *)(buf + 16);
+    if (ok && ft.table_bytes) {
+        ok = vk_pack_crc32c(entries, (size_t)ft.table_bytes) == ft.table_crc;
+    }
+    if (ok && ft.entry_count) {
+        size_t need_cap = 8192u;
+        while ((size_t)ft.entry_count * 10u >= need_cap * 6u) need_cap *= 2u;
+        if (!apk_index_grow_locked(p, need_cap)) ok = false;
+    }
+    for (uint32_t i = 0; ok && i < ft.entry_count; i++) {
+        const AstcPackSlot *s = &entries[i];
+        if (!s->occupied || s->seg_idx >= p->num_segs || !ft.seg_gen[s->seg_idx] ||
+            s->gen_id != ft.seg_gen[s->seg_idx] ||
+            !s->raw_size || s->raw_size > ASTC_PACK_MAX_RAW ||
+            !s->comp_size || s->comp_size > s->raw_size) {
+            ok = false;
+            break;
+        }
+        uint64_t base = apk_seg_base(p, s->seg_idx);
+        uint64_t seg_end = base + ft.seg_write_pos[s->seg_idx];
+        uint64_t min_off = base + sizeof(AstcPackSegHdr) + sizeof(AstcPackRecHdr);
+        if (s->payload_off < min_off || s->payload_off > seg_end ||
+            (uint64_t)s->comp_size > seg_end - s->payload_off) {
+            ok = false;
+            break;
+        }
+        if (!apk_upsert_locked(p, s)) ok = false;
+    }
+    free(buf);
+
+    if (!ok) {
+        free(p->slots);
+        p->slots = NULL;
+        p->cap = 0;
+        p->count = 0;
+        return false;
+    }
+
+    for (uint32_t s = 0; s < p->num_segs; s++) {
+        p->seg_gen[s] = ft.seg_gen[s];
+        p->seg_write_pos[s] = ft.seg_write_pos[s];
+    }
+    p->active_seg = ft.active_seg;
+    p->next_gen = ft.next_gen;
+    p->footer_data_end = ft.data_end;
+    p->footer_on_disk = true;
+    p->opened_via_footer = true;
+    atomic_store_explicit(&p->footer_dirty, false, memory_order_release);
+    return true;
+}
+
 /* Reusable thread-local scratch buffers (cached RAM) so LZ4 match reads and CRC32C
  * never read back from uncached write-combined Vulkan staging rings. */
 static __thread uint8_t *tls_read_buf;
@@ -425,6 +637,9 @@ bool astc_pack_open(AstcPack *p, const char *path, uint64_t cap_bytes, bool star
         p->seg_write_pos[0] = sizeof(AstcPackSegHdr);
         p->active_seg = 0;
         p->next_gen = 2;
+        atomic_store_explicit(&p->footer_dirty, false, memory_order_release);
+    } else if (apk_try_load_footer(p, fd, fsz)) {
+        /* Fast single-read index footer succeeded; seg_gen/seg_write_pos/slots restored. */
     } else {
         uint64_t best_gen = 0;
         uint32_t best_seg = 0;
@@ -501,14 +716,16 @@ bool astc_pack_open(AstcPack *p, const char *path, uint64_t cap_bytes, bool star
             p->active_seg = best_seg;
             p->next_gen = best_gen + 1;
         }
+        atomic_store_explicit(&p->footer_dirty, p->count > 0, memory_order_release);
     }
 
     p->open_ok = true;
     if (start_async_writer) {
         if (pthread_create(&p->wr_thread, NULL, apk_writer_main, p) == 0) p->wr_started = true;
     }
-    APK_LOG("[astc-pack] opened %s in %.1f ms: entries=%zu active_seg=%u gen=%llu cap=%.0f MiB file=%.2f MiB\n",
-            path, (apk_now_ns() - t0) / 1e6, p->count, p->active_seg, (unsigned long long)(p->next_gen - 1),
+    APK_LOG("[astc-pack] opened %s in %.1f ms (%s): entries=%zu active_seg=%u gen=%llu cap=%.0f MiB file=%.2f MiB\n",
+            path, (apk_now_ns() - t0) / 1e6, p->opened_via_footer ? "footer" : "scan",
+            p->count, p->active_seg, (unsigned long long)(p->next_gen - 1),
             (p->num_segs * p->seg_bytes) / 1048576.0, fsz / 1048576.0);
     return true;
 }
@@ -524,9 +741,10 @@ bool astc_pack_flush(AstcPack *p) {
     if (!p || !p->open_ok || p->fd < 0) return false;
     astc_pack_drain(p);
     pthread_mutex_lock(&p->write_lock);
+    bool ft_ok = !atomic_load_explicit(&p->footer_dirty, memory_order_acquire) || apk_write_footer_locked(p);
     int rc = fsync(p->fd);
     pthread_mutex_unlock(&p->write_lock);
-    return rc == 0;
+    return ft_ok && rc == 0;
 }
 
 void astc_pack_close(AstcPack *p) {
@@ -547,6 +765,11 @@ void astc_pack_close(AstcPack *p) {
     }
     p->q_tail = NULL;
     if (p->fd >= 0) {
+        if (p->open_ok && atomic_load_explicit(&p->footer_dirty, memory_order_acquire)) {
+            pthread_mutex_lock(&p->write_lock);
+            apk_write_footer_locked(p);
+            pthread_mutex_unlock(&p->write_lock);
+        }
         fsync(p->fd);
         close(p->fd);
         p->fd = -1;
@@ -605,6 +828,7 @@ bool astc_pack_lookup(AstcPack *p, uint64_t key_hi, uint64_t key_lo, void *dst_o
         if (bad && bad->payload_off == copy.payload_off && bad->gen_id == copy.gen_id) {
             bad->raw_size = 0;
             if (p->count) p->count--;
+            atomic_store_explicit(&p->footer_dirty, true, memory_order_release);
         }
         pthread_rwlock_unlock(&p->idx_lock);
         return false;
@@ -687,6 +911,8 @@ bool astc_pack_store_sync(AstcPack *p, uint64_t key_hi, uint64_t key_lo, const v
         return true;
     }
 
+    apk_invalidate_footer_locked(p);
+
     uint32_t seg = p->active_seg;
     uint64_t rec_rel = apk_align16(p->seg_write_pos[seg]);
     uint64_t rec_end = apk_align16(rec_rel + sizeof(AstcPackRecHdr) + store_sz);
@@ -708,6 +934,7 @@ bool astc_pack_store_sync(AstcPack *p, uint64_t key_hi, uint64_t key_lo, const v
             p->seg_gen[next_seg] = new_gen;
             p->seg_write_pos[next_seg] = sizeof(AstcPackSegHdr);
             p->active_seg = next_seg;
+            atomic_store_explicit(&p->footer_dirty, true, memory_order_release);
         }
         pthread_rwlock_unlock(&p->seg_lock[next_seg]);
         if (!hdr_ok) {
@@ -739,6 +966,7 @@ bool astc_pack_store_sync(AstcPack *p, uint64_t key_hi, uint64_t key_lo, const v
               apk_pwrite_all(p->fd, &rh, sizeof rh, base + rec_rel);
     if (ok) {
         p->seg_write_pos[seg] = rec_end;
+        atomic_store_explicit(&p->footer_dirty, true, memory_order_release);
         AstcPackSlot slot;
         memset(&slot, 0, sizeof slot);
         slot.key_hi = key_hi;

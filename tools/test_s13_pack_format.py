@@ -39,6 +39,8 @@ def check_headers_and_guards():
     checks = [
         ("runtime/nvn/vulkan/shader_pack.h", "sizeof(ShaderPackFileHdr) == 64", "sizeof(ShaderPackRecHdr) == 48"),
         ("runtime/nvn/vulkan/astc_pack.h", "sizeof(AstcPackFileHdr) == 64", "sizeof(AstcPackRecHdr) == 56"),
+        ("runtime/nvn/vulkan/astc_pack.h", "sizeof(AstcPackSlot) == 56", "sizeof(AstcPackFooter) == 208"),
+        ("runtime/nvn/vulkan/astc_pack.h", "ASTC_PACK_FOOTER_MAGIC", "ASTC_PACK_TABLE_MAGIC"),
         ("runtime/nvn/vulkan/pipe_manifest.h", "sizeof(PipeManifestHdr) == 80", "PIPE_MANIFEST_MAX_CAP"),
         ("runtime/nvn/vulkan/romfs_precompile.h", "sizeof(PrecompileState) == 64", "PRECOMPILE_STAGE_EFFECT_SHADERS"),
         ("runtime/nvn/vulkan/watchdog.h", "WD_R_PACK_IO", "WD_R_BUILD_WAIT"),

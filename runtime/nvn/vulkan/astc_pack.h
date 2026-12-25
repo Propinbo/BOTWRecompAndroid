@@ -15,9 +15,11 @@
 extern "C" {
 #endif
 
-#define ASTC_PACK_FILE_MAGIC "BOTWAPK1"
-#define ASTC_PACK_SEG_MAGIC  0x47455341u  /* "ASEG" */
-#define ASTC_PACK_REC_MAGIC  0x43545341u  /* "ASTC" */
+#define ASTC_PACK_FILE_MAGIC   "BOTWAPK1"
+#define ASTC_PACK_TABLE_MAGIC  "APKTBL1"
+#define ASTC_PACK_FOOTER_MAGIC "APKIDX1"
+#define ASTC_PACK_SEG_MAGIC    0x47455341u  /* "ASEG" */
+#define ASTC_PACK_REC_MAGIC    0x43545341u  /* "ASTC" */
 #define ASTC_PACK_VERSION    1u
 #define ASTC_PACK_NUM_SEGS   8u
 #define ASTC_PACK_DEFAULT_MB 768u
@@ -77,7 +79,28 @@ typedef struct {
     uint8_t rec_flags;
     uint8_t occupied;
     uint8_t pad;
+    uint32_t pad2;
 } AstcPackSlot;
+_Static_assert(sizeof(AstcPackSlot) == 56, "AstcPackSlot must stay 56 bytes");
+
+typedef struct {
+    char magic[8];                              /* ASTC_PACK_FOOTER_MAGIC ("APKIDX1") */
+    uint32_t version;                           /* ASTC_PACK_VERSION */
+    uint32_t num_segs;                          /* ASTC_PACK_NUM_SEGS (8) */
+    uint64_t seg_bytes;                         /* bytes per segment */
+    uint64_t data_end;                          /* 16B-aligned end of segment data (start of 16B sentinel) */
+    uint64_t table_bytes;                       /* entry_count * sizeof(AstcPackSlot) */
+    uint64_t next_gen;                          /* next generation id (> max seg_gen) */
+    uint64_t seg_gen[ASTC_PACK_NUM_SEGS];       /* per-segment generation id (0 = unused) */
+    uint64_t seg_write_pos[ASTC_PACK_NUM_SEGS]; /* per-segment write cursor */
+    uint32_t entry_count;                       /* compacted live AstcPackSlot count */
+    uint32_t active_seg;                        /* active write segment [0..num_segs-1] */
+    uint32_t table_crc;                         /* CRC32C of slot array */
+    uint32_t flags;                             /* reserved (0) */
+    uint8_t reserved[12];
+    uint32_t footer_crc;                        /* CRC32C of bytes [0..204) */
+} AstcPackFooter;
+_Static_assert(sizeof(AstcPackFooter) == 208, "AstcPackFooter must stay 208 bytes");
 
 typedef struct {
     uint64_t hits;
@@ -148,6 +171,10 @@ typedef struct {
     _Atomic uint64_t hit_comp_bytes;
     _Atomic uint64_t store_raw_bytes;
     _Atomic uint64_t store_comp_bytes;
+    uint64_t footer_data_end;
+    bool footer_on_disk;
+    bool opened_via_footer;
+    _Atomic bool footer_dirty;
     bool open_ok;
 } AstcPack;
 
