@@ -64,13 +64,18 @@ VkG g_vk;
 // switched between a driver of their own (Settings > Video > Driver) and the system's: the other driver's file was
 // read, refused, then overwritten. "-fp0": compiled with the host's FPCR (vk_fp_host below); the old single file may hold
 // pipelines compiled with the game's flush-to-zero, so it is not read, only removed after this driver's first save.
-static char pcache_path[96];
+static char pcache_path[256];
 static const char *pcache_file(void) {
     if (!pcache_path[0]) {
-        const uint8_t *u = g_vk.props.pipelineCacheUUID;
-        snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0%s.bin",
-                 g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15],
-                 g_vk.mali_fp16_frag ? "-fp16" : "");
+        const char *env_p = getenv("LARECOMP_PCACHE_PATH");
+        if (env_p && *env_p) {
+            snprintf(pcache_path, sizeof pcache_path, "%s", env_p);
+        } else {
+            const uint8_t *u = g_vk.props.pipelineCacheUUID;
+            snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0%s.bin",
+                     g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15],
+                     g_vk.mali_fp16_frag ? "-fp16" : "");
+        }
     }
     return pcache_path;
 }
@@ -1426,7 +1431,7 @@ bool vk_pipeline_cache_save_checked(size_t *out_written) {
         mkdir("cache", 0755);
         const char *dst = PCACHE_FILE;
         uint64_t seq = atomic_fetch_add_explicit(&s_tmp_seq, 1, memory_order_relaxed);
-        char tmp[192];
+        char tmp[320];
         if (snprintf(tmp, sizeof tmp, "%s.tmp.%llu", dst, (unsigned long long)seq) < (int)sizeof tmp) {
             FILE *f = fopen(tmp, "wb");
             if (!f) {

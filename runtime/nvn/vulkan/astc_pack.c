@@ -899,7 +899,9 @@ static void vk_astc_pack_init_once(void) {
         if (v > (long)ASTC_PACK_MAX_MB) v = (long)ASTC_PACK_MAX_MB;
         mb = (uint64_t)v;
     }
-    astc_pack_open(&g_astc_pack, ASTC_PACK_DEFAULT_PATH, mb * 1024ull * 1024ull, true);
+    const char *p_env = getenv("LARECOMP_ASTC_CACHE_PATH");
+    const char *pack_path = (p_env && *p_env) ? p_env : ASTC_PACK_DEFAULT_PATH;
+    astc_pack_open(&g_astc_pack, pack_path, mb * 1024ull * 1024ull, true);
 }
 
 AstcPack *vk_astc_pack_global(void) {

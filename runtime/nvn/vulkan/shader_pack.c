@@ -680,19 +680,22 @@ static void vk_shader_pack_init_once(void) {
     if (!vk_shader_pack_enabled()) return;
     mkdir("cache", 0755);
 
+    const char *p_env = getenv("LARECOMP_SHADER_PACK_PATH");
+    const char *pack_path = (p_env && *p_env) ? p_env : SHADER_PACK_DEFAULT_PATH;
+
     struct stat pack_sb, dir_sb;
-    bool pack_exists = (stat(SHADER_PACK_DEFAULT_PATH, &pack_sb) == 0 && S_ISREG(pack_sb.st_mode) && pack_sb.st_size >= 64);
+    bool pack_exists = (stat(pack_path, &pack_sb) == 0 && S_ISREG(pack_sb.st_mode) && pack_sb.st_size >= 64);
     bool loose_exists = (stat(SHADER_PACK_LOOSE_DIR, &dir_sb) == 0 && S_ISDIR(dir_sb.st_mode));
     g_shader_pack_loose_dir_present = loose_exists;
 
     if (!pack_exists && loose_exists) {
         const char *no_imp = getenv("LARECOMP_SHADER_PACK_NO_IMPORT");
         if (!no_imp || atoi(no_imp) == 0) {
-            shader_pack_import_loose_dir(SHADER_PACK_LOOSE_DIR, SHADER_PACK_DEFAULT_PATH, NULL);
+            shader_pack_import_loose_dir(SHADER_PACK_LOOSE_DIR, pack_path, NULL);
         }
     }
 
-    if (shader_pack_open(&g_shader_pack, SHADER_PACK_DEFAULT_PATH, true)) {
+    if (shader_pack_open(&g_shader_pack, pack_path, true)) {
         const char *fb = getenv("LARECOMP_SHADER_PACK_FALLBACK");
         if (fb && *fb) g_shader_pack_fallback_mode = atoi(fb);
         else g_shader_pack_fallback_mode = 1;

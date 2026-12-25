@@ -548,6 +548,11 @@ static bool pc_force_enabled(void) {
     return e && atoi(e) != 0;
 }
 
+static const char *pc_state_path(void) {
+    const char *e = getenv("LARECOMP_PRECOMPILE_STATE_PATH");
+    return (e && *e) ? e : PRECOMPILE_STATE_PATH;
+}
+
 static uint32_t pc_batch_size(void) {
     const char *e = getenv("LARECOMP_PRECOMPILE_BATCH");
     long v = (e && *e) ? strtol(e, NULL, 10) : 64;
@@ -1293,7 +1298,7 @@ static void *precompile_coord_fn(void *arg) {
         run_shader_stage(&core_set, "Stage 1a (Core world shaders)");
         romfs_pair_set_free(&core_set);
 
-        /* ---- Stage 1b: Effect/*.sesetlist (strictly AFTER Stage 1a core packs) ---- */
+        /* ---- Stage 1b: Effect sesetlist archives (strictly AFTER Stage 1a core packs) ---- */
         if (g_pc.effects_on && list.neffects > 0 && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
             atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_EFFECT_SHADERS, memory_order_release);
             /* Stream in chunks of 96 Effect archives to keep peak RSS low. */
@@ -1341,7 +1346,7 @@ static void *precompile_coord_fn(void *arg) {
         st.shaders_done = atomic_load_explicit(&g_pc.shaders_done, memory_order_relaxed);
         st.pipelines_done = atomic_load_explicit(&g_pc.pipes_done, memory_order_relaxed);
         mkdir("cache", 0755);
-        precompile_state_save(PRECOMPILE_STATE_PATH, &st);
+        precompile_state_save(pc_state_path(), &st);
         PC_LOG("[precompile] COMPLETE in %.2f s: shaders=%u/%u (cached=%u), pipes=%u/%u, peak_rss=%u MiB\n",
                (pc_now_ns() - g_pc.start_ns) / 1e9,
                st.shaders_done, atomic_load_explicit(&g_pc.shaders_total, memory_order_relaxed),
@@ -1382,7 +1387,7 @@ bool vk_precompile_begin(const char *root) {
     bool pack_populated = (spv_n > 0 && smeta_n > 0);
 
     PrecompileState saved;
-    bool have_state = precompile_state_load(PRECOMPILE_STATE_PATH, &saved);
+    bool have_state = precompile_state_load(pc_state_path(), &saved);
     bool shaders_up_to_date = have_state && saved.romfs_fp == romfs_fp && pack_populated;
 
     bool need_shaders = force || !shaders_up_to_date;
@@ -1405,7 +1410,7 @@ bool vk_precompile_begin(const char *root) {
         st.shaders_done = saved.shaders_done;
         st.pipelines_done = saved.pipelines_done;
         mkdir("cache", 0755);
-        precompile_state_save(PRECOMPILE_STATE_PATH, &st);
+        precompile_state_save(pc_state_path(), &st);
         double ms = (pc_now_ns() - t0) / 1e6;
         PC_LOG("[precompile] fast-skip in %.2f ms (shaders current, 0 pending pipes)\n", ms);
         pthread_mutex_unlock(&g_pc.lock);

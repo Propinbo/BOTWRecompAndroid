@@ -350,7 +350,9 @@ bool vk_pipe_manifest_init(const PipeManifestEnv *env) {
         pipe_manifest_close(&g_pipe_manifest);
     }
     mkdir("cache", 0755);
-    bool ok = pipe_manifest_open(&g_pipe_manifest, PIPE_MANIFEST_DEFAULT_PATH, env);
+    const char *p_env = getenv("LARECOMP_PIPE_MANIFEST_PATH");
+    const char *mpath = (p_env && *p_env) ? p_env : PIPE_MANIFEST_DEFAULT_PATH;
+    bool ok = pipe_manifest_open(&g_pipe_manifest, mpath, env);
     pthread_mutex_unlock(&g_pm_init_lock);
     return ok;
 }
