@@ -30,8 +30,10 @@ typedef struct {
     uint32_t consec_slips;
     uint32_t last_slip_id;
     uint32_t phase_shift_cooldown;
-    uint32_t phase_shift_steps;
+    int32_t net_phase_steps;     // signed net VSync offset relative to baseline lead (decremented on -1V pullbacks)
     uint64_t phase_shift_count;
+    uint64_t phase_pullback_count;
+    uint32_t clean_present_streak;
     uint64_t last_now_ns;
     uint32_t high_lead_streak;
 } MaliFramePacer;
@@ -48,8 +50,18 @@ static inline void mali_pacer_flush_ring(MaliFramePacer *p) {
     p->consec_slips = 0;
     p->last_slip_id = 0;
     p->phase_shift_cooldown = 0;
-    p->phase_shift_steps = 0;
+    p->net_phase_steps = 0;
+    p->clean_present_streak = 0;
     p->high_lead_streak = 0;
+}
+
+// Re-center phase and net offset across synclag transitions / scene loads while keeping hardware VSync
+// anchor (last_actual_ns, vsync_period_ns) so the next frame re-anchors cleanly into [2.0*P, 3.0*P)
+// without carrying warmup compile-hitch phase shifts into steady-state gameplay.
+static inline void mali_pacer_recenter(MaliFramePacer *p) {
+    if (!p) return;
+    mali_pacer_flush_ring(p);
+    p->next_vsync_ns = 0;
 }
 
 static inline void mali_pacer_reset(MaliFramePacer *p) {
@@ -104,8 +116,9 @@ static inline uint32_t mali_pacer_divisor(uint64_t vsync_period_ns, int target_f
     return (uint32_t)(div < 1 ? 1 : div);
 }
 
-static inline void mali_pacer_observe_present(MaliFramePacer *p, uint32_t present_id, uint64_t actual_ns,
-                                              uint64_t vsync_period_ns, bool lock_120hz) {
+static inline void mali_pacer_observe_present_ex(MaliFramePacer *p, uint32_t present_id, uint64_t actual_ns,
+                                                 uint64_t present_margin_ns, uint64_t vsync_period_ns,
+                                                 bool lock_120hz) {
     if (!p) return;
     if (mali_pacer_valid_period(vsync_period_ns, lock_120hz))
         p->vsync_period_ns = vsync_period_ns;
@@ -124,12 +137,16 @@ static inline void mali_pacer_observe_present(MaliFramePacer *p, uint32_t presen
         p->next_vsync_ns = actual_ns;
         p->slip_resync_count++;
         p->consec_slips = 0;
+        p->net_phase_steps = 0;
+        p->clean_present_streak = 0;
         return;
     }
 
+    (void)present_margin_ns;
     // Track in-flight slips (when >= 1 newer frame is already queued, actual_ns < next_vsync_ns):
     // two nearby late-fence slips within (P/2, 50 ms] trigger a bounded +1 VSync phase escape
-    // out of a tight GPU deadline without ratcheting on transient >50 ms scene-load stalls.
+    // strictly inside the 4.5*P (37.5 ms queue-to-display) ceiling.
+    uint32_t cur_div = p->last_divisor ? p->last_divisor : 3u;
     if (present_id && present_id != p->last_sent_id) {
         const MaliPacerPending *found = NULL;
         for (uint32_t i = 0; i < MALI_PACER_RING_SIZE; i++) {
@@ -142,21 +159,23 @@ static inline void mali_pacer_observe_present(MaliFramePacer *p, uint32_t presen
             int64_t slip_ns = (int64_t)actual_ns - (int64_t)found->target_vsync_ns;
             if (slip_ns > 50000000ll) {
                 p->consec_slips = 0;
+                p->clean_present_streak = 0;
             } else if (slip_ns > (int64_t)(P / 2)) {
+                p->clean_present_streak = 0;
                 if (p->last_slip_id > 0 && present_id > p->last_slip_id && (present_id - p->last_slip_id) <= 96u)
                     p->consec_slips++;
                 else
                     p->consec_slips = 1;
                 p->last_slip_id = present_id;
                 if (p->consec_slips >= 2 && p->phase_shift_cooldown == 0) {
-                    uint32_t div = found->divisor ? found->divisor : (p->last_divisor ? p->last_divisor : 3u);
-                    uint32_t max_steps = div >= 3u ? 2u : 1u;
+                    uint32_t div = found->divisor ? found->divisor : cur_div;
+                    int32_t max_steps = div >= 3u ? 2 : 1;
                     uint64_t step_ns = (uint64_t)div * P;
-                    uint64_t max_lead = div >= 3u ? (step_ns + 2ull * P - P / 16) : (2ull * step_ns + P);
+                    uint64_t max_lead = div >= 3u ? (step_ns + P + P / 2) : (2ull * step_ns + P);
                     bool lead_ok = !p->last_now_ns || (p->next_vsync_ns + P <= p->last_now_ns + max_lead);
-                    if (p->phase_shift_steps < max_steps && lead_ok) {
+                    if (p->net_phase_steps < max_steps && lead_ok) {
                         p->next_vsync_ns += P;
-                        p->phase_shift_steps++;
+                        p->net_phase_steps++;
                         p->phase_shift_count++;
                         p->phase_shift_cooldown = 30u;
                         p->consec_slips = 0;
@@ -165,6 +184,13 @@ static inline void mali_pacer_observe_present(MaliFramePacer *p, uint32_t presen
             } else if (slip_ns <= (int64_t)(P / 4)) {
                 if (p->last_slip_id > 0 && present_id > p->last_slip_id + 96u)
                     p->consec_slips = 0;
+                // Sustained clean pacing decays net_phase_steps back toward 0 so repeated
+                // scene transitions across multi-hour play never permanently saturate recovery.
+                if (++p->clean_present_streak >= 120u) {
+                    p->clean_present_streak = 0;
+                    if (p->net_phase_steps > 0) p->net_phase_steps--;
+                    else if (p->net_phase_steps < 0) p->net_phase_steps++;
+                }
             }
         }
     }
@@ -181,6 +207,11 @@ static inline void mali_pacer_observe_present(MaliFramePacer *p, uint32_t presen
     int64_t adj = err > max_step ? max_step : err < -max_step ? -max_step : err;
     int64_t next = (int64_t)p->next_vsync_ns + adj;
     if (next > 0) p->next_vsync_ns = (uint64_t)next;
+}
+
+static inline void mali_pacer_observe_present(MaliFramePacer *p, uint32_t present_id, uint64_t actual_ns,
+                                              uint64_t vsync_period_ns, bool lock_120hz) {
+    mali_pacer_observe_present_ex(p, present_id, actual_ns, 0, vsync_period_ns, lock_120hz);
 }
 
 static inline void mali_pacer_observe_actual(MaliFramePacer *p, uint64_t actual_ns, uint64_t vsync_period_ns) {
@@ -215,12 +246,15 @@ static inline uint64_t mali_pacer_next_present_ex(MaliFramePacer *p, uint64_t no
     if (!p->next_vsync_ns) {
         uint64_t anchor = 0;
         if (p->last_actual_ns > 0 && p->last_actual_ns <= min_vsync) {
-            uint64_t anchor_floor = (div >= 3u) ? (now_ns + step_ns + P) : (min_vsync + P / 2);
+            // Queue-to-display sweet spot on 120 Hz Mali (now_ns is vkQueuePresentKHR after ~16 ms RT work):
+            // anchor in [2.0*P, 3.0*P) (16.7..25.0 ms q2a -> ~33..41 ms total handoff-to-display lead),
+            // keeping at most 1 unpresented buffer in SurfaceFlinger while letting heavy scenes escape +1V if needed.
+            uint64_t anchor_floor = (div >= 3u) ? (now_ns + 2ull * P) : (min_vsync + P / 2);
             if (anchor_floor < p->last_actual_ns) anchor_floor = min_vsync + P / 2;
             uint64_t k = (anchor_floor - p->last_actual_ns + P - 1) / P;
             anchor = p->last_actual_ns + k * P;
         } else {
-            anchor = now_ns + step_ns;
+            anchor = (div >= 3u) ? (now_ns + 2ull * P + P / 2) : (now_ns + step_ns);
         }
         p->next_vsync_ns = anchor;
         p->high_lead_streak = 0;
@@ -228,22 +262,27 @@ static inline uint64_t mali_pacer_next_present_ex(MaliFramePacer *p, uint64_t no
         uint64_t cand = p->next_vsync_ns + step_ns;
         // Clock/suspend jump guard
         if (cand > now_ns + 4 * step_ns) cand = now_ns + step_ns;
-        // Anti-burst resync on late frame: jump cleanly forward to the nearest future integer VSync edge
-        // so the following frame resumes at cand + step_ns without queuing a burst of 8.33 ms frames.
+        // Anti-burst resync on late frame: jump cleanly forward on the exact integer VSync lattice
+        // into [1.5*P, 2.5*P) (12.5..20.8 ms q2a) at 120 Hz / 40 FPS without stacking 2+ SF buffers.
         if (cand < min_vsync) {
-            uint64_t k = (min_vsync - cand + P - 1) / P;
+            uint64_t resync_floor = (div >= 3u) ? (now_ns + P + P / 2) : min_vsync;
+            uint64_t k = (resync_floor - cand + P - 1) / P;
             cand += k * P;
             p->resync_late_count++;
             p->consec_slips = 0;
-            p->phase_shift_steps = 0;
+            p->net_phase_steps = 0;
+            p->clean_present_streak = 0;
             p->high_lead_streak = 0;
-        } else if (div >= 3u && cand > now_ns + step_ns + 2ull * P - P / 16) {
-            // SurfaceFlinger queue bounce cliff starts ~43 ms after present submit (~43+ ms handoff):
-            // if lead stays above step_ns + 1.9375*P (~41.15 ms) for 4 consecutive frames, pull back one VSync.
-            if (++p->high_lead_streak >= 4u && cand >= min_vsync + P) {
+        } else if (div >= 3u && cand > now_ns + step_ns + 2ull * P - P / 4) {
+            // Pull back -1 VSync whenever warmup backlog pushes queue-to-display lead past 4.75*P (39.58 ms)
+            // for 6 consecutive frames, freeing signed net_phase_steps headroom immediately.
+            if (++p->high_lead_streak >= 6u && cand >= min_vsync + P) {
                 cand -= P;
                 p->high_lead_streak = 0;
                 p->consec_slips = 0;
+                p->clean_present_streak = 0;
+                if (p->net_phase_steps > -2) p->net_phase_steps--;
+                p->phase_pullback_count++;
             }
         } else {
             p->high_lead_streak = 0;
@@ -259,7 +298,8 @@ static inline uint64_t mali_pacer_next_present_ex(MaliFramePacer *p, uint64_t no
         };
     }
     p->frames_paced++;
-    // Aim half a VSync before the target VSync edge (mid acceptance window).
+    // Android SurfaceFlinger displays no earlier than desiredPresentTime (strict <= V_k latch):
+    // aim half a VSync before V_k (V_k - P/2) for full ±P/2 (±4.17 ms at 120 Hz) phase margin.
     return p->next_vsync_ns > P / 2 ? p->next_vsync_ns - P / 2 : 0;
 }
 
@@ -362,4 +402,138 @@ static inline uint64_t late_latch_update(LateLatchPacer *l, bool eligible, doubl
         l->sum_offset_ms += l->current_offset_ms;
     }
     return (uint64_t)(l->current_offset_ms * 1e6 + 0.5);
+}
+
+// Thermal-aware closed-loop ADPF target duration controller for Mali 40 FPS (25.00 ms budget):
+// Dynamically tightens effective ADPF target gently (22.0 -> 20.5 ms floor in 0.5 ms steps) ONLY
+// when thermally cool (thermal_status <= 0) and rolling gpu_p95 > 24.8 ms (or non-blocking
+// rt_p95 > 22.8 ms). Holds a wide deadband across [18.5, 24.8] ms so medium-heavy scenes (Korok/Zora
+// at ~21..24 ms) never relax into lower GPU OPPs; backs off smoothly to 22.5..23.0 ms whenever
+// thermal_status >= 1 to prevent TS=2 thermal spirals, and relaxes only on truly light plains (< 18.5 ms).
+// All retarget steps are quantized (0.5 ms) and dwell-limited (40..60 frames, 1.0..1.5 s).
+#define MALI_ADPF_WIN 32u
+
+typedef struct {
+    float gpu_ring[MALI_ADPF_WIN];
+    float rt_ring[MALI_ADPF_WIN];
+    uint32_t ring_head;
+    uint32_t ring_count;
+    double eff_target_ms;   // effective target after Android's 20% ADPF margin (nominal 22.0 ms @ 40 FPS)
+    uint32_t tight_streak;
+    uint32_t relax_streak;
+    uint32_t dwell_frames;
+    uint64_t retarget_down_count;
+    uint64_t retarget_up_count;
+    double last_gpu_p95_ms;
+    double last_rt_p95_ms;
+} MaliAdpfCtrl;
+
+static inline void mali_adpf_ctrl_reset(MaliAdpfCtrl *c) {
+    if (!c) return;
+    *c = (MaliAdpfCtrl){.eff_target_ms = 22.0};
+}
+
+static inline double mali_adpf_ring_p95(const float *ring, uint32_t count) {
+    if (!count) return 0.0;
+    if (count > MALI_ADPF_WIN) count = MALI_ADPF_WIN;
+    float tmp[MALI_ADPF_WIN];
+    for (uint32_t i = 0; i < count; i++) {
+        float v = ring[i];
+        uint32_t j = i;
+        while (j > 0 && tmp[j - 1] > v) {
+            tmp[j] = tmp[j - 1];
+            j--;
+        }
+        tmp[j] = v;
+    }
+    uint32_t idx = ((count - 1u) * 95u) / 100u;
+    return (double)tmp[idx];
+}
+
+// Feed one frame's gpu_ms, non-blocking render CPU ms, and Android thermal_status (-1/0=cool, 1=light, 2+=moderate);
+// returns raw targetDurationNs (pre-20% margin, so eff_target_ms / 0.80) when active at 40 FPS, or base_raw_ns.
+static inline uint64_t mali_adpf_ctrl_update(MaliAdpfCtrl *c, bool active_40fps, double gpu_ms,
+                                             double rt_cpu_ms, int thermal_status, uint64_t base_raw_ns) {
+    if (!c) return base_raw_ns;
+    if (!active_40fps) {
+        if (c->ring_count != 0 || c->eff_target_ms != 22.0) mali_adpf_ctrl_reset(c);
+        return base_raw_ns;
+    }
+    if (c->eff_target_ms < 20.5 || c->eff_target_ms > 23.5) c->eff_target_ms = 22.0;
+    if (c->dwell_frames > 0u) c->dwell_frames--;
+
+    // Reject invalid zero samples and >60 ms scene-load / compile hitches from rolling p95.
+    bool gpu_ok = (gpu_ms > 0.5 && gpu_ms <= 60.0);
+    bool rt_ok = (rt_cpu_ms >= 0.0 && rt_cpu_ms <= 60.0);
+    if (gpu_ok && rt_ok) {
+        uint32_t idx = c->ring_head++ & (MALI_ADPF_WIN - 1u);
+        c->gpu_ring[idx] = (float)gpu_ms;
+        c->rt_ring[idx] = (float)rt_cpu_ms;
+        if (c->ring_count < MALI_ADPF_WIN) c->ring_count++;
+    } else if (gpu_ms > 60.0 || rt_cpu_ms > 60.0) {
+        c->tight_streak = 0;
+        c->relax_streak = 0;
+    }
+
+    if (c->ring_count >= 16u) {
+        double gp95 = mali_adpf_ring_p95(c->gpu_ring, c->ring_count);
+        double rp95 = mali_adpf_ring_p95(c->rt_ring, c->ring_count);
+        c->last_gpu_p95_ms = gp95;
+        c->last_rt_p95_ms = rp95;
+
+        if (thermal_status >= 1) {
+            // Thermal back-off: arrest DVFS overdrive before hitting TS=2 throttling.
+            c->tight_streak = 0;
+            double th_ceil = thermal_status >= 2 ? 23.0 : 22.5;
+            if (c->eff_target_ms < th_ceil) {
+                c->relax_streak++;
+                if (c->relax_streak >= 16u && c->dwell_frames == 0u) {
+                    double next = c->eff_target_ms + 0.5;
+                    if (next > th_ceil) next = th_ceil;
+                    c->eff_target_ms = next;
+                    c->relax_streak = 0;
+                    c->dwell_frames = 40u;  // >= 1.00 s dwell
+                    c->retarget_up_count++;
+                }
+            } else {
+                c->relax_streak = 0;
+            }
+        } else {
+            bool hot = (gp95 > 24.8) || (rp95 > 22.8);
+            bool cool = (gp95 < 18.5) && (rp95 < 16.5);
+            if (hot) {
+                c->tight_streak++;
+                c->relax_streak = 0;
+                if (c->tight_streak >= 24u && c->dwell_frames == 0u && c->eff_target_ms > 20.5) {
+                    double next = c->eff_target_ms - 0.5;
+                    if (next < 20.5) next = 20.5;
+                    c->eff_target_ms = next;
+                    c->tight_streak = 0;
+                    c->dwell_frames = 60u;  // >= 1.50 s dwell at 40 FPS
+                    c->retarget_down_count++;
+                }
+            } else if (cool) {
+                c->relax_streak++;
+                c->tight_streak = 0;
+                double ceiling = (gp95 < 16.0 && rp95 < 14.0) ? 23.5 : 23.0;
+                if (c->relax_streak >= 60u && c->dwell_frames == 0u && c->eff_target_ms < ceiling) {
+                    double next = c->eff_target_ms + 0.5;
+                    if (next > ceiling) next = ceiling;
+                    c->eff_target_ms = next;
+                    c->relax_streak = 0;
+                    c->dwell_frames = 40u;  // >= 1.00 s dwell on relax
+                    c->retarget_up_count++;
+                }
+            } else {
+                // Deadband [18.5 .. 24.8 ms]: zero retargeting, zero OPP-drop hunting.
+                c->tight_streak = 0;
+                c->relax_streak = 0;
+            }
+        }
+    }
+
+    // Convert effective target (post-20% margin) back to raw targetDurationNs passed to android.c.
+    // Quantize cleanly to 0.5 ms effective (625 us raw) steps.
+    uint64_t raw_ns = (uint64_t)((c->eff_target_ms / 0.80) * 1e6 + 0.5);
+    return raw_ns ? raw_ns : base_raw_ns;
 }

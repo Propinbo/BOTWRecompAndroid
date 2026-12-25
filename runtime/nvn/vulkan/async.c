@@ -50,11 +50,15 @@ static int on = -1;
 static int ahead = 1;
 
 // The render thread's work for its last frame (requests run between two presents, ns): the frame pacer's other half
-static _Alignas(64) uint64_t frame_work, frame_cpu, frame_sleep;  // render-thread accumulators
-static _Alignas(64) uint64_t last_frame_work, last_frame_cpu;     // published atomics
+static _Alignas(64) uint64_t frame_work, frame_cpu, frame_sleep, frame_block_wait;  // render-thread accumulators
+static _Alignas(64) uint64_t last_frame_work, last_frame_cpu;                       // published atomics
 uint64_t vk_async_frame_work_ns(void) { return __atomic_load_n(&last_frame_work, __ATOMIC_RELAXED); }
 uint64_t vk_async_frame_cpu_ns(void) { return __atomic_load_n(&last_frame_cpu, __ATOMIC_RELAXED); }
 void vk_async_note_present_sleep_ns(uint64_t ns) { frame_sleep += ns; }
+bool vk_async_is_render_thread(void);
+void vk_async_note_block_wait_ns(uint64_t ns) {
+    if (ns && vk_async_is_render_thread()) frame_block_wait += ns;
+}
 
 void kernel_blocking_begin(void);        // kernel.c: core 0 to the game's other threads while a guest thread waits here
 void kernel_blocking_end(void);
@@ -118,7 +122,10 @@ static void *render_main(void *arg) {
         uint64_t sleep_ns = frame_sleep <= elapsed ? frame_sleep : elapsed;
         frame_sleep = 0;
         uint64_t active_elapsed = elapsed - sleep_ns;
-        frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : active_elapsed;
+        uint64_t block_ns = frame_block_wait <= active_elapsed ? frame_block_wait : active_elapsed;
+        frame_block_wait = 0;
+        uint64_t cpu_active = active_elapsed - block_ns;
+        frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : cpu_active;
         frame_work += active_elapsed;
         if (r.type == REQ_PRESENT) {
             __atomic_store_n(&last_frame_work, frame_work, __ATOMIC_RELAXED);

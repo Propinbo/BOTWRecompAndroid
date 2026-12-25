@@ -456,6 +456,9 @@ void vk_wait_seq(uint64_t seq) {
 #endif
     uint64_t elapsed = SDL_GetTicksNS() - t0;
     if (bench_on() && !already_done) bench_record(BP_GPU_WAIT_NS, elapsed);
+#ifdef __ANDROID__
+    if (!already_done && elapsed > 0) vk_async_note_block_wait_ns(elapsed);
+#endif
     stat_wait_ns += elapsed;
     cum_wait += SDL_GetTicksNS() - t0;
     wait_account(SDL_GetTicksNS() - t0);
@@ -619,6 +622,8 @@ static _Atomic uint64_t g_late_latch_wait_ns;
 static _Atomic uint32_t g_latch_reset_gen;
 static _Atomic uint32_t g_latch_full_reset_gen;
 static LateLatchPacer g_late_latch;
+static MaliAdpfCtrl g_adpf_ctrl = {.eff_target_ms = 22.0};
+static _Atomic uint32_t g_adpf_ctrl_reset_gen;
 
 uint64_t vk_late_latch_wait_ns(void) {
     return atomic_load_explicit(&g_late_latch_wait_ns, memory_order_acquire);
@@ -630,6 +635,7 @@ void vk_late_latch_reset(void) {
 RT_ON_RESET(vk_adpf_target_reset) {
     atomic_store_explicit(&g_adpf_target_ns, 16666667ull, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_latch_full_reset_gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_adpf_ctrl_reset_gen, 1, memory_order_release);
     vk_late_latch_reset();
 }
 static uint64_t vk_adpf_compute_ns(void) {
@@ -651,6 +657,34 @@ static uint64_t vk_adpf_compute_ns(void) {
     bool slow = atomic_load_explicit(&pace_slow, memory_order_relaxed);
     return mali_pacer_adpf_target_ns(framepace_target(), fps_mode_now(), framepace_env_target_fps(), slow,
                                        fl != 0, AB("adpf30") == 1, vk_driver_is_mali(), rx != 0, budget30);
+}
+static __attribute__((noinline)) uint64_t vk_adpf_adapt_target_ns(double gpu_ms, double rt_cpu_ms, uint64_t base_ns) {
+    static _Atomic int adapt_on = -1;
+    static uint32_t last_rgen;
+    static uint64_t logged_changes;
+    int en = atomic_load_explicit(&adapt_on, memory_order_relaxed);
+    if (en < 0) {
+        const char *e = getenv("LARECOMP_ADPF_ADAPT");
+        en = (e && *e) ? (atoi(e) != 0 ? 1 : 0) : (vk_driver_is_mali() ? 1 : 0);
+        atomic_store_explicit(&adapt_on, en, memory_order_relaxed);
+    }
+    uint32_t rgen = atomic_load_explicit(&g_adpf_ctrl_reset_gen, memory_order_acquire);
+    if (rgen != last_rgen) {
+        last_rgen = rgen;
+        mali_adpf_ctrl_reset(&g_adpf_ctrl);
+    }
+    if (!en) return base_ns;
+    bool active_40 = (framepace_target() == 40) && !framepace_in_menu() && !framepace_in_event() &&
+                     (base_ns >= 25000000ull && base_ns <= 30000000ull);
+    double prev_eff = g_adpf_ctrl.eff_target_ms;
+    int ts = plat_thermal_status();
+    uint64_t out = mali_adpf_ctrl_update(&g_adpf_ctrl, active_40, gpu_ms, rt_cpu_ms, ts, base_ns);
+    if (g_adpf_ctrl.eff_target_ms != prev_eff && logged_changes++ < 32) {
+        LOG("[adpf] adaptive target %.1f -> %.1f ms (gpu_p95=%.2f rt_p95=%.2f ts=%d down=%llu up=%llu)\n",
+            prev_eff, g_adpf_ctrl.eff_target_ms, g_adpf_ctrl.last_gpu_p95_ms, g_adpf_ctrl.last_rt_p95_ms, ts,
+            (unsigned long long)g_adpf_ctrl.retarget_down_count, (unsigned long long)g_adpf_ctrl.retarget_up_count);
+    }
+    return out;
 }
 uint64_t vk_adpf_target_ns(void) {
     return atomic_load_explicit(&g_adpf_target_ns, memory_order_relaxed);
@@ -699,6 +733,7 @@ void vk_pace_frame(void) {
         pace_slow = pace_on && (env_fps >= 0 ? (env_fps > 0 && env_fps <= 30)
                                              : (fps_mode_now() == 1 || fps_mode_now() == 3));
         last = 0;  // discard the transition frame's timing, including menu time and resource reallocation
+        atomic_fetch_add_explicit(&g_adpf_ctrl_reset_gen, 1, memory_order_release);
         atomic_store_explicit(&g_adpf_target_ns, vk_adpf_compute_ns(), memory_order_relaxed);
         LOG("[pace] settings changed: fresh %s pacing history\n", (env_fps >= 0 || fps_mode_now()) ? "fixed" : "auto");
     }
@@ -737,19 +772,24 @@ void vk_pace_frame(void) {
         return;  // (loading, a hitch: not a pace)
     }
 #ifdef __ANDROID__
-    {   // LARECOMP_ADPF_GPU=1 (a test): the GPU's time too (API 35+), so its governor would raise its clock for 60 fps
-        // as well. Accepted on the Snapdragon 8 Elite (2026-10-16) but nothing measurable changed: off by default.
+    {   // LARECOMP_ADPF_GPU=1|0: GPU duration in API 35+ AWorkDuration (default ON on Mali so MediaTek GED
+        // sees GPU overload when CPU is below budget; LARECOMP_ADPF_GPU=0 disables, off by default on non-Mali).
         static int no_gpu = -1;
-        if (no_gpu < 0) no_gpu = getenv("LARECOMP_ADPF_GPU") == NULL;
+        if (no_gpu < 0) {
+            const char *ge = getenv("LARECOMP_ADPF_GPU");
+            no_gpu = (ge && *ge) ? (atoi(ge) == 0) : !vk_driver_is_mali();
+        }
         g_pace_gpu_ms = gpu / 1e6;
-        // The render hint defaults to the established wall-time signal; CPU-only timing is opt-in.
+        // render_cpu strips blocking swapchain acquire/present and GPU fence waits so FIFO backpressure
+        // signals GPU overload rather than falsely boosting Cortex-X925 CPU clocks.
         extern uint64_t vk_async_frame_cpu_ns(void);
         double hint_busy = game_busy;
         double render_cpu = vk_async_on() ? vk_async_frame_cpu_ns() / 1e6 : 0;
         if (render_cpu > hint_busy) hint_busy = render_cpu;
-        uint64_t adpf_budget = vk_adpf_compute_ns();
+        uint64_t adpf_budget = vk_adpf_adapt_target_ns(g_pace_gpu_ms, render_cpu, vk_adpf_compute_ns());
         atomic_store_explicit(&g_adpf_target_ns, adpf_budget, memory_order_relaxed);
-        plat_frame_work_gpu((uint64_t)(hint_busy * 1e6), no_gpu ? 0 : gpu, adpf_budget, (uint64_t)(game_busy * 1e6));
+        uint64_t gpu_report = (!no_gpu && vk_counter_mode() == 2 && gpu > 0 && gpu < 100000000ull) ? gpu : 0;
+        plat_frame_work_gpu((uint64_t)(hint_busy * 1e6), gpu_report, adpf_budget, (uint64_t)(game_busy * 1e6));
         kernel_affinity_tick();
     }
 #endif
@@ -4979,16 +5019,6 @@ static void dyn_defaults(VkCommandBuffer cb) {
     vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
                       VK_COMPARE_OP_ALWAYS);
     if (g_vk.eds2) vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
-#ifdef VK_KHR_fragment_shading_rate
-    if (g_vk.vrs && vkCmdSetFragmentShadingRateKHR) {
-        VkExtent2D fs = {1, 1};
-        VkFragmentShadingRateCombinerOpKHR comb[2] = {
-            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-        };
-        vkCmdSetFragmentShadingRateKHR(cb, &fs, comb);
-    }
-#endif
 }
 
 typedef struct { uint64_t key; VkPipeline pipe; } PipeEnt;
@@ -6279,8 +6309,9 @@ typedef struct {
     uint8_t prim_restart;  // (no extended dynamic state 2 only: primitive restart is pipeline state then)
     uint32_t write_mask[8];
     PipeFx fx;
-    uint8_t rp_roaa_mode, rp_subpass;
+    uint8_t rp_roaa_mode, rp_subpass, vrs_rate;
 } PipeKey;
+_Static_assert(sizeof(void *) != 8 || sizeof(PipeKey) == 712, "PipeKey vrs_rate must fit inside existing trailing padding");
 
 typedef struct {
     PipeKey k;
@@ -6631,15 +6662,12 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = NDYN, .pDynamicStates = DYN};
 #ifdef __ANDROID__
-    _Static_assert(sizeof DYN / sizeof DYN[0] + 2 <= 24, "gdyn buffer too small");
+    _Static_assert(sizeof DYN / sizeof DYN[0] + 1 <= 24, "gdyn buffer too small");
     VkDynamicState gdyn[24];
-    if (g_vk.dyn_vi || g_vk.vrs) {
+    if (g_vk.dyn_vi) {
         uint32_t ngdyn = NDYN;
         memcpy(gdyn, DYN, ngdyn * sizeof *gdyn);
-        if (g_vk.dyn_vi) gdyn[ngdyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
-#ifdef VK_KHR_fragment_shading_rate
-        if (g_vk.vrs) gdyn[ngdyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
-#endif
+        gdyn[ngdyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
         dy.dynamicStateCount = ngdyn;
         dy.pDynamicStates = gdyn;
     }
@@ -6676,6 +6704,18 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
         }
         pi.pNext = ri.pNext, pi.renderPass = crp, pi.subpass = k->rp_subpass;
     }
+#if defined(__ANDROID__) && defined(VK_KHR_fragment_shading_rate)
+    VkPipelineFragmentShadingRateStateCreateInfoKHR fsr = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,
+        .combinerOps = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+                        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR},
+    };
+    if (g_vk.vrs && k->vrs_rate != MALI_VRS_RATE_1X1) {
+        vk_mali_vrs_decode_rate(k->vrs_rate, &fsr.fragmentSize.width, &fsr.fragmentSize.height);
+        fsr.pNext = pi.pNext;
+        pi.pNext = &fsr;
+    }
+#endif
 #ifdef __ANDROID__
     if (cache_only) pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     if (g_vk.exec_stats && !cache_only) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
@@ -12884,6 +12924,46 @@ static void update_draw_snapshots_ex(uint32_t draw_w, bool check_dup) {
         }
     }
 }
+#if defined(__ANDROID__) && defined(VK_KHR_fragment_shading_rate)
+static MaliVrsMode g_vrs_mode = MALI_VRS_OFF;
+static MaliVrsEntry g_vrs_list[64];
+static uint32_t g_vrs_list_n;
+static uint64_t g_vrs_bloom;
+
+static __attribute__((noinline)) void vk_mali_vrs_ensure_init(void) {
+    const char *ve = getenv("LARECOMP_MALI_VRS");
+    g_vrs_mode = vk_mali_vrs_resolve_mode(ve, g_vk.vrs);
+    uint8_t def_w = 2, def_h = 2;
+    vk_mali_vrs_parse_default_rate(getenv("LARECOMP_MALI_VRS_RATE"), &def_w, &def_h);
+    g_vrs_list_n = (g_vrs_mode == MALI_VRS_LIST) ? vk_mali_vrs_parse_list(ve, def_w, def_h, g_vrs_list, 64) : 0;
+    g_vrs_bloom = vk_mali_vrs_build_bloom(g_vrs_mode, g_vrs_list, g_vrs_list_n);
+    g_vrs_init = 1;
+}
+
+static __attribute__((noinline)) uint8_t vk_mali_vrs_eval_rate(const Prog *pr, VkBool32 dw, bool sten,
+                                                               const uint32_t sface[2][7]) {
+    MaliVrsDrawInfo vd = {
+        .writes_depth = (st.rt.depth != NULL && dw != VK_FALSE) || (pr->fi && pr->fi->writes_depth),
+        .stencil_write = st.rt.depth != NULL && sten && (sface[0][5] || sface[1][5]),
+        .uses_discard = pr->fi && pr->fi->uses_discard,
+        .has_local_read = pr->fkey.local_read_slot[0] != 0,
+        .presented = st.rt.ncolor > 0 && st.rt.color[0] && renderer_texture_presented(st.rt.color[0]),
+        .ncolor = pass_ncolor,
+        .samples = pass_samples,
+        .has_ntex = pr->fi && pr->fi->ntex > 0,
+        .pass_w = pass_w,
+        .pass_h = pass_h,
+    };
+    uint8_t rw = 1, rh = 1;
+    if (vk_mali_vrs_eligible(&vd) &&
+        vk_mali_vrs_lookup(g_cur_fs_hash, g_vrs_mode, g_vrs_list, g_vrs_list_n,
+                           g_vk.vrs_max_rate.width, g_vk.vrs_max_rate.height, &rw, &rh)) {
+        return vk_mali_vrs_encode_rate(rw, rh);
+    }
+    return MALI_VRS_RATE_1X1;
+}
+#endif
+
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     scene_up.t = NULL;
@@ -13650,9 +13730,16 @@ static void draw_(CmdRec *r, bool indexed) {
     if (g_vk.dyn_vi && (cur_vi.gen != vi_gen || cur_vi.attr_mask != pr->vi->attr_mask))
         vk_build_dyn_vi(pr->vi->attr_mask, st.nattrib, st.attrib, st.nstream, st.stream, &g_vk.divisor_caps,
                         dyn_vi_fmt, &cur_vi, vi_gen);
+    uint8_t want_vrs_rate = 0;
+#if defined(__ANDROID__) && defined(VK_KHR_fragment_shading_rate)
+    if (__builtin_expect(!g_vrs_init, 0)) vk_mali_vrs_ensure_init();
+    if (__builtin_expect(g_vk.vrs && (g_vrs_bloom & vk_mali_vrs_hash_bit(g_cur_fs_hash)), 0))
+        want_vrs_rate = vk_mali_vrs_eval_rate(pr, dw, sten, sface);
+#endif
     bool hit = reuse && !pipeline_dirty && last_pipeline &&
                last_pipeline->k.prog == pr && last_pipeline->k.topo_class == cls && last_pipeline->k.prim_restart == pre_key &&
                last_pipeline->k.rp_roaa_mode == pass_roaa_mode && last_pipeline->k.rp_subpass == pass_subpass &&
+               last_pipeline->k.vrs_rate == want_vrs_rate &&
                (g_vk.eds || !memcmp(&last_pipeline->k.fx, &fx, sizeof fx));
     Pipe *pp = hit ? last_pipeline : NULL;
     if (!hit || verify) {
@@ -13665,6 +13752,7 @@ static void draw_(CmdRec *r, bool indexed) {
                       &fx, st.nattrib, st.attrib, st.nstream, st.stream, drt_fmt, &k);
         k.rp_roaa_mode = pass_roaa_mode;
         k.rp_subpass = pass_subpass;
+        k.vrs_rate = want_vrs_rate;
         // Backwards compat check: clear write_mask/blend_on if st.rt.color[i] was NULL when pass_color[i] had format
         for (uint32_t i = 0; i < k.ncolor && i < 8; i++) {
             if (!st.rt.color[i]) { k.write_mask[i] = 0; k.blend_on &= (uint8_t)~(1u << i); memset(k.blend[i], 0, 8); }
@@ -13820,49 +13908,9 @@ static void draw_(CmdRec *r, bool indexed) {
         if (g_vk.eds2 && ss_need(SS_DBE, ss.dbe == (VkBool32)on)) { ss.dbe = on; vkCmdSetDepthBiasEnable(cb, on); }
         if (ss_need(SS_DB, !memcmp(ss.db, f, sizeof f))) { memcpy(ss.db, f, sizeof f); vkCmdSetDepthBias(cb, f[1], f[2], f[0]); }
     }
-    bool vrs_active = false;
 #if defined(__ANDROID__) && defined(VK_KHR_fragment_shading_rate)
-    {
-        static MaliVrsMode vrs_mode = MALI_VRS_OFF;
-        static MaliVrsEntry vrs_list[64];
-        static uint32_t vrs_list_n = 0;
-        if (!g_vrs_init) {
-            const char *ve = getenv("LARECOMP_MALI_VRS");
-            vrs_mode = vk_mali_vrs_parse_mode(ve);
-            uint8_t def_w = 2, def_h = 2;
-            vk_mali_vrs_parse_default_rate(getenv("LARECOMP_MALI_VRS_RATE"), &def_w, &def_h);
-            vrs_list_n = (vrs_mode == MALI_VRS_LIST) ? vk_mali_vrs_parse_list(ve, def_w, def_h, vrs_list, 64) : 0;
-            g_vrs_init = 1;
-        }
-        if (g_vk.vrs && vkCmdSetFragmentShadingRateKHR) {
-            MaliVrsDrawInfo vd = {
-                .writes_depth = (st.rt.depth != NULL && dw != VK_FALSE) || (pr->fi && pr->fi->writes_depth),
-                .stencil_write = st.rt.depth != NULL && sten && (sface[0][5] || sface[1][5]),
-                .uses_discard = pr->fi && pr->fi->uses_discard,
-                .has_local_read = pr->fkey.local_read_slot[0] != 0,
-                .presented = st.rt.ncolor > 0 && st.rt.color[0] && renderer_texture_presented(st.rt.color[0]),
-                .ncolor = pass_ncolor,
-                .samples = pass_samples,
-                .has_ntex = pr->fi && pr->fi->ntex > 0,
-            };
-            uint8_t want_w = 1, want_h = 1;
-            if (vk_mali_vrs_eligible(&vd) &&
-                vk_mali_vrs_lookup(g_cur_fs_hash, vrs_mode, vrs_list, vrs_list_n,
-                                   g_vk.vrs_max_rate.width, g_vk.vrs_max_rate.height, &want_w, &want_h)) {
-                vrs_active = (want_w > 1u || want_h > 1u);
-                if (vrs_active) stat_vrs_draws++;
-            }
-            if (ss_need(SS_VRS, ss.vrs_w == want_w && ss.vrs_h == want_h)) {
-                ss.vrs_w = want_w;
-                ss.vrs_h = want_h;
-                VkExtent2D fs = {want_w, want_h};
-                VkFragmentShadingRateCombinerOpKHR comb[2] = {
-                    VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-                    VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-                };
-                vkCmdSetFragmentShadingRateKHR(cb, &fs, comb);
-            }
-        } else if (vrs_mode == MALI_VRS_DISCOVER) {
+    if (__builtin_expect(!g_vk.vrs && g_vrs_mode == MALI_VRS_DISCOVER, 0)) {
+        {
             static struct {
                 uint64_t fs_hash;
                 uint32_t w, h, nc, draws, ntex;
@@ -13880,6 +13928,8 @@ static void draw_(CmdRec *r, bool indexed) {
                 .ncolor = pass_ncolor,
                 .samples = pass_samples,
                 .has_ntex = pr->fi && pr->fi->ntex > 0,
+                .pass_w = pass_w,
+                .pass_h = pass_h,
             };
             bool el = vk_mali_vrs_eligible(&vd);
             if (el) {
@@ -14247,19 +14297,9 @@ static void draw_(CmdRec *r, bool indexed) {
     if (mali_tile_split && draw_inplace_feedback) mali_pass_feedback = true;
 #endif
 #if defined(__ANDROID__) && defined(VK_KHR_fragment_shading_rate)
-    if (vrs_active && vkCmdSetFragmentShadingRateKHR) {
-        VkExtent2D fs = {1, 1};
-        VkFragmentShadingRateCombinerOpKHR comb[2] = {
-            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-        };
-        vkCmdSetFragmentShadingRateKHR(cb, &fs, comb);
-        ss.vrs_w = 1;
-        ss.vrs_h = 1;
-        ss.known |= SS_VRS;
-    }
+    if (want_vrs_rate != MALI_VRS_RATE_1X1) stat_vrs_draws++;
 #else
-    (void)vrs_active;
+    (void)want_vrs_rate;
 #endif
     if (__builtin_expect(g_mali_diag_frame, 0)) {
         bool rt_present[8] = {false};

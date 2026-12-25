@@ -1239,7 +1239,10 @@ static void create_device(void) {
         (uint32_t)driver.driverID, driver.driverInfo, driver_props,
         getenv("LARECOMP_MALI_NARROW_BARRIERS"), g_vk.sync2, &mnb_why);
     LOG("[vk-cap] Mali narrow pass barriers: %s (%s)\n", g_vk.mali_narrow_barriers ? "on" : "off", mnb_why);
-    MaliVrsMode vrs_mode = vk_mali_vrs_parse_mode(getenv("LARECOMP_MALI_VRS"));
+    bool is_mali_r49plus = driver_props && driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY &&
+                           vk_arm_driver_major(driver.driverInfo) >= 49;
+    MaliVrsMode vrs_mode = vk_mali_vrs_resolve_mode(getenv("LARECOMP_MALI_VRS"),
+                                                    vk_mali_vrs_default_enabled(is_mali_r49plus));
     g_vk.vrs_max_rate = have_vrs_ext ? vrs_props.maxFragmentSize : (VkExtent2D){1, 1};
     const char *vrs_why = NULL;
     g_vk.vrs = vk_mali_vrs_can_enable(vrs_mode, have_vrs_ext, vrs_have.pipelineFragmentShadingRate != VK_FALSE,
@@ -1252,8 +1255,8 @@ static void create_device(void) {
         vrs_f.pNext = f.pNext;
         f.pNext = &vrs_f;
     }
-    LOG("[vk-cap] Mali dynamic VRS: %s (%s, maxRate=%ux%u)\n", g_vk.vrs ? "on" : "off", vrs_why,
-        g_vk.vrs_max_rate.width, g_vk.vrs_max_rate.height);
+    LOG("[vk-cap] Mali static VRS: %s (%s, maxRate=%ux%u, minPass=%ux%u)\n", g_vk.vrs ? "on" : "off", vrs_why,
+        g_vk.vrs_max_rate.width, g_vk.vrs_max_rate.height, MALI_VRS_MIN_W, MALI_VRS_MIN_H);
     bool is_turnip = driver_props && driver.driverID == VK_DRIVER_ID_MESA_TURNIP;
     const char *rfl_why = NULL;
     bool is_arm_mali_or_xclipse = (g_vk.props.vendorID == 0x13B5u && driver_props && driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY) ||
@@ -1301,10 +1304,6 @@ static void create_device(void) {
     if (g_vk.dyn_vi && !vkCmdSetVertexInputEXT) {
         g_vk.dyn_vi = false;
         LOG("[vk-cap] dynamic vertex input disabled: vkCmdSetVertexInputEXT missing from driver\n");
-    }
-    if (g_vk.vrs && !vkCmdSetFragmentShadingRateKHR) {
-        g_vk.vrs = false;
-        LOG("[vk-cap] Mali dynamic VRS disabled: vkCmdSetFragmentShadingRateKHR missing from driver\n");
     }
     LOG("[vk-cap] maxDescriptorSetUniformBuffersDynamic: %u\n", g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic);
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
@@ -1485,6 +1484,8 @@ static bool swapchain_readback = true;  // (Android: false where the surface can
 static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120: made again when that changes)
 static bool want_fifo120(void) { return !getenv("LARECOMP_VK_PRESENT") && g_settings.present_fifo < 0 && fps_mode_now() == 5; }
 static MaliFramePacer g_mali_pacer;
+static _Atomic uint32_t g_mali_pacer_recenter_gen;
+static uint32_t g_mali_pacer_applied_recenter_gen;
 static MaliPacerRefreshGuard g_pacer_refresh_guard;
 static _Atomic bool g_pacer_120hz_disengaged;
 static bool g_mali_pacer_logged;
@@ -1512,8 +1513,18 @@ bool vk_mali_120hz_pacer_live(void) {
 uint64_t vk_mali_pacer_step_ns(void) {
     return atomic_load_explicit(&g_mali_pacer_step_ns, memory_order_relaxed);
 }
+void vk_mali_pacer_recenter(void) {
+    atomic_fetch_add_explicit(&g_mali_pacer_recenter_gen, 1, memory_order_release);
+}
 static void reset_pacer_timing_state(void) {
+    if (g_mali_pacer.frames_paced > 0) {
+        LOG("[pace] mali pacer stats: frames=%llu shifts=%llu pullbacks=%llu late=%llu slip=%llu net=%d\n",
+            (unsigned long long)g_mali_pacer.frames_paced, (unsigned long long)g_mali_pacer.phase_shift_count,
+            (unsigned long long)g_mali_pacer.phase_pullback_count, (unsigned long long)g_mali_pacer.resync_late_count,
+            (unsigned long long)g_mali_pacer.slip_resync_count, g_mali_pacer.net_phase_steps);
+    }
     mali_pacer_reset(&g_mali_pacer);
+    g_mali_pacer_applied_recenter_gen = atomic_load_explicit(&g_mali_pacer_recenter_gen, memory_order_acquire);
     g_pacer_refresh_guard = (MaliPacerRefreshGuard){0};
     atomic_store_explicit(&g_pacer_120hz_disengaged, false, memory_order_release);
     g_mali_pacer_logged = false;
@@ -2011,6 +2022,9 @@ static void android_update_auto_affinity(void) {
     int fm = fps_mode_now(), tgt = framepace_target();
     bool mali_high_fps = vk_driver_is_mali() && (fm == 4 || tgt == 40 || fm == 2 || tgt == 60);
     bool oryon_turnip = vk_driver_is_turnip() && plat_cpu_is_dual_6plus2() && vk_adreno_8xx(g_vk.props.deviceName);
+    // Empirical SM-X730 (Dimensity 9400+ 4+3+1 shared-L3) A/B showed mode 1 (shared big cluster cpu4-7,
+    // workers isolated on cpu0-3) beats mode 2/5/6 on both Kakariko (96.55% <=3V) and Zora (91.66% <=3V).
+    // Modes 5/6 remain available as opt-in via LARECOMP_CPU_AFFINITY=5|6.
     plat_cpu_set_auto_affinity(mali_high_fps ? 1 : oryon_turnip ? 3 : 0);
 }
 
@@ -2246,11 +2260,14 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     uint64_t bench_acq_t = bench_clock();
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_ACQUIRE, 0);  // (freeze watchdog)
-    if (render_start) s->acquire = plat_now_ns();
+    uint64_t acq_t0 = plat_now_ns();
+    if (render_start) s->acquire = acq_t0;
 #endif
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
-    if (render_start) s->acquired = plat_now_ns();
+    uint64_t acq_t1 = plat_now_ns();
+    if (acq_t1 > acq_t0) vk_async_note_block_wait_ns(acq_t1 - acq_t0);
+    if (render_start) s->acquired = acq_t1;
     vk_wd_leave(wd_mark);
 #endif
     bench_elapsed(BP_ACQUIRE_NS, bench_acq_t);
@@ -2266,9 +2283,12 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
 #ifdef __ANDROID__
         s->render = 0;  // A retry would combine multiple acquires with swapchain reconstruction.
         wd_mark = vk_wd_enter(WD_R_ACQUIRE, 1);
+        acq_t0 = plat_now_ns();
 #endif
         r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
+        acq_t1 = plat_now_ns();
+        if (acq_t1 > acq_t0) vk_async_note_block_wait_ns(acq_t1 - acq_t0);
         vk_wd_leave(wd_mark);
 #endif
         bench_elapsed(BP_ACQUIRE_NS, bench_acq_t);
@@ -2374,7 +2394,7 @@ static uint64_t present_asked;  // when the game's thread handed over the frame 
 
 static void poll_past_presents(uint64_t p) {
     VkPastPresentationTimingGOOGLE past[16];
-    uint64_t a = 0;
+    uint64_t a = 0, a_margin = 0;
     uint32_t a_id = 0;
     VkResult pr = VK_SUCCESS;
     int iters = 0;
@@ -2389,6 +2409,7 @@ static void poll_past_presents(uint64_t p) {
             if (past[i].actualPresentTime > a) {
                 a = past[i].actualPresentTime;
                 a_id = past[i].presentID;
+                a_margin = past[i].presentMargin;
             }
         }
     } while (pr == VK_INCOMPLETE && ++iters < 16);
@@ -2396,12 +2417,15 @@ static void poll_past_presents(uint64_t p) {
     if (a <= cur_anchor) return;
     if (mali_40fps_pacer_active()) {
         uint64_t shifts_before = g_mali_pacer.phase_shift_count;
-        mali_pacer_observe_present(&g_mali_pacer, a_id, a, p, true);
-        if (g_mali_pacer.phase_shift_count > shifts_before) {
+        uint64_t pb_before = g_mali_pacer.phase_pullback_count;
+        mali_pacer_observe_present_ex(&g_mali_pacer, a_id, a, a_margin, p, true);
+        if (g_mali_pacer.phase_shift_count > shifts_before || g_mali_pacer.phase_pullback_count > pb_before) {
             static uint64_t logged_shifts;
             if (logged_shifts++ < 24)
-                LOG("[pace] mali 120Hz phase escape +1 VSync (shifts=%llu, steps=%u)\n",
-                    (unsigned long long)g_mali_pacer.phase_shift_count, g_mali_pacer.phase_shift_steps);
+                LOG("[pace] mali 120Hz phase %s (shifts=%llu, net=%d, pullbacks=%llu)\n",
+                    g_mali_pacer.phase_shift_count > shifts_before ? "escape +1 VSync" : "pullback -1 VSync",
+                    (unsigned long long)g_mali_pacer.phase_shift_count, g_mali_pacer.net_phase_steps,
+                    (unsigned long long)g_mali_pacer.phase_pullback_count);
         }
     }
     if (cur_anchor && p) {
@@ -2673,6 +2697,11 @@ static bool vk_frame_end_ex(const char *shot_path) {
         else if (g_present_at > plat_now_ns()) plat_sleep_until_ns(g_present_at);
         g_present_at = 0;
     } else if (mali_40fps_pacer_active()) {
+        uint32_t rgen = atomic_load_explicit(&g_mali_pacer_recenter_gen, memory_order_acquire);
+        if (rgen != g_mali_pacer_applied_recenter_gen) {
+            g_mali_pacer_applied_recenter_gen = rgen;
+            mali_pacer_recenter(&g_mali_pacer);
+        }
         uint64_t vp = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
         if (display_timing) poll_past_presents(vp);
         uint64_t desired = mali_pacer_next_present_ex(&g_mali_pacer, plat_now_ns(), vp, framepace_target(),
@@ -2713,8 +2742,10 @@ static bool vk_frame_end_ex(const char *shot_path) {
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
     vk_queue_lock(false);
 #ifdef __ANDROID__
+    uint64_t pres_ret_ns = plat_now_ns();
+    if (pres_ret_ns > queued) vk_async_note_block_wait_ns(pres_ret_ns - queued);
     if (s) {
-        s->returned = plat_now_ns();
+        s->returned = pres_ret_ns;
         s->present = queued;
     }
     vk_wd_leave(wd_mark);

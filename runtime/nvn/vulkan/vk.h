@@ -303,7 +303,9 @@ uint64_t vk_adpf_target_ns(void);
 void vk_late_latch_reset(void);
 bool vk_mali_40fps_pacer_env_on(void);
 uint64_t vk_mali_pacer_step_ns(void);
+void vk_mali_pacer_recenter(void);
 void vk_async_note_present_sleep_ns(uint64_t ns);
+void vk_async_note_block_wait_ns(uint64_t ns);
 #endif
 
 #ifdef __ANDROID__

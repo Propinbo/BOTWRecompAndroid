@@ -357,9 +357,14 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         }
         if (!world_since || !world || now - world_since < (uint64_t)LAG_SETTLE) lag = 0;
         static bool was_on;
-        if ((lag > 0) != was_on && (was_on = lag > 0))
+        if ((lag > 0) != was_on && (was_on = lag > 0)) {
             LOG("[synclag] on at frame %llu (the world back since frame %llu, settle %d)\n", (unsigned long long)now,
                 (unsigned long long)world_since, (int)LAG_SETTLE);
+#ifdef __ANDROID__
+            extern void vk_mali_pacer_recenter(void);
+            vk_mali_pacer_recenter();
+#endif
+        }
     }
     extern int vk_ab(const char *what);
     int ab = vk_ab("synclag");
