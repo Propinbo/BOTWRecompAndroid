@@ -724,8 +724,14 @@ ShaderPack *vk_shader_pack_global(void) {
 
 bool vk_shader_pack_allow_loose_fallback(void) {
     if (!g_shader_pack.open_ok) return true;
-    if (!g_shader_pack_loose_dir_present) return false;
     if (g_shader_pack_fallback_mode <= 0) return false;
+#ifdef LARECOMP_STANDALONE_TEST
+    if (!g_shader_pack_loose_dir_present) {
+        struct stat st;
+        if (stat("cache/spirv", &st) == 0 && S_ISDIR(st.st_mode)) return true;
+    }
+#endif
+    if (!g_shader_pack_loose_dir_present) return false;
     if (g_shader_pack_fallback_mode >= 2) return true;
     /* Once loose cache/spirv has been fully imported into shader_cache.pack, skip redundant FUSE misses
      * while preserving the untouched loose directory for instant LARECOMP_SHADER_PACK=0 rollback. */

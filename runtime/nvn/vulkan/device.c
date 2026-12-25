@@ -3460,9 +3460,13 @@ static void quick_exit_handler(void) {
         vkDeviceWaitIdle(g_vk.dev);
 #endif
         if (trace) LOG("[vk] exit: saving the pipeline cache\n");
+        extern void vk_precompile_stop_and_drain(void);
+        extern void vk_pipe_manifest_flush(void);
         extern void vk_shader_pack_flush(void);
         extern void vk_astc_pack_report(const char *where);
         extern void vk_astc_pack_drain_and_flush(void);
+        vk_precompile_stop_and_drain();
+        vk_pipe_manifest_flush();
         vk_shader_pack_flush();
         vk_astc_pack_report("exit");
         vk_astc_pack_drain_and_flush();
@@ -4030,9 +4034,11 @@ int ui_run(void) {
 #ifdef __ANDROID__
             if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) {
                 extern void vk_prewarm_flush_now(void);  // (exec.c, pipeline_prewarm.inc: the learned pipeline list, if it grew)
+                extern void vk_pipe_manifest_flush(void);
                 extern void vk_shader_pack_flush(void);
                 extern void vk_astc_pack_drain_and_flush(void);
                 vk_prewarm_flush_now();
+                vk_pipe_manifest_flush();
                 vk_shader_pack_flush();
                 vk_astc_pack_drain_and_flush();
                 vk_pipeline_cache_save();  // (may not come back)

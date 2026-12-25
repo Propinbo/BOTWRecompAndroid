@@ -176,6 +176,10 @@ void maxwell_trim_outputs(ShaderInfo *vs, uint32_t keep);
 uint32_t maxwell_screen_linear_mask(const uint8_t *blob, size_t max_size);
 // Constants immediately following code, with their actual readable byte count (zero disables table inspection).
 ShaderInfo *maxwell_translate_bounded(const uint8_t *code, size_t max_size, size_t const_size, int stage, const ShaderKey *key);
+// Fast static pre-filter for romfs shader archives (rejects bad SPH, SULD/SUST, TLDS.2D.MS, TLD.MS).
+bool maxwell_precheck_supported(const uint8_t *blob, size_t max_size, int stage);
+// Initialize one-time translator environment flags before launching multi-threaded pre-translation workers.
+void maxwell_init_env(void);
 void maxwell_free(ShaderInfo *s);
 // Disassemble for debugging (writes text to f).
 void maxwell_disassemble(const uint8_t *code, size_t max_size, int stage, void *file);

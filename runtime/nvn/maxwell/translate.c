@@ -16,9 +16,13 @@
 #endif
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #include "shader.h"
 // fragment output kinds (ShaderKey rt_kind): 1 / 2 signed / unsigned integer; 5 / 6 unsigned 16 / 8-bit, 7 / 8 signed
@@ -612,10 +616,33 @@ static void write_tex_result(Ctx *c, int slot, const char *call, uint32_t mask, 
     sp(&c->body, "    }\n");
 }
 
+static int mw_env_vs_snap = 1, mw_env_fs_snap = 0, mw_env_gather_snap = 1;
+static int mw_env_clamp_step = 1, mw_env_unorm_round = 1, mw_env_annotate = 0;
+#ifndef _WIN32
+static pthread_once_t mw_env_once = PTHREAD_ONCE_INIT;
+#else
+static _Atomic int mw_env_done = 0;
+#endif
+static void mw_env_init_impl(void) {
+    mw_env_vs_snap = getenv("LARECOMP_NO_VS_SNAP") == NULL;
+    mw_env_fs_snap = getenv("LARECOMP_FS_SNAP") != NULL;
+    mw_env_gather_snap = getenv("LARECOMP_NO_GATHER_SNAP") == NULL;
+    mw_env_clamp_step = getenv("LARECOMP_NO_STEP_CLAMP") == NULL;
+    mw_env_unorm_round = getenv("LARECOMP_NO_UNORM_ROUND") == NULL;
+    mw_env_annotate = getenv("LARECOMP_SAVE_MSL") != NULL;
+}
+void maxwell_init_env(void) {
+#ifndef _WIN32
+    pthread_once(&mw_env_once, mw_env_init_impl);
+#else
+    if (!atomic_exchange(&mw_env_done, 1)) mw_env_init_impl();
+#endif
+}
+
 // Integer texel coordinates in guest units -> the (possibly larger) allocation of texture slot `slot`.
 static const char *RSC2(Ctx *c, int slot, const char *fmt, ...) {
-    static char bufs[4][1024];
-    static int bi;
+    static __thread char bufs[4][1024];
+    static __thread int bi;
     char *o = bufs[bi++ & 3];
     char inner[700];
     va_list ap;
@@ -631,8 +658,8 @@ static const char *RSC2(Ctx *c, int slot, const char *fmt, ...) {
 // Texel offsets are in guest texels: a scaled allocation (render-target scaling) has scale as many per guest texel,
 // so an offset moves the coordinates by offset * scale / allocated size (rscale[1 + slot])
 static const char *off_scale(Ctx *c, int slot, int comps) {
-    static char bufs[4][48];
-    static int bi;
+    static __thread char bufs[4][48];
+    static __thread int bi;
     char *o = bufs[bi++ & 3];
     c->uses_rscale = true;
     snprintf(o, 48, " * rscale[%d].%s", slot + 1, comps == 1 ? "x" : "xy");
@@ -705,11 +732,9 @@ static void glsl_sample(Ctx *c, char *out, int slot, const char *const *co, cons
         // that texel exactly, while the Adreno's finer weights blended in a trace of the next one - the edges' heights
         // differed and the ground showed a grid of dotted cracks, denser at higher resolutions (issue #21; with nearest
         // filtering they were gone, 2026-10-27). LARECOMP_NO_VS_SNAP=1: not rounded.
-        static int snap = -1, fs_snap = -1;
-        if (snap < 0) snap = getenv("LARECOMP_NO_VS_SNAP") == NULL;
-        if (fs_snap < 0) fs_snap = getenv("LARECOMP_FS_SNAP") != NULL;  // (diagnosis: fragment lookups too, at level 0's texels)
-        if (!soft_lin && ((snap && c->stage == STAGE_VERTEX && !t->shadow && lod_kind == 1) ||
-                          (fs_snap && c->stage == STAGE_FRAGMENT && !t->shadow))) {
+        maxwell_init_env();
+        if (!soft_lin && ((mw_env_vs_snap && c->stage == STAGE_VERTEX && !t->shadow && lod_kind == 1) ||
+                          (mw_env_fs_snap && c->stage == STAGE_FRAGMENT && !t->shadow))) {
             char raw[1600];
             snprintf(raw, sizeof raw, "%s", xs);
             snprintf(xs, sizeof xs, "(floor((%s) * vec2(tsize%d(%s).xy) * 256.0f + 0.5f) / (vec2(tsize%d(%s).xy) * 256.0f))",
@@ -775,9 +800,8 @@ static void glsl_gather(Ctx *c, char *out, int slot, const char *const *co, cons
         // that way: by the blades of grass it shaded dark dots, in rows and columns across the screen where the
         // interpolation's error changes sign (2026-10-28; the dots on grassy ground at more than 50% resolution, in
         // both modes, and also in Switch emulators on Adreno). LARECOMP_NO_GATHER_SNAP=1: not rounded.
-        static int snap = -1;
-        if (snap < 0) snap = getenv("LARECOMP_NO_GATHER_SNAP") == NULL;
-        if (snap) {
+        maxwell_init_env();
+        if (mw_env_gather_snap) {
             char raw[1600];
             snprintf(raw, sizeof raw, "%s", xs);
             snprintf(xs, sizeof xs, "((floor((%s) * vec2(tsize%d(0).xy) * 256.0f + 0.5f) + 0.25f) / (vec2(tsize%d(0).xy) * 256.0f))",
@@ -1205,8 +1229,9 @@ static void emit_tmml(Ctx *c, uint64_t w, bool bindless, uint32_t pc) {
                 if ((tex || texs) && (int)bits(x, 8, 8) == a) index = (uint32_t)bits(x, 36, 13), found = true;
             }
         if (!found) {  // no texture to ask: LOD 0 (the finest level) rather than no draw at all
-            static int told;
-            if (!told++) fprintf(stderr, "[shader] TMML.B with no known texture (pc %#x): LOD 0\n", pc);
+            static _Atomic int told;
+            if (!atomic_fetch_add_explicit(&told, 1, memory_order_relaxed))
+                fprintf(stderr, "[shader] TMML.B with no known texture (pc %#x): LOD 0\n", pc);
             int n = 0;
             for (int i = 0; i < 4; i++)
                 if (mask & (1u << i)) {
@@ -1448,10 +1473,9 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             // of spikes for a few frames (at 30 fps too: the game's own). The reciprocal of that step, and only that,
             // reads it at no less than 0.5: slow motion no longer lengthens them (the stretch of 60 fps without it).
             // LARECOMP_NO_STEP_CLAMP=1: as the game does.
-            static int clamp_step = -1;
-            if (clamp_step < 0) clamp_step = getenv("LARECOMP_NO_STEP_CLAMP") == NULL;
+            maxwell_init_env();
             uint32_t bank, off;
-            if (clamp_step && c->stage == STAGE_VERTEX && handle_cbuf(c, pc, a, &bank, &off) && bank == 10 && off == 0x2c)
+            if (mw_env_clamp_step && c->stage == STAGE_VERTEX && handle_cbuf(c, pc, a, &bank, &off) && bank == 10 && off == 0x2c)
                 sprintf(t, "(1.0f / max(%s, 0.5f))", x);
             else
                 sprintf(t, "(1.0f / %s)", x);
@@ -1557,9 +1581,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         int rnd = (int)bits(w, 39, 2);
         bool sgn = bits(w, 12, 1), i16 = bits(w, 8, 2) == 1;
         static const char *const rf[] = {"rint", "floor", "ceil", "trunc"};
-        static int unorm_round = -1;  // (LARECOMP_NO_UNORM_ROUND=1: truncated as written)
-        if (unorm_round < 0) unorm_round = getenv("LARECOMP_NO_UNORM_ROUND") == NULL;
-        if (rnd == 3 && unorm_round && OPM(0x5cb0000000000000ull, 0xfff8000000000000ull) && bits(w, 10, 2) == 2 &&
+        maxwell_init_env();
+        if (rnd == 3 && mw_env_unorm_round && OPM(0x5cb0000000000000ull, 0xfff8000000000000ull) && bits(w, 10, 2) == 2 &&
             scaled_by_255(c, pc, (int)bits(w, 20, 8)))
             rnd = 0;
         if (i16)
@@ -3945,8 +3968,8 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     }
     // translate
     bool dbg = maxwell_dbg_code && blob == maxwell_dbg_code && stage == STAGE_FRAGMENT;
-    static int annotate = -1;
-    if (annotate < 0) annotate = getenv("LARECOMP_SAVE_MSL") != NULL;
+    maxwell_init_env();
+    int annotate = mw_env_annotate;
     c->branchy = any_branch;
     if (c->glsl && any_branch && maxwell_static_stacks) {
         c->flow_to = malloc(end * sizeof *c->flow_to + 4);
@@ -4142,6 +4165,47 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     free(c->body.buf);
     free(c);
     return info;
+}
+
+bool maxwell_precheck_supported(const uint8_t *blob, size_t max_size, int stage) {
+    if (!blob) return false;
+    size_t code_off = (stage == STAGE_COMPUTE) ? 0u : 0x80u;
+    if (max_size <= code_off + 8u) return false;
+    if (stage != STAGE_COMPUTE) {
+        if (stage != STAGE_VERTEX && stage != STAGE_FRAGMENT) return false;
+        uint32_t magic = 0, w0 = 0;
+        memcpy(&magic, blob, 4);
+        memcpy(&w0, blob + 0x30, 4);
+        if (magic != 0x12345678u) return false;
+        uint32_t sph_t = w0 & 0x1Fu, ver = (w0 >> 5) & 0x1Fu, sh_t = (w0 >> 10) & 0xFu;
+        if (ver != 3u) return false;
+        if (stage == STAGE_VERTEX && !(sph_t == 1u && sh_t == 1u)) return false;
+        if (stage == STAGE_FRAGMENT && !(sph_t == 2u && sh_t == 5u)) return false;
+    }
+    const uint8_t *code = blob + code_off;
+    size_t nw = (max_size - code_off) / 8u;
+    if (nw > 65536u) nw = 65536u;
+    bool saw_inst = false;
+    for (size_t i = 0; i < nw; i++) {
+        if ((i & 3u) == 0u) continue;
+        uint64_t w;
+        memcpy(&w, code + i * 8u, 8);
+        if (w == 0 && i > 4u) break;
+        if ((w & 0xfff0000000000000ull) == 0xe240000000000000ull && sbits(w, 20, 24) == -8 && saw_inst) break;
+        saw_inst = true;
+        uint32_t top12 = (uint32_t)(w >> 52);
+        if (top12 >= 0xea0u && top12 <= 0xebfu) return false;  /* SULD / SUST / SUATOM / SURED */
+        if ((w & 0xf600000000000000ull) == 0xd200000000000000ull) {  /* TLDS */
+            int info = (int)bits(w, 53, 4);
+            if (info != 0 && info != 1 && info != 2 && info != 4 && info != 5 && info != 7 && info != 8 && info != 12)
+                return false;  /* TLDS.2D.MS and unsupported forms */
+        } else if ((w & 0xf600000000000000ull) == 0xd000000000000000ull) {  /* TEXS */
+            if ((int)bits(w, 53, 4) > 13) return false;
+        } else if ((w & 0xffc0000000000000ull) == 0xdc00000000000000ull) {  /* TLD full */
+            if (bits(w, 50, 1)) return false;  /* TLD.MS */
+        }
+    }
+    return saw_inst;
 }
 
 void maxwell_free(ShaderInfo *s) {

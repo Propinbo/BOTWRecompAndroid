@@ -1061,7 +1061,8 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
     bool measure_decode = bench_on();
     uint64_t decode_start = (decode_ns || measure_decode) ? SDL_GetTicksNS() : 0;
 
-    AstcPack *apk = vk_astc_pack_global();
+    /* Skip dynamic GPU-rendered BC shadow targets so transient readbacks never pollute astc_cache.pack. */
+    AstcPack *apk = b->bc_shadow ? NULL : vk_astc_pack_global();
     bool apk_allow_low_ratio = false;
     bool apk_eligible = apk && out_size <= ASTC_PACK_MAX_RAW &&
                         astc_pack_format_eligible((uint32_t)b->bc_vf, (uint32_t)b->format, wb, hb,
