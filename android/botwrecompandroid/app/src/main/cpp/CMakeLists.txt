@@ -46,6 +46,21 @@ file(GLOB VK_SRC CONFIGURE_DEPENDS ${R}/runtime/nvn/vulkan/*.c ${R}/runtime/nvn/
 # Frame generation (Lossless Scaling's LSFG, runtime/nvn/vulkan/lsfg, GPL-3.0-or-later: an APK built with it is
 # GPL-3.0-or-later as a whole - NOTICE.md). -DBOTW_LSFG=OFF (Gradle -PbotwLsfg=false): left out, a stub in its place.
 option(BOTW_LSFG "Lossless Scaling frame generation (GPL-3.0-or-later)" ON)
+option(LARECOMP_TABS11_SILICON "Dimensity 9400+ / SM-X730 ARMv9.2-A (no-MTE) silicon build profile" OFF)
+option(LARECOMP_DIMENSITY9500_SILICON "Dimensity 9500 / MT6993 ARMv9.3-A (no-MOPS, no-MTE) silicon build profile" OFF)
+option(LARECOMP_PGO_GENERATE "Build libmain.so with LLVM IRPGO instrumentation" OFF)
+option(LARECOMP_PGO_ALLOW_STALE "Allow reusing a PGO profile when cold setup files changed" OFF)
+set(LARECOMP_PGO_USE "" CACHE FILEPATH "Merged LLVM .profdata for PGO-use ThinLTO code layout")
+
+if(LARECOMP_TABS11_SILICON AND LARECOMP_DIMENSITY9500_SILICON)
+    message(FATAL_ERROR "Cannot enable both LARECOMP_TABS11_SILICON and LARECOMP_DIMENSITY9500_SILICON")
+endif()
+if(LARECOMP_PGO_GENERATE AND NOT "${LARECOMP_PGO_USE}" STREQUAL "")
+    message(FATAL_ERROR "Cannot enable both LARECOMP_PGO_GENERATE and LARECOMP_PGO_USE")
+endif()
+if(NOT "${LARECOMP_PGO_USE}" STREQUAL "" AND NOT EXISTS "${LARECOMP_PGO_USE}")
+    message(FATAL_ERROR "LARECOMP_PGO_USE file does not exist: ${LARECOMP_PGO_USE}")
+endif()
 if(BOTW_LSFG)
     file(GLOB LSFG_SRC CONFIGURE_DEPENDS ${R}/runtime/nvn/vulkan/lsfg/*.c)
     list(APPEND VK_SRC ${LSFG_SRC})
@@ -82,17 +97,68 @@ target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${IMGUI} $
                            ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common)
 target_compile_definitions(main PRIVATE
     VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR IMGUI_IMPL_VULKAN_USE_VOLK   # Vulkan from the loaded driver (volk)
-    VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
+    VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1
+    LARECOMP_BUILD_TYPE_IS_DEBUG=$<CONFIG:Debug>)
 if(HAVE_FFMPEG)
     target_link_libraries(main PRIVATE avcodec avformat avutil swscale)
 else()
     target_compile_definitions(main PRIVATE LARECOMP_NO_FFMPEG)
 endif()
-# -O2 -g whatever the Gradle build type (the Android runtime optimization flags): a debug build left the runtime at -O0, about half of the
-# game thread's time
-target_compile_options(main PRIVATE -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format  # (as on Linux: %llx for uint64_t)
-    $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
-target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m)
+if(LARECOMP_DIMENSITY9500_SILICON)
+    # Dimensity 9500 (C1-Pro/Premium/Ultra) ARMv9.3-A ISA: explicitly disable MOPS (+nomops, absent in
+    # MT6993 /proc/cpuinfo) and MTE (+nomemtag), tune for X925/C1, keep 16 KB ELF segments.
+    target_compile_options(main PRIVATE
+        -O3
+        -march=armv9.3-a+nomops+nomemtag+rcpc3+fp16fml+sve2-bitperm+sha3+sm4+sve2-aes+sve2-sha3+sve2-sm4
+        -mtune=cortex-x925
+        -mno-fix-cortex-a53-835769
+        -mno-outline
+        -flto=thin -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format
+        $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
+    target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m)
+    # (runtime/hle.h, ipc.h, main.c: tables in named sections found through __start_ / __stop_ symbols)
+    target_link_options(main PRIVATE
+        -O3 -flto=thin -mno-outline -Wl,--lto-O3 -Wl,--icf=safe -Wl,-z,max-page-size=16384 -Wl,-z,nostart-stop-gc)
+elseif(LARECOMP_TABS11_SILICON)
+    # Dimensity 9400+ (A720/X4/X925) common ARMv9.2-A ISA: explicitly disable MTE (+nomemtag)
+    # and SSBS (+nossbs, absent in SM-X730 AT_HWCAP), tune for X925, keep 16 KB ELF segments.
+    target_compile_options(main PRIVATE
+        -O3
+        -march=armv9.2-a+nomemtag+nossbs+sve2-bitperm+fp16fml+sha3+sm4+sve2-aes+sve2-sha3+sve2-sm4
+        -mtune=cortex-x925
+        -mno-fix-cortex-a53-835769
+        -mno-outline
+        -flto=thin -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format
+        $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
+    target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m)
+    # (runtime/hle.h, ipc.h, main.c: tables in named sections found through __start_ / __stop_ symbols)
+    target_link_options(main PRIVATE
+        -O3 -flto=thin -mno-outline -Wl,--lto-O3 -Wl,--icf=safe -Wl,-z,max-page-size=16384 -Wl,-z,nostart-stop-gc)
+else()
+    # Target ARMv8.2-a LSE/RCPC atomics + -O3 + ThinLTO for Android arm64 while keeping section tables intact.
+    target_compile_options(main PRIVATE -O3 -march=armv8.2-a+lse+rcpc -flto=thin -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format  # (as on Linux: %llx for uint64_t)
+        $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
+    target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m)
+    # (runtime/hle.h, ipc.h, main.c: tables in named sections found through __start_ / __stop_ symbols)
+    target_link_options(main PRIVATE -flto=thin -Wl,-z,nostart-stop-gc)
+endif()
+
+if(LARECOMP_PGO_GENERATE)
+    target_compile_definitions(main PRIVATE LARECOMP_PGO_INSTRUMENT=1)
+    target_compile_options(main PRIVATE -fprofile-generate -fprofile-continuous)
+    target_link_options(main PRIVATE -fprofile-generate -fprofile-continuous -Wl,-mllvm,-runtime-counter-relocation)
+elseif(NOT "${LARECOMP_PGO_USE}" STREQUAL "")
+    if(LARECOMP_PGO_ALLOW_STALE)
+        set(LARECOMP_PGO_STALE_FLAG -Wno-profile-instr-out-of-date)
+    else()
+        set(LARECOMP_PGO_STALE_FLAG -Werror=profile-instr-out-of-date)
+    endif()
+    target_compile_options(main PRIVATE
+        "-fprofile-use=${LARECOMP_PGO_USE}" -fsplit-machine-functions -Wno-profile-instr-unprofiled ${LARECOMP_PGO_STALE_FLAG})
+    target_link_options(main PRIVATE
+        "-fprofile-use=${LARECOMP_PGO_USE}" -fsplit-machine-functions -Wl,-mllvm,-enable-ext-tsp-block-placement=1 -Wl,--call-graph-profile-sort=cdsort)
+endif()
+
 # libs2nsr.so: S2NSR / S2NFG's NPU helper (android/s2nsr), loaded only in the app's :npu process (S2nsrService), the one
 # program that opens Qualcomm's QNN runtime; the game talks to it over a socket. Only with the SDK (its headers):
 # -DQNN_SDK_ROOT (Gradle -PbotwQnn)
@@ -106,5 +172,3 @@ if(QNN_SDK_ROOT)
     target_link_options(s2nsr PRIVATE -Wl,--no-undefined)
     target_link_libraries(s2nsr PRIVATE log dl m)
 endif()
-# (runtime/hle.h, ipc.h, main.c: tables in named sections found through __start_ / __stop_ symbols)
-target_link_options(main PRIVATE -Wl,-z,nostart-stop-gc)

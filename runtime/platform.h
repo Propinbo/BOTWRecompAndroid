@@ -32,6 +32,9 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
 // No-ops elsewhere (Windows tracks writes itself).
 void plat_write_tracking_enable(uint64_t lo, uint64_t hi);
 void plat_write_prepare(uint64_t addr, uint64_t size);
+uint64_t plat_wt_dirty_gen(void);
+bool plat_wt_range_has_hot(uint64_t addr, uint64_t size);
+int plat_wt_page_state(uint64_t addr);
 enum { PLAT_PROT_NONE = 0, PLAT_PROT_READ = 1, PLAT_PROT_RW = 3 };
 int plat_protect(uint64_t addr, uint64_t size, int prot);  // 0 on success
 #define PLAT_PAGE 0x4000ull  // largest page size we deal with (macOS 16K; multiple of Windows' 4K)
@@ -80,6 +83,7 @@ typedef struct {
     uint32_t cluster_mhz[8];
     float cpu_pct;                 // this process's CPU time, as a share of all cores
     uint32_t rss_mb, avail_mb;     // this process's memory, the system's available memory
+    uint32_t anon_huge_mb;         // AnonHugePages from /proc/self/smaps_rollup
     float soc_temp_c;              // a thermal zone the app may read
     float batt_temp_c, batt_pct, watts;  // from the activity (BatteryManager)
     int thermal;                   // PowerManager thermal status: 0 none ... 6 shutdown
@@ -87,6 +91,8 @@ typedef struct {
     int plugged;                   // BatteryManager's EXTRA_PLUGGED: 0 on battery, else the charger's kind
 } PlatDeviceStats;
 void plat_device_stats(PlatDeviceStats *out);
+uint32_t plat_proc_anon_huge_mb(void);
+bool plat_proc_cpu_ticks(uint64_t *ticks_out, uint64_t *ns_out);
 // ADPF: the calling thread's work for a frame (busy, ns) and its target (the frame time it must fit)
 void plat_frame_work(uint64_t work_ns, uint64_t target_ns);
 // (the presenting thread: cpu_ns is the frame's critical path - the longer of its own and the render thread's work -,
@@ -105,11 +111,51 @@ typedef struct {
     int game_cpu, render_cpu;  // the core each last ran on (-1: unknown)
 } PlatAdpfStats;
 void plat_adpf_stats(PlatAdpfStats *out);
-#ifdef __ANDROID__
+#ifndef PLAT_CPU_ROLE_DEFINED
+#define PLAT_CPU_ROLE_DEFINED
+enum {
+    PLAT_CPU_ROLE_ALL = 0,
+    PLAT_CPU_ROLE_RENDER = 1,
+    PLAT_CPU_ROLE_PRESENT = 2,
+    PLAT_CPU_ROLE_GUEST_HOT = 3,
+    PLAT_CPU_ROLE_WORKER = 4,
+    PLAT_CPU_ROLE_AUX = 5,
+};
+#endif
+#ifndef PLAT_CPU_AFFINITY_X925_SOLO
+#define PLAT_CPU_AFFINITY_X925_SOLO 4
+#endif
+int plat_cpu_affinity_mode(void);  // 0=off, 1=cluster (4-7 / 6-7), 2=split, 3=render+present & workers, 4=X925 solo
+void plat_cpu_set_auto_affinity(int mode);  // sets default affinity mode when LARECOMP_CPU_AFFINITY env var is unset
+uint32_t plat_cpu_affinity_epoch(void);
+void plat_cpu_reapply_affinity(void);
+void plat_adpf_on_resume(void);
+void vk_android_on_resume(void);
+bool plat_cpu_is_dual_6plus2(void);
+bool plat_adpf_guests_enabled(void);  // true when hot guest tids should be added to ADPF session
+bool plat_worker_thread_pin(void);  // binds calling worker to worker_mask when mode != 0; returns true if pinned
+void plat_render_thread_pin(void);
+bool plat_render_verify_solo_affinity(void);  // self-healing check in mode 4: falls back to big cluster on kernel reset
+uint64_t plat_cpu_role_mask(int role);
+uint64_t plat_cpu_all_cores_mask(void);
+bool plat_thread_pin_role(int32_t tid, int role);  // tid==0 means calling thread
+void plat_adpf_set_guest_tids(const int32_t *tids, int count);
+// Request a preferred display refresh rate via Display.Mode (0 clears the preference).
+bool plat_set_preferred_display_hz(float hz);
+float plat_live_display_hz(void);
+uint32_t plat_live_display_hz_gen(void);
+uint64_t plat_live_display_hz_ns(void);
+// Display HDR capabilities and Android 16 Window color mode / desiredHdrHeadroom control.
+bool plat_hdr_supported(void);
+float plat_hdr_max_nits(void);
+float plat_hdr_sdr_ratio(void);
+bool plat_set_window_hdr(bool enable, float desired_headroom);
+void plat_hdr_probe_now(void);
+float plat_display_brightness_norm(void);
+uint32_t plat_display_brightness_snap_gen(void);
 // A new thread back on every core: threads inherit the creating thread's affinity, and the presenting thread is
 // pinned to the fastest cores (platform/android.c)
 void plat_thread_unpin(void);
-#endif
 #endif
 
 #ifdef __cplusplus

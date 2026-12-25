@@ -23,13 +23,17 @@ import android.app.AlertDialog;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.database.ContentObserver;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.content.IntentFilter;
 import android.content.res.AssetManager;
+import android.hardware.display.DisplayManager;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -37,8 +41,13 @@ import android.os.PowerManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.view.Display;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
 
@@ -59,6 +68,18 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static final String TAG = "BOTWRecompAndroid";
     private static String bootState;
     private static native void nativeMemoryPressure(int level, long available, long total, long threshold, boolean low, int pss);
+    private static native void nativeOnResume();
+    private static native void nativeHdrDisplayInfo(boolean hdr10, boolean hlg, float maxNits, float sdrRatio);
+    private static native void nativeDisplayBrightness(float norm, boolean snap);
+    private static native void nativeDisplayRefreshHz(float hz);
+    private boolean hdrRatioListenerRegistered;
+    private ContentObserver brightnessObserver;
+    private DisplayManager.DisplayListener displayRefreshListener;
+    private float lastPushedRefreshHz = -1.0f;
+    private boolean benchmarkMode;
+    private boolean benchCleanOnlyExit;
+    private long lastHeadroomMs = 0L;
+    private float cachedHeadroom = -1.0f;
 
     // ---- Controllers SDL has no gamepad mapping for (#370; runtime/hle/input.c input_raw_pad_*). Android lists them as a
     // gamepad or joystick and sends their buttons and axes in its standard layout (KEYCODE_BUTTON_*, AXIS_*), so those events
@@ -287,6 +308,28 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         } catch (IOException | ErrnoException e) {
             Log.e(TAG, "setup: " + e);
         }
+        boolean benchCleanReq = false;
+        try {
+            String bench = Os.getenv("LARECOMP_BENCHMARK");
+            benchmarkMode = (bench != null && !bench.isEmpty());
+            boolean recentsNow = getIntent() != null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+            String cleanEnv = Os.getenv("LARECOMP_BENCHMARK_CLEAN");
+            boolean cleanExtra = getIntent() != null && getIntent().getBooleanExtra("bench_clean", false);
+            if (!recentsNow && (cleanExtra || (cleanEnv != null && !cleanEnv.isEmpty() && !"0".equals(cleanEnv.trim())))) {
+                benchCleanReq = true;
+            }
+        } catch (Throwable ignored) {
+            benchmarkMode = false;
+        }
+        if (benchCleanReq) {
+            cleanBenchScratchDirs();
+            if (!benchmarkMode) {
+                benchCleanOnlyExit = true;
+                super.onCreate(state);
+                finish();
+                return;
+            }
+        }
         self = this;
         setShowWhenLocked(true);
         setTurnScreenOn(true);
@@ -294,6 +337,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         // SDL's own immersive full screen (no status / navigation bar, the camera cutout used): SDL's onCreate asks
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
+        applyStrictImmersive();
+        probeHdrCapabilities();
+        registerBrightnessObserver();
+        pushDisplayBrightness(true);
+        registerDisplayRefreshListener();
+        pushDisplayRefreshHz(getDisplay());
         watchMap = new WatchMapServer(this);
         coopVoiceTest = new CoopVoiceTest(this);
         coopVoiceRoom = new CoopVoiceRoom(this);
@@ -306,6 +355,15 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (benchCleanOnlyExit) return;
+        applyStrictImmersive();
+        probeHdrCapabilities();
+        pushDisplayBrightness(true);
+        pushDisplayRefreshHz(getDisplay());
+        try {
+            nativeOnResume();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
         stats.post(report);
         if (watchMap != null) watchMap.resume();
         if (coopVoiceRoom != null) coopVoiceRoom.foreground(true);
@@ -314,6 +372,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected void onPause() {
+        if (benchCleanOnlyExit) {
+            super.onPause();
+            return;
+        }
         try {
             nativeLogSync();  // (the log file closed and opened again: some providers write it out only on close, #634)
         } catch (Throwable t) {
@@ -332,12 +394,31 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        if (benchCleanOnlyExit) {
+            super.onDestroy();
+            return;
+        }
         gameOn = false;
         GameKeepAlive.stop(this);
         android.hardware.input.InputManager im = (android.hardware.input.InputManager) getSystemService(Context.INPUT_SERVICE);
         if (im != null) im.unregisterInputDeviceListener(rawPadListener);
         if (coopVoiceRoom != null) coopVoiceRoom.close();
         if (coopVoiceTest != null) coopVoiceTest.close();
+        if (brightnessObserver != null) {
+            try {
+                getContentResolver().unregisterContentObserver(brightnessObserver);
+            } catch (Throwable ignored) {
+            }
+            brightnessObserver = null;
+        }
+        if (displayRefreshListener != null) {
+            try {
+                DisplayManager dm = getSystemService(DisplayManager.class);
+                if (dm != null) dm.unregisterDisplayListener(displayRefreshListener);
+            } catch (Throwable ignored) {
+            }
+            displayRefreshListener = null;
+        }
         super.onDestroy();
     }
 
@@ -350,6 +431,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (benchCleanOnlyExit) return;
+        if (hasFocus) {
+            applyStrictImmersive();
+            pushDisplayBrightness(true);
+            pushDisplayRefreshHz(getDisplay());
+        }
         if (!hasFocus && coopVoiceTest != null) coopVoiceTest.interrupt();
         if (coopVoiceRoom != null) coopVoiceRoom.windowFocus(hasFocus);
     }
@@ -367,11 +454,87 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         super.onRequestPermissionsResult(requestCode, permissions, results);
     }
 
+    // Latches uA vs mA once per process and suppresses charger-confounded readings when plugged.
+    static final class BatteryPowerEstimator {
+        private int unitScale = 0; // 0: unlatched, 1: uA, 1000: legacy mA HAL
+        private int maVotes = 0;
+        private boolean loggedLatch = false;
+        private boolean loggedVoltageSource = false;
+
+        private static boolean validCurrent(long v) {
+            return v != Long.MIN_VALUE && v != Integer.MIN_VALUE;
+        }
+
+        // Normalize battery voltage to mV, preferring valid sysfs voltage_now when EXTRA_VOLTAGE
+        // is missing or truncated to integer Volts (e.g. Oppo HAL reports voltage=4 for 4.48 V).
+        static int normalizeBatteryVoltageMv(int intentMv, long sysfsVoltageRaw) {
+            int sysfsMv = -1;
+            if (sysfsVoltageRaw >= 2500000L && sysfsVoltageRaw <= 12000000L) {
+                sysfsMv = (int) (sysfsVoltageRaw / 1000L);
+            } else if (sysfsVoltageRaw >= 2500L && sysfsVoltageRaw <= 12000L) {
+                sysfsMv = (int) sysfsVoltageRaw;
+            }
+            if (intentMv < 100 || intentMv > 15000) {
+                if (sysfsMv > 0) return sysfsMv;
+                if (intentMv >= 2 && intentMv <= 15) return intentMv * 1000;
+                return 0;
+            }
+            return intentMv;
+        }
+
+        synchronized float estimateWatts(int plugged, int intentMv, long sysfsVoltageRaw, long curNow, long curAvg) {
+            int mv = normalizeBatteryVoltageMv(intentMv, sysfsVoltageRaw);
+            if (!loggedVoltageSource && mv > 0 && (intentMv < 100 || sysfsVoltageRaw > 0)) {
+                loggedVoltageSource = true;
+                Log.i(TAG, String.format(java.util.Locale.US,
+                        "[power] battery voltage source: sysfs=%d intent=%d -> %d mV",
+                        sysfsVoltageRaw, intentMv, mv));
+            }
+            if (mv <= 0) return -1.0f;
+            long aNow = validCurrent(curNow) ? Math.abs(curNow) : -1L;
+            long aAvg = validCurrent(curAvg) ? Math.abs(curAvg) : -1L;
+            if (unitScale == 0) {
+                if (aNow >= 25000L || aAvg >= 25000L) {
+                    unitScale = 1;
+                } else if (plugged == 0 && aNow > 50L && aNow < 20000L && (aAvg < 0L || (aAvg > 50L && aAvg < 20000L))) {
+                    if (++maVotes >= 3) unitScale = 1000;
+                }
+                if (unitScale != 0 && !loggedLatch) {
+                    loggedLatch = true;
+                    Log.i(TAG, String.format(java.util.Locale.US,
+                            "[power] current unit latched: %s (now=%d avg=%d mv=%d)",
+                            unitScale == 1 ? "uA" : "mA", curNow, curAvg, mv));
+                }
+            }
+            if (plugged > 0 || aNow <= 0L || unitScale == 0) return -1.0f;
+            return (float) ((aNow * (double) unitScale) * (double) mv / 1e9);
+        }
+
+        synchronized float estimateWatts(int plugged, int mv, long curNow, long curAvg) {
+            return estimateWatts(plugged, mv, -1L, curNow, curAvg);
+        }
+    }
+
+    private static boolean sysfsVoltageDenied = false;
+
+    private static long readSysfsLong(String path) {
+        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(path))) {
+            String line = br.readLine();
+            if (line == null) return -1L;
+            return Long.parseLong(line.trim());
+        } catch (SecurityException se) {
+            return Long.MIN_VALUE;
+        } catch (Throwable t) {
+            return -1L;
+        }
+    }
+
+    private final BatteryPowerEstimator powerEstimator = new BatteryPowerEstimator();
     // Battery temperature, charge and power draw, and Android's thermal state (runtime/platform/android.c).
     private void reportDeviceStats() {
         try {
             Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            float temp = -1, pct = -1, watts = 0;
+            float temp = -1, pct = -1, watts = -1.0f;
             int plugged = -1;
             if (b != null) {
                 temp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -10) / 10f;
@@ -379,15 +542,28 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
                 if (level >= 0 && scale > 0) pct = level * 100f / scale;
                 int mv = b.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+                long sysfsV = -1L;
+                if ((mv < 100 || mv > 15000) && !sysfsVoltageDenied) {
+                    sysfsV = readSysfsLong("/sys/class/power_supply/battery/voltage_now");
+                    if (sysfsV == Long.MIN_VALUE) {
+                        sysfsVoltageDenied = true;
+                        sysfsV = -1L;
+                    }
+                }
                 BatteryManager bm = getSystemService(BatteryManager.class);
-                long now = bm != null ? Math.abs(bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)) : 0;
-                if (now > 0 && now < 20000) now *= 1000;  // (some devices report mA instead of uA)
-                watts = now * (float) mv / 1e9f;
+                long now = bm != null ? bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) : Long.MIN_VALUE;
+                long avg = bm != null ? bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE) : Long.MIN_VALUE;
+                watts = powerEstimator.estimateWatts(plugged, mv, sysfsV, now, avg);
             }
             PowerManager pm = getSystemService(PowerManager.class);
             int thermal = pm != null ? pm.getCurrentThermalStatus() : -1;
-            float headroom = pm != null ? pm.getThermalHeadroom(10) : -1;
-            nativeDeviceStats(temp, pct, watts, thermal, Float.isNaN(headroom) ? -1 : headroom, plugged);
+            long nowMs = android.os.SystemClock.elapsedRealtime();
+            if (pm != null && (lastHeadroomMs == 0L || (nowMs - lastHeadroomMs) >= 10500L)) {
+                lastHeadroomMs = nowMs;
+                float hr = pm.getThermalHeadroom(10);
+                cachedHeadroom = Float.isNaN(hr) ? -1.0f : hr;
+            }
+            nativeDeviceStats(temp, pct, watts, thermal, cachedHeadroom, plugged);
         } catch (Throwable t) {  // (also before libmain is loaded: UnsatisfiedLinkError)
             Log.w(TAG, "device stats: " + t);
         }
@@ -1790,6 +1966,358 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         } catch (Throwable t) {
             Log.w("BOTWRecompAndroid", "setWifiLock: " + t);
         }
+    }
+
+    // Cold-only unrooted scratch janitor: removes ONLY direct `_bench_*` entries under app external files/,
+    // never touching saves, INI, caches, or symlinks pointing outside the app's external files root.
+    private static void deleteBenchEntrySafe(java.nio.file.Path canonRoot, File entry, long[] stats) {
+        if (entry == null || !entry.exists()) return;
+        try {
+            java.nio.file.Path p = entry.toPath();
+            if (java.nio.file.Files.isSymbolicLink(p)) {
+                if (entry.delete()) stats[0]++;
+                return;
+            }
+            java.nio.file.Path canon = entry.getCanonicalFile().toPath();
+            if (!canon.startsWith(canonRoot) || canon.equals(canonRoot)) return;
+            if (entry.isDirectory()) {
+                File[] children = entry.listFiles();
+                if (children != null) {
+                    for (File c : children) deleteBenchEntrySafe(canonRoot, c, stats);
+                }
+            } else {
+                stats[1] += Math.max(0L, entry.length());
+            }
+            if (entry.delete()) stats[0]++;
+        } catch (Throwable t) {
+            Log.w(TAG, "[bench-clean] skip " + entry + ": " + t);
+        }
+    }
+
+    private void cleanBenchScratchDirs() {
+        try {
+            File ext = getExternalFilesDir(null);
+            if (ext == null || !ext.isDirectory()) return;
+            java.nio.file.Path canonRoot = ext.getCanonicalFile().toPath();
+            File[] kids = ext.listFiles();
+            if (kids == null) return;
+            long[] stats = new long[2];
+            int rootsRemoved = 0;
+            for (File k : kids) {
+                String n = k.getName();
+                if (n == null || !n.startsWith("_bench_")) continue;
+                long before = stats[0];
+                deleteBenchEntrySafe(canonRoot, k, stats);
+                if (stats[0] > before) rootsRemoved++;
+            }
+            Log.i(TAG, String.format(java.util.Locale.US,
+                    "[bench-clean] removed %d _bench_* root(s), %d total entries (%d bytes) under %s",
+                    rootsRemoved, stats[0], stats[1], canonRoot));
+        } catch (Throwable t) {
+            Log.w(TAG, "[bench-clean] failed: " + t);
+        }
+    }
+
+    // Pin or clear the activity window's preferredDisplayModeId at the current physical resolution
+    // so Android's SurfaceFlinger stays locked at e.g. 120.0 Hz for exact 1:3 (40 FPS) cadence.
+    public static boolean setPreferredDisplayHz(float targetHz) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return false;
+        try {
+            if (targetHz <= 0.0f) {
+                a.runOnUiThread(() -> {
+                    android.view.Window w = a.getWindow();
+                    if (w == null) return;
+                    android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                    if (lp.preferredDisplayModeId != 0 || lp.preferredRefreshRate != 0.0f) {
+                        lp.preferredDisplayModeId = 0;
+                        lp.preferredRefreshRate = 0.0f;
+                        w.setAttributes(lp);
+                        Log.i("BOTWRecompAndroid", "[vk] preferredDisplayModeId=0 (cleared)");
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            android.view.Surface sf = SDLActivity.getNativeSurface();
+                            if (sf != null && sf.isValid()) {
+                                sf.setFrameRate(0.0f, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                        android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                });
+                return true;
+            }
+            android.view.Display d = a.getDisplay();
+            if (d == null) return false;
+            android.view.Display.Mode cur = d.getMode();
+            android.view.Display.Mode best = null;
+            float bestDiff = 2.0f;
+            for (android.view.Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() != cur.getPhysicalWidth() || m.getPhysicalHeight() != cur.getPhysicalHeight())
+                    continue;
+                float diff = Math.abs(m.getRefreshRate() - targetHz);
+                if (diff <= bestDiff) {
+                    best = m;
+                    bestDiff = diff;
+                }
+            }
+            if (best == null) return false;
+            final int modeId = best.getModeId();
+            final float chosenHz = best.getRefreshRate();
+            a.runOnUiThread(() -> {
+                android.view.Window w = a.getWindow();
+                if (w == null) return;
+                android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                if (lp.preferredDisplayModeId != modeId || Math.abs(lp.preferredRefreshRate - chosenHz) >= 0.5f) {
+                    lp.preferredDisplayModeId = modeId;
+                    lp.preferredRefreshRate = chosenHz;
+                    w.setAttributes(lp);
+                    Log.i("BOTWRecompAndroid", String.format(java.util.Locale.US,
+                            "[vk] preferredDisplayModeId=%d preferredRefreshRate=%.2f Hz", modeId, chosenHz));
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        android.view.Surface sf = SDLActivity.getNativeSurface();
+                        if (sf != null && sf.isValid()) {
+                            sf.setFrameRate(chosenHz, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                                    android.view.Surface.CHANGE_FRAME_RATE_ALWAYS);
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w("BOTWRecompAndroid", "Surface.setFrameRate: " + t);
+                }
+            });
+            return true;
+        } catch (Throwable t) {
+            Log.w("BOTWRecompAndroid", "setPreferredDisplayHz: " + t);
+            return false;
+        }
+    }
+
+    private void applyStrictImmersive() {
+        try {
+            Window w = getWindow();
+            if (w == null) return;
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowManager.LayoutParams lp = w.getAttributes();
+                int wantCutout = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                if (lp.layoutInDisplayCutoutMode != wantCutout) {
+                    lp.layoutInDisplayCutoutMode = wantCutout;
+                    w.setAttributes(lp);
+                }
+                w.setDecorFitsSystemWindows(false);
+                WindowInsetsController c = w.getInsetsController();
+                if (c != null) {
+                    c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    c.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void pushDisplayRefreshHz(Display d) {
+        if (d == null) return;
+        try {
+            float hz = d.getRefreshRate();
+            if (hz <= 0.0f) {
+                Display.Mode mode = d.getMode();
+                if (mode != null) hz = mode.getRefreshRate();
+            }
+            if (!Float.isFinite(hz) || hz < 20.0f || hz > 480.0f) return;
+            if (lastPushedRefreshHz <= 0.0f || Math.abs(hz - lastPushedRefreshHz) >= 0.5f) {
+                lastPushedRefreshHz = hz;
+                Log.i(TAG, String.format(java.util.Locale.US, "[display] live refresh rate -> %.2f Hz", hz));
+            }
+            nativeDisplayRefreshHz(hz);
+        } catch (UnsatisfiedLinkError ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "pushDisplayRefreshHz: " + t);
+        }
+    }
+
+    private void registerDisplayRefreshListener() {
+        if (displayRefreshListener != null) return;
+        try {
+            final DisplayManager dm = getSystemService(DisplayManager.class);
+            if (dm == null) return;
+            displayRefreshListener = new DisplayManager.DisplayListener() {
+                @Override public void onDisplayAdded(int displayId) {}
+                @Override public void onDisplayRemoved(int displayId) {}
+                @Override
+                public void onDisplayChanged(int displayId) {
+                    Display d = getDisplay();
+                    if (d != null && d.getDisplayId() == displayId) pushDisplayRefreshHz(d);
+                }
+            };
+            dm.registerDisplayListener(displayRefreshListener, stats);
+        } catch (Throwable t) {
+            Log.w(TAG, "registerDisplayRefreshListener: " + t);
+            displayRefreshListener = null;
+        }
+    }
+
+    private int cachedBrightnessMax = 0;
+    private boolean loggedBrightnessSnap = false;
+
+    // Portable normalization for 8-bit (0..255) and 12-bit+ OEM (e.g. 2..4095) brightness scales.
+    private int resolveSystemBrightnessMax(int rawBrightness) {
+        if (cachedBrightnessMax <= 0) {
+            int maxB = 255;
+            try {
+                int id = android.content.res.Resources.getSystem().getIdentifier(
+                        "config_screenBrightnessSettingMaximum", "integer", "android");
+                if (id != 0) {
+                    int resMax = android.content.res.Resources.getSystem().getInteger(id);
+                    if (resMax > maxB) maxB = resMax;
+                }
+            } catch (Throwable ignored) {
+            }
+            if (maxB <= 255) {
+                long blMax = readSysfsLong("/sys/class/leds/lcd-backlight/max_brightness");
+                if (blMax > maxB && blMax <= 65535L) maxB = (int) blMax;
+            }
+            cachedBrightnessMax = maxB;
+        }
+        if (rawBrightness > cachedBrightnessMax) {
+            if (rawBrightness <= 4095) cachedBrightnessMax = 4095;
+            else if (rawBrightness <= 8191) cachedBrightnessMax = 8191;
+            else if (rawBrightness <= 16383) cachedBrightnessMax = 16383;
+            else cachedBrightnessMax = rawBrightness;
+        }
+        return cachedBrightnessMax;
+    }
+
+    private void pushDisplayBrightness(boolean snap) {
+        try {
+            int b = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, -1);
+            int maxB = 255;
+            float norm = -1.0f;
+            if (b >= 0) {
+                maxB = resolveSystemBrightnessMax(b);
+                norm = Math.max(0.0f, Math.min(1.0f, b / (float) maxB));
+            } else {
+                float bf = Settings.System.getFloat(getContentResolver(), "screen_brightness_float", -1.0f);
+                if (Float.isFinite(bf) && bf >= 0.0f) {
+                    norm = Math.max(0.0f, Math.min(1.0f, bf));
+                }
+            }
+            if (snap || !loggedBrightnessSnap) {
+                loggedBrightnessSnap = true;
+                Log.i(TAG, String.format(java.util.Locale.US,
+                        "[display] brightness raw=%d max=%d norm=%.3f (snap=%d)",
+                        b, maxB, norm, snap ? 1 : 0));
+            }
+            nativeDisplayBrightness(norm, snap);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void registerBrightnessObserver() {
+        if (brightnessObserver != null) return;
+        try {
+            brightnessObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    pushDisplayBrightness(false);
+                }
+            };
+            getContentResolver().registerContentObserver(
+                    Settings.System.getUriFor(Settings.System.SCREEN_BRIGHTNESS), false, brightnessObserver);
+        } catch (Throwable t) {
+            Log.w(TAG, "registerBrightnessObserver: " + t);
+            brightnessObserver = null;
+        }
+    }
+
+    private void pushHdrDisplayInfo(Display d) {
+        if (d == null) return;
+        boolean hdr10 = false, hlg = false;
+        float maxNits = 0.0f, sdrRatio = 1.0f;
+        try {
+            Display.HdrCapabilities hc = d.getHdrCapabilities();
+            if (hc != null) {
+                int[] types = hc.getSupportedHdrTypes();
+                if (types != null) {
+                    for (int t : types) {
+                        if (t == Display.HdrCapabilities.HDR_TYPE_HDR10 ||
+                            t == Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS) hdr10 = true;
+                        else if (t == Display.HdrCapabilities.HDR_TYPE_HLG) hlg = true;
+                    }
+                }
+                float dl = hc.getDesiredMaxLuminance();
+                if (dl > 0.0f) maxNits = dl;
+            }
+            if (Build.VERSION.SDK_INT >= 34 && d.isHdrSdrRatioAvailable()) {
+                float r = d.getHdrSdrRatio();
+                if (r >= 1.0f && !Float.isNaN(r) && !Float.isInfinite(r)) sdrRatio = r;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "pushHdrDisplayInfo: " + t);
+        }
+        try {
+            nativeHdrDisplayInfo(hdr10, hlg, maxNits, sdrRatio);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void probeHdrCapabilities() {
+        try {
+            Display d = getDisplay();
+            if (d == null) return;
+            pushHdrDisplayInfo(d);
+            if (!hdrRatioListenerRegistered && Build.VERSION.SDK_INT >= 34 && d.isHdrSdrRatioAvailable()) {
+                hdrRatioListenerRegistered = true;
+                d.registerHdrSdrRatioChangedListener(getMainExecutor(), this::pushHdrDisplayInfo);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "probeHdrCapabilities: " + t);
+        }
+    }
+
+    public static void refreshHdrCapabilities() {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        a.probeHdrCapabilities();
+    }
+
+    public static boolean setWindowHdrMode(final boolean enable, final float desiredHeadroom) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return false;
+        a.runOnUiThread(() -> {
+            try {
+                Window w = a.getWindow();
+                if (w == null) return;
+                if (Build.VERSION.SDK_INT >= 26) {
+                    int want = enable ? android.content.pm.ActivityInfo.COLOR_MODE_HDR
+                                      : android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT;
+                    if (w.getColorMode() != want) w.setColorMode(want);
+                }
+                if (Build.VERSION.SDK_INT >= 35) {
+                    WindowManager.LayoutParams lp = w.getAttributes();
+                    lp.setDesiredHdrHeadroom(enable && desiredHeadroom >= 1.0f ? desiredHeadroom : 0.0f);
+                    w.setAttributes(lp);
+                }
+                a.applyStrictImmersive();
+                Display d = a.getDisplay();
+                if (d != null) a.pushHdrDisplayInfo(d);
+                android.view.View dv = w.getDecorView();
+                if (!a.benchmarkMode && dv != null) {
+                    dv.postDelayed(() -> {
+                        Display cur = a.getDisplay();
+                        if (cur != null) a.pushHdrDisplayInfo(cur);
+                    }, 150);
+                    dv.postDelayed(() -> {
+                        Display cur = a.getDisplay();
+                        if (cur != null) a.pushHdrDisplayInfo(cur);
+                    }, 500);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "setWindowHdrMode: " + t);
+            }
+        });
+        return true;
     }
 
     public static void vibrateDevice(int amplitude, int ms) {
