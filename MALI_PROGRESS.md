@@ -1,9 +1,10 @@
 # MALI Contribution Execution Progress
 
-Active indexed English engineering ledger (2026-11-25 to 2026-12-25). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-11-24) are summarized in the bottom digest and archived under `.mali/archive/`.
+Active indexed English engineering ledger (2026-11-25 to 2026-12-26). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-11-24) are summarized in the bottom digest and archived under `.mali/archive/`.
 
 ## Table of Contents
 
+- [2026-12-26] sm-x730-stage-s13-pack-precompile — SM-X730 Stage S13 & S13.1 Indexed Packs (`SHPKIDX1`/`APKIDX1`), Startup Precompiler & Loose `spirv` Cleanup (DONE)
 - [2026-12-25] sm-x730-stage-s12-texhash-smooth — SM-X730 Stage S11-B Async Chunked Texture Re-Hash, `O(1)` WT Skip & `VSTRIM` Inline `.smeta` (DONE)
 - [2026-12-25] sm-x730-stage-s11-tabs11-pacing-vrs — SM-X730 Stage S11-A Unrooted Pacing, Thermal-Aware `ADPF`, Affinity Ablation & Opt-In Static `VRS` (DONE)
 - [2026-12-25] sm-x730-stage-s10-rebase-092 — SM-X730 Stage S10 Unified `v0.9.2-beta` Rebase, Fresh 7-Scene `IRPGO` & Unrooted Deploy (DONE)
@@ -23,6 +24,11 @@ Active indexed English engineering ledger (2026-11-25 to 2026-12-25). Query sele
 - Historical Archive Digest (2026-10-30 to 2026-12-03)
 
 ---
+
+## [2026-12-26] sm-x730-stage-s13-pack-precompile — SM-X730 Stage S13 & S13.1 Indexed Packs (`SHPKIDX1`/`APKIDX1`), Startup Precompiler & Loose `spirv` Cleanup (DONE)
+
+- **Stage S13 Baseline (`0f1d4a5`..`c3f5620`, tag `archive/20261225/s13-pack-precompile`, [REPORT.md](.mali/silicon-9400p/s13_pack_precompile/REPORT.md)):** `6` commits atop `s12` (`05245ab`) in `.mali/worktrees/s13-pack-precompile` (strictly unrooted `SM-X730`). Shipped single-fd `shader_cache.pack` (`SHPKIDX1` footer `0.9–3.0 ms` open, non-destructive `39,375`-file import filtering `30,123` stale pre-v6 zombies), bounded `768 MiB` `LZ4` `astc_cache.pack` (FUSE-tuned `BC1` `[512..16384]` + `BC2..7`, `98.7%–99.7%` warm hits), and startup `12,608`-pair `romfs` + batched `PipeKey` precompiler (`39.06 s` cold, `678 MiB` flat RSS, `2.47 ms` fast-skip, `Skip / Run in Background` at `10 s`). Cooled ABBA vs `s12`: `build_ns -43.6%`, `build_wait_ns -25.5%`, `bc_decode -32.2%`, `zora 38.98 FPS` (`+2.30`, `1% +5.20`, `GPU -1.70 ms`), `korok 40.00 FPS` (`1% 39.35`, `load -0.70 s`); 4-reboot stress flat RSS, `0` errors.
+- **Stage S13.1 Polish & Live Cleanup (`c1d11f5`, `dfb395c`, tag `archive/20261226/s13.1-pack-polish`):** Added crash-safe `APKIDX1` index footer (`AstcPackSlot` `56 B`, `AstcPackFooter` `208 B`, dirty-on-write invalidation + `<= 8`-seg `gen_id` & active-tail probe) in `astc_pack.{h,c}` and `noinline vk_packs_on_background()` pause flush in `device.c` (`background_watch`). **`55/55` Bionic + Python PASS**; fresh `7`-scene `IRPGO` (`tabs11_s13_1.profdata`, `5,940` funcs) -> Release APK `BOTWRecompAndroid-s13.1-092-tabs11.apk` (`99,549,443` B, `SHA-256: 16991510c0fa...`, **`0` PGO / S13 warnings**). Migrated live `v190/cache/` (`12,608/12,608` pairs in `28.78 s`, `O_RDONLY` full-record verifier `0` CRC32C/LZ4 errors across `37,863` shader + `1,909` ASTC entries), reclaimed `39,388` loose `spirv/` files (`637 MB -> 8.0 KB`) via `LARECOMP_SHADER_PACK_CLEANUP=1`, and verified unmodified icon launch (`shader_cache.pack` `2.7 ms`, `fast-skip` `0.55 ms`, `astc_cache.pack` `0.5 ms`, `0` `_bench_*`, `96/96` saves `0` SHA diffs). Audited read-only 3-PR upstream split atop `v0.9.2-beta` (`39d3132`).
 
 ## [2026-12-25] sm-x730-stage-s12-texhash-smooth — SM-X730 Stage S11-B Async Chunked Texture Re-Hash, `O(1)` WT Skip & `VSTRIM` Inline `.smeta` (DONE)
 
