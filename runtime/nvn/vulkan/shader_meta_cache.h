@@ -217,6 +217,38 @@ static inline bool mw_stage_key(const uint8_t *blob, uint64_t cmax, size_t const
     return true;
 }
 
+// Deterministic (VS, FS) pair key for MW_PERF_VSTRIM vertex metadata so one VS paired with multiple FS
+// shaders (reading different varying masks) resolves to each FS's exact trimmed VS SPIR-V without bumping v6.
+static inline bool mw_vstrim_pair_key(uint64_t vs_h1, uint64_t vs_h2, uint64_t fs_pre_h1, uint64_t fs_pre_h2,
+                                      uint64_t *out_h1, uint64_t *out_h2) {
+    if (!vs_h1 || !vs_h2 || !fs_pre_h1 || !fs_pre_h2 || !out_h1 || !out_h2) return false;
+    uint64_t h1 = 0xcbf29ce484222325ull ^ 0x56535452494d5031ull;  // "VSTRIMP1"
+    uint64_t h2 = 0x9e3779b97f4a7c15ull ^ 0x706169726b657931ull;
+    mw_mix_u64(&h1, &h2, vs_h1);
+    mw_mix_u64(&h1, &h2, vs_h2);
+    mw_mix_u64(&h1, &h2, fs_pre_h1);
+    mw_mix_u64(&h1, &h2, fs_pre_h2);
+    h1 ^= h1 >> 32;
+    h2 ^= h2 >> 32;
+    if (!h1) h1 = 1;
+    if (!h2) h2 = 1;
+    *out_h1 = h1;
+    *out_h2 = h2;
+    return true;
+}
+
+static inline bool mw_spv_exists(const char *dir, uint64_t spv_hash) {
+    if (!dir || !*dir || !spv_hash) return false;
+    char path[256];
+    int pn = snprintf(path, sizeof path, "%s/%016llx.spv", dir, (unsigned long long)spv_hash);
+    if (pn < 0 || (size_t)pn >= sizeof path) return false;
+#ifdef _WIN32
+    return _access(path, 4) == 0;
+#else
+    return access(path, R_OK) == 0;
+#endif
+}
+
 static inline bool mw_meta_exists(const char *dir, uint64_t h1) {
     if (!dir || !*dir || !h1) return false;
     char path[256];
@@ -229,9 +261,11 @@ static inline bool mw_meta_exists(const char *dir, uint64_t h1) {
 #endif
 }
 
-// Header-only peek for STAGE_VERTEX out_mask without payload allocation or full decode.
-static inline bool mw_meta_peek_out_mask(const char *dir, uint64_t want_h1, uint64_t want_h2, uint32_t *out_mask) {
-    if (!dir || !*dir || !want_h1 || !want_h2 || !out_mask) return false;
+// Header-only peek for stage metadata (out_mask + spv_hash) without payload allocation or full decode.
+static inline bool mw_meta_peek_stage(const char *dir, uint64_t want_h1, uint64_t want_h2, int want_stage,
+                                      uint32_t *out_mask, uint64_t *out_spv_hash) {
+    if (!dir || !*dir || !want_h1 || !want_h2 || (want_stage != STAGE_VERTEX && want_stage != STAGE_FRAGMENT))
+        return false;
     char path[256];
     int pn = snprintf(path, sizeof path, "%s/%016llx.smeta", dir, (unsigned long long)want_h1);
     if (pn < 0 || (size_t)pn >= sizeof path) return false;
@@ -244,14 +278,21 @@ static inline bool mw_meta_peek_out_mask(const char *dir, uint64_t want_h1, uint
     if (io_err || n != sizeof hdr) return false;
     if (memcmp(hdr.magic, MW_META_MAGIC, 8) != 0 ||
         hdr.version != MW_META_VERSION ||
-        hdr.stage != STAGE_VERTEX ||
+        hdr.stage != (uint32_t)want_stage ||
         hdr.h1 != want_h1 ||
         hdr.h2 != want_h2 ||
         hdr.spv_hash == 0 ||
         hdr.ntex > 64)
         return false;
-    *out_mask = hdr.out_mask;
+    if (out_mask) *out_mask = hdr.out_mask;
+    if (out_spv_hash) *out_spv_hash = hdr.spv_hash;
     return true;
+}
+
+// Header-only peek for STAGE_VERTEX out_mask without payload allocation or full decode.
+static inline bool mw_meta_peek_out_mask(const char *dir, uint64_t want_h1, uint64_t want_h2, uint32_t *out_mask) {
+    if (!out_mask) return false;
+    return mw_meta_peek_stage(dir, want_h1, want_h2, STAGE_VERTEX, out_mask, NULL);
 }
 
 static inline uint64_t mw_meta_payload_hash(const MwMetaHdr *hdr, const MwMetaTex *tex, uint32_t ntex) {

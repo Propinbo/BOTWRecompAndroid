@@ -7,9 +7,13 @@
 
 #include "shaders.h"
 #include "shader_cache.h"
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #ifdef __ANDROID__
 #include <stdatomic.h>
-#include <unistd.h>
 #include "spirv_mali_fp16.h"
 #endif
 
@@ -62,6 +66,16 @@ void vk_shader_cache_ensure_dirs(void) { pthread_once(&cache_dirs_once, cache_di
 uint32_t *vk_spirv_load_cached(uint64_t h, size_t *nwords) {
     if (getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL) return NULL;
     return cache_load(h, nwords);
+}
+bool vk_spirv_has_cached(uint64_t h) {
+    if (!h || getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL) return false;
+    char path[64];
+    snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
+#ifdef _WIN32
+    return _access(path, 4) == 0;
+#else
+    return access(path, R_OK) == 0;
+#endif
 }
 
 #ifdef __ANDROID__

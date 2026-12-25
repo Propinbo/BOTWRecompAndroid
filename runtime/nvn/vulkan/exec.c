@@ -5458,6 +5458,65 @@ static bool meta_cache_on(void) {
 #endif
 }
 
+// Pair-keyed .smeta support for MW_PERF_VSTRIM (LARECOMP_VSTRIM_META=0: rollback to async-only under VSTRIM).
+static bool vstrim_meta_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_VSTRIM_META");
+        v = (!e || atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static bool prog_meta_allowed(const Prog *p) {
+    return meta_cache_on() && !p->fkey.emulate_linear_inputs && !p->fetch_n &&
+           (!(p->vkey.perf & MW_PERF_VSTRIM) || vstrim_meta_on());
+}
+
+static bool prog_compute_vs_meta_key(const Prog *p, uint32_t vs_tf, uint32_t fs_tf, uint64_t *out_h1, uint64_t *out_h2) {
+    uint64_t vs_h1 = 0, vs_h2 = 0;
+    if (!mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey,
+                      vs_tf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &vs_h1, &vs_h2))
+        return false;
+    if (!(p->vkey.perf & MW_PERF_VSTRIM)) {
+        *out_h1 = vs_h1;
+        *out_h2 = vs_h2;
+        return true;
+    }
+    ShaderKey fs_pre = p->fkey;
+    fs_pre.vs_out_mask = 0;
+    uint64_t fs_pre_h1 = 0, fs_pre_h2 = 0;
+    if (!mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &fs_pre,
+                      fs_tf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &fs_pre_h1, &fs_pre_h2))
+        return false;
+    return mw_vstrim_pair_key(vs_h1, vs_h2, fs_pre_h1, fs_pre_h2, out_h1, out_h2);
+}
+
+#ifdef __ANDROID__
+// Verify both .smeta headers and both target .spv binaries exist on disk before taking the synchronous inline path.
+static bool prog_inline_warm_ready(const Prog *p, uint32_t fs_tf, uint32_t *out_vs_mask,
+                                   uint64_t *out_fs_h1, uint64_t *out_fs_h2) {
+    uint32_t vs_out_mask = 0;
+    uint64_t vs_spv_h = 0, fs_spv_h = 0, fs_h1 = 0, fs_h2 = 0;
+    if (!mw_meta_peek_stage("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_out_mask, &vs_spv_h))
+        return false;
+    if (!vk_spirv_has_cached(vs_spv_h)) return false;
+    ShaderKey fs_key = p->fkey;
+    fs_key.vs_out_mask = vs_out_mask;
+    if (!mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &fs_key,
+                      fs_tf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &fs_h1, &fs_h2))
+        return false;
+    if (!mw_meta_peek_stage("cache/spirv", fs_h1, fs_h2, STAGE_FRAGMENT, NULL, &fs_spv_h)) return false;
+    if (!vk_spirv_has_cached(fs_spv_h)) return false;
+    *out_vs_mask = vs_out_mask;
+    *out_fs_h1 = fs_h1;
+    *out_fs_h2 = fs_h2;
+    return true;
+}
+#endif
+
 static pthread_once_t trans_env_once = PTHREAD_ONCE_INIT;
 static uint32_t trans_env_tf;
 #ifdef __ANDROID__
@@ -5804,11 +5863,9 @@ static void translate_program(void *arg) {
     }
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
-    // (MW_PERF_VSTRIM / input-attachment variants: don't store .smeta under standalone stage keys)
-    if (meta_cache_on() && !p->fkey.emulate_linear_inputs && !(p->vkey.perf & MW_PERF_VSTRIM) && !p->fetch_n) {
-        p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
-                                          STAGE_VERTEX, &p->vkey, vs_tf,
-                                          HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
+    // (input-attachment variants: never stored under stage/pair keys; MW_PERF_VSTRIM uses pair-keyed VS .smeta)
+    if (prog_meta_allowed(p)) {
+        p->meta_key_ok[0] = prog_compute_vs_meta_key(p, vs_tf, fs_tf, &p->meta_h1[0], &p->meta_h2[0]);
         p->meta_key_ok[1] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1],
                                           STAGE_FRAGMENT, &p->fkey, fs_tf,
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[1], &p->meta_h2[1]);
@@ -5832,9 +5889,9 @@ static bool prog_load_from_meta_cache(Prog *p, bool have_fs_key, uint32_t expect
     uint8_t fs_gather = 1;
 
     if (!p->meta_key_ok[0]) {
-        p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
-                                          STAGE_VERTEX, &p->vkey, current_trans_flags(STAGE_VERTEX),
-                                          HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
+        p->meta_key_ok[0] = prog_compute_vs_meta_key(p, current_trans_flags(STAGE_VERTEX),
+                                                     current_trans_flags(STAGE_FRAGMENT),
+                                                     &p->meta_h1[0], &p->meta_h2[0]);
     }
     if (p->meta_key_ok[0])
         vi = mw_meta_load("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_spv_h, &vs_uses_vid, NULL);
@@ -5956,16 +6013,15 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     p->fkey.emulate_linear_inputs = vk_driver_is_mali() && strstr(g_vk.props.deviceName, "Mali-G1-Ultra") &&
             maxwell_screen_linear_mask((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1]);
 #endif
-    // For these pairs the emitted vertex code depends on the translated fragment inputs,
-    // so a metadata cache keyed by either stage alone cannot serve the unweighted vertex.
-    // (MW_PERF_VSTRIM: the vertex stage's text depends on the fragment stage it goes with - not under its own key)
-    if (meta_cache_on() && !p->fkey.emulate_linear_inputs && !(p->vkey.perf & MW_PERF_VSTRIM)) {
-        p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
-                                          STAGE_VERTEX, &p->vkey, current_trans_flags(STAGE_VERTEX),
-                                          HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
+    // For emulate_linear_inputs pairs the emitted vertex code depends on translated fragment inputs,
+    // so standalone/pair metadata cache is skipped; MW_PERF_VSTRIM uses deterministic (VS, FS) pair keys.
+    if (prog_meta_allowed(p)) {
+        uint32_t vs_tf = current_trans_flags(STAGE_VERTEX), fs_tf = current_trans_flags(STAGE_FRAGMENT);
+        p->meta_key_ok[0] = prog_compute_vs_meta_key(p, vs_tf, fs_tf, &p->meta_h1[0], &p->meta_h2[0]);
         if (p->meta_key_ok[0] && mw_meta_exists("cache/spirv", p->meta_h1[0])) {
 #ifdef __ANDROID__
-            // Try inline SPIR-V meta load: bounded for regular draws, and direct on urgent keep draws so warm SPIR-V hits never block on workers.
+            // Try inline SPIR-V meta load only when both .smeta headers and both .spv binaries exist on disk
+            // (bounded for regular draws, direct on urgent keep draws); cold .spv misses dispatch async.
             if (g_vk.pipe_cache_ctrl && g_vk.pcache && !sync_shaders() && !g_inline_steal) {
                 uint64_t frame = renderer_present_count();
                 if (!urgent) warm_inline_budget_refresh(frame);
@@ -5975,15 +6031,8 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
                     uint64_t t0 = plat_now_ns();
                     uint32_t vs_out_mask = 0;
                     uint64_t fs_h1 = 0, fs_h2 = 0;
-                    ShaderKey fs_key = p->fkey;
-                    bool fs_meta_ready =
-                        mw_meta_peek_out_mask("cache/spirv", p->meta_h1[0], p->meta_h2[0], &vs_out_mask) &&
-                        (fs_key.vs_out_mask = vs_out_mask,
-                         mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1],
-                                      STAGE_FRAGMENT, &fs_key, current_trans_flags(STAGE_FRAGMENT), HEAP_BASE, HEAP_MAX,
-                                      MW_META_BUILD_ID, &fs_h1, &fs_h2)) &&
-                        mw_meta_exists("cache/spirv", fs_h1);
-                    bool hit = fs_meta_ready && prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2);
+                    bool hit = prog_inline_warm_ready(p, fs_tf, &vs_out_mask, &fs_h1, &fs_h2) &&
+                               prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2);
                     uint64_t dt = plat_now_ns() - t0;
                     if (!urgent) vk_warm_budget_account(&warm_budget, frame, dt);
                     account_build_wait(dt);
@@ -12568,10 +12617,10 @@ static uint32_t keep_lookahead_dispatch(void) {
                 la_pr->fkey = fk_l;
                 la_pr->fkey.emulate_linear_inputs = vk_driver_is_mali() && strstr(g_vk.props.deviceName, "Mali-G1-Ultra") &&
                         maxwell_screen_linear_mask((const uint8_t *)(uintptr_t)la_pr->code[1], la_pr->cmax[1]);
-                if (meta_cache_on() && !la_pr->fkey.emulate_linear_inputs && !(la_pr->vkey.perf & MW_PERF_VSTRIM)) {
-                    la_pr->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)la_pr->code[0], la_pr->cmax[0], la_pr->const_bytes[0],
-                                                         STAGE_VERTEX, &la_pr->vkey, current_trans_flags(STAGE_VERTEX),
-                                                         HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &la_pr->meta_h1[0], &la_pr->meta_h2[0]);
+                if (prog_meta_allowed(la_pr)) {
+                    la_pr->meta_key_ok[0] = prog_compute_vs_meta_key(la_pr, current_trans_flags(STAGE_VERTEX),
+                                                                     current_trans_flags(STAGE_FRAGMENT),
+                                                                     &la_pr->meta_h1[0], &la_pr->meta_h2[0]);
                     if (la_pr->meta_key_ok[0] && mw_meta_exists("cache/spirv", la_pr->meta_h1[0])) {
                         run_job_ex(prog_fast_or_translate, la_pr, true);
                         enqueued++;
