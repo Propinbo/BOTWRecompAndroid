@@ -158,9 +158,12 @@ void vk_shaders_init(void) {}
 uint32_t *vk_glsl_to_spirv(const char *s, int stg, const char *n, size_t *nw) { (void)s, (void)stg, (void)n, (void)nw; return NULL; }
 uint32_t *vk_glsl_to_spirv_ex(const char *s, int stg, const char *n, size_t *nw, uint64_t *oh) { (void)s, (void)stg, (void)n, (void)nw, (void)oh; return NULL; }
 static bool s_mock_spv_hit = false;
+static uint64_t s_mock_spv_miss_hash = 0;
+bool vk_spirv_has_cached(uint64_t h) {
+    return h != 0 && s_mock_spv_hit && h != s_mock_spv_miss_hash;
+}
 uint32_t *vk_spirv_load_cached(uint64_t h, size_t *nw) {
-    (void)h;
-    if (!s_mock_spv_hit) { if (nw) *nw = 0; return NULL; }
+    if (!s_mock_spv_hit || h == s_mock_spv_miss_hash) { if (nw) *nw = 0; return NULL; }
     uint32_t *w = calloc(4, sizeof(uint32_t));
     if (w) w[0] = 0x07230203u;
     if (nw) *nw = 4;
@@ -1837,6 +1840,77 @@ int main(void) {
                     st.channel_mask = saved_chm; st.color_state[0] = saved_cs0; st.nattrib = saved_na;
                     if (!ok_la) printf("  [diag 8cd] urg=%d la_cnt=%u pc=%zu->%zu st=%d\n", ok_urg_meta, la_cnt, pc_before, pipe_cache.count, atomic_load(&p_cold_keep.state));
                     ok_prog_hit &= ok_la;
+
+                    // Case 8e: MW_PERF_VSTRIM multi-FS pair keys hit inline on warm .spv and punt async on cold .spv miss.
+                    {
+                        static uint8_t vt_fs_full[0x240], vt_fs_depth[0x240], vt_fs_cold[0x240];
+                        memset(vt_fs_full, 0x51, sizeof vt_fs_full);
+                        memset(vt_fs_depth, 0x52, sizeof vt_fs_depth);
+                        memset(vt_fs_cold, 0x53, sizeof vt_fs_cold);
+                        ShaderKey vk_vt = vk_g, fk_vt = fk_g;
+                        vk_vt.perf = fk_vt.perf = MW_PERF_IPA | MW_PERF_VSTRIM;
+                        ShaderKey fk_vt_store = fk_vt;
+                        fk_vt_store.vs_out_mask = 0x55u;
+                        uint32_t vtf = current_trans_flags(STAGE_VERTEX), ftf = current_trans_flags(STAGE_FRAGMENT);
+                        uint64_t vs_raw1 = 0, vs_raw2 = 0;
+                        uint64_t fpre1 = 0, fpre2 = 0, dpre1 = 0, dpre2 = 0, cpre1 = 0, cpre2 = 0;
+                        uint64_t pv1 = 0, pv2 = 0, pd1 = 0, pd2 = 0, pc1 = 0, pc2 = 0;
+                        uint64_t ff1 = 0, ff2 = 0, fd1 = 0, fd2 = 0, fc1 = 0, fc2 = 0;
+                        bool vt_ok =
+                            mw_stage_key(prog_vs_code, 0x200, 0, STAGE_VERTEX, &vk_vt, vtf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &vs_raw1, &vs_raw2) &&
+                            mw_stage_key(vt_fs_full, 0x200, 0, STAGE_FRAGMENT, &fk_vt, ftf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &fpre1, &fpre2) &&
+                            mw_stage_key(vt_fs_depth, 0x200, 0, STAGE_FRAGMENT, &fk_vt, ftf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &dpre1, &dpre2) &&
+                            mw_stage_key(vt_fs_cold, 0x200, 0, STAGE_FRAGMENT, &fk_vt, ftf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &cpre1, &cpre2) &&
+                            mw_vstrim_pair_key(vs_raw1, vs_raw2, fpre1, fpre2, &pv1, &pv2) &&
+                            mw_vstrim_pair_key(vs_raw1, vs_raw2, dpre1, dpre2, &pd1, &pd2) &&
+                            mw_vstrim_pair_key(vs_raw1, vs_raw2, cpre1, cpre2, &pc1, &pc2) &&
+                            pv1 != pd1 && pv1 != pc1 && pd1 != pc1 &&
+                            mw_stage_key(vt_fs_full, 0x200, 0, STAGE_FRAGMENT, &fk_vt_store, ftf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &ff1, &ff2) &&
+                            mw_stage_key(vt_fs_depth, 0x200, 0, STAGE_FRAGMENT, &fk_vt_store, ftf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &fd1, &fd2) &&
+                            mw_stage_key(vt_fs_cold, 0x200, 0, STAGE_FRAGMENT, &fk_vt_store, ftf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &fc1, &fc2) &&
+                            mw_meta_store("cache/spirv", pv1, pv2, STAGE_VERTEX, &vs_meta, 0xE101ull, false, 0) &&
+                            mw_meta_store("cache/spirv", pd1, pd2, STAGE_VERTEX, &vs_meta, 0xE102ull, false, 0) &&
+                            mw_meta_store("cache/spirv", pc1, pc2, STAGE_VERTEX, &vs_meta, 0xE103ull, false, 0) &&
+                            mw_meta_store("cache/spirv", ff1, ff2, STAGE_FRAGMENT, &fs_meta, 0xE201ull, false, 1) &&
+                            mw_meta_store("cache/spirv", fd1, fd2, STAGE_FRAGMENT, &fs_meta, 0xE202ull, false, 1) &&
+                            mw_meta_store("cache/spirv", fc1, fc2, STAGE_FRAGMENT, &fs_meta, 0xE203ull, false, 1);
+
+                        s_frame_counter = 207;
+                        s_mock_spv_miss_hash = 0xE103ull;  // cold .spv miss on third pair
+                        uint64_t wph_vt0 = atomic_load(&stat_warm_prog_hits);
+                        uint64_t mm_vt0 = atomic_load(&stat_meta_misses);
+                        NvnProgram np_vt1 = {.stage_mask = 3, .stages = {[0] = {.code_addr = (uint64_t)(uintptr_t)prog_vs_code, .const_offset = 0x200},
+                                                                         [1] = {.code_addr = (uint64_t)(uintptr_t)vt_fs_full, .const_offset = 0x200}}};
+                        NvnProgram np_vt2 = {.stage_mask = 3, .stages = {[0] = {.code_addr = (uint64_t)(uintptr_t)prog_vs_code, .const_offset = 0x200},
+                                                                         [1] = {.code_addr = (uint64_t)(uintptr_t)vt_fs_depth, .const_offset = 0x200}}};
+                        NvnProgram np_vt3 = {.stage_mask = 3, .stages = {[0] = {.code_addr = (uint64_t)(uintptr_t)prog_vs_code, .const_offset = 0x200},
+                                                                         [1] = {.code_addr = (uint64_t)(uintptr_t)vt_fs_cold, .const_offset = 0x200}}};
+                        Prog *p_vt1 = vt_ok ? get_program(&np_vt1, &vk_vt, &fk_vt, false) : NULL;
+                        Prog *p_vt2 = vt_ok ? get_program(&np_vt2, &vk_vt, &fk_vt, false) : NULL;
+                        Prog *p_vt3 = vt_ok ? get_program(&np_vt3, &vk_vt, &fk_vt, false) : NULL;
+                        jobs_drain();
+                        bool ok_vt = vt_ok &&
+                                     p_vt1 && atomic_load(&p_vt1->state) == 1 &&
+                                     p_vt2 && atomic_load(&p_vt2->state) == 1 &&
+                                     p_vt3 && atomic_load(&p_vt3->state) == 2 &&  // punted to async mock translate_program
+                                     atomic_load(&stat_warm_prog_hits) == wph_vt0 + 2 &&
+                                     atomic_load(&stat_meta_misses) == mm_vt0 + 1;
+                        if (!ok_vt)
+                            printf("  [diag 8e] vt_ok=%d st=(%d,%d,%d) wph=%llu->%llu mm=%llu->%llu\n", vt_ok,
+                                   p_vt1 ? atomic_load(&p_vt1->state) : -1, p_vt2 ? atomic_load(&p_vt2->state) : -1,
+                                   p_vt3 ? atomic_load(&p_vt3->state) : -1,
+                                   (unsigned long long)wph_vt0, (unsigned long long)atomic_load(&stat_warm_prog_hits),
+                                   (unsigned long long)mm_vt0, (unsigned long long)atomic_load(&stat_meta_misses));
+                        ok_prog_hit &= ok_vt;
+                        s_mock_spv_miss_hash = 0;
+                        const uint64_t vt_rm[6] = {pv1, pd1, pc1, ff1, fd1, fc1};
+                        for (int ri = 0; ri < 6; ri++) {
+                            char prm[640];
+                            snprintf(prm, sizeof prm, "%s/%016llx.smeta", sdir, (unsigned long long)vt_rm[ri]);
+                            unlink(prm);
+                        }
+                    }
+
                     char p3[640];
                     snprintf(p3, sizeof p3, "%s/%016llx.smeta", sdir, (unsigned long long)uh1);
                     unlink(p3);
