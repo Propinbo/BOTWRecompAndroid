@@ -1272,6 +1272,11 @@ void plat_terminate(void) {
 // the battery or most thermal sensors in /sys).
 static pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
 static PlatDeviceStats g_ds = {.batt_temp_c = -1, .batt_pct = -1, .thermal = -1, .headroom = -1, .plugged = -1};
+static _Atomic int g_thermal_atomic = -1;
+
+int plat_thermal_status(void) {
+    return atomic_load_explicit(&g_thermal_atomic, memory_order_relaxed);
+}
 
 JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeMemoryPressure(
         JNIEnv *env, jclass cls, jint level, jlong available, jlong total, jlong threshold, jboolean low, jint pss) {
@@ -1326,6 +1331,7 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nati
     g_ds.headroom = headroom;
     g_ds.plugged = plugged;
     pthread_mutex_unlock(&g_ds_lock);
+    atomic_store_explicit(&g_thermal_atomic, thermal, memory_order_relaxed);
     extern void framepace_thermal_sample(int thermal, float headroom);  // (hle/framepace.c: 30 fps while too hot)
     framepace_thermal_sample(thermal, headroom);
     // LARECOMP_LOG_POWER=1 (a test, on battery only: on the charger the current is the charger's): the power draw each
@@ -1503,13 +1509,13 @@ static bool apply_cpu_mask(pid_t tid, uint64_t mask) {
 }
 
 static void plat_cpu_topo_init(void) {
-    // LARECOMP_CPU_AFFINITY=0|1|2|3|4: override automatic heterogeneous cluster/worker pinning (0=off, 1=cluster,
-    // 2=split, 3=render+workers only, 4=opt-in X925 solo).
+    // LARECOMP_CPU_AFFINITY=0..6: override automatic heterogeneous cluster/worker pinning (0=off, 1=cluster,
+    // 2=split, 3=render+workers only, 4=opt-in X925 solo, 5=asymmetric big-split 6-7/4-5, 6=big-split+present).
     const char *e = getenv("LARECOMP_CPU_AFFINITY");
     g_cpu_aff_env_set = (e != NULL);
     int mode = e ? atoi(e) : 0;
     if (mode < 0) mode = 0;
-    if (mode > PLAT_CPU_AFFINITY_X925_SOLO) mode = PLAT_CPU_AFFINITY_X925_SOLO;
+    if (mode > PLAT_CPU_AFFINITY_MAX) mode = PLAT_CPU_AFFINITY_MAX;
     g_cpu_aff_mode = mode;
 
     const char *solo_e = getenv("LARECOMP_MALI_X925_SOLO");
@@ -1565,7 +1571,7 @@ static void plat_cpu_topo_init(void) {
         g_cpu_aff_env_set = true;
     }
     LOG("[android] cpu topology: mode=%d x925_solo=%d valid=%d dual6p2=%d shared_l3=%d src=%s allowed=0x%llx little=0x%llx(%d) "
-        "big=0x%llx(%d) mid=0x%llx(%d) prime=0x%llx(%d) worker=0x%llx(%d) guest_hot=0x%llx(%d)\n",
+        "big=0x%llx(%d) mid=0x%llx(%d) prime=0x%llx(%d) rpair=0x%llx(%d) gpair=0x%llx(%d) worker=0x%llx(%d) guest_hot=0x%llx(%d)\n",
         g_cpu_aff_mode, g_cpu_aff_mode == PLAT_CPU_AFFINITY_X925_SOLO ? 1 : 0,
         g_cpu_topo.valid, g_cpu_topo.dual_6plus2, shared_l3,
         g_cpu_topo.used_capacity ? "cpu_capacity" : "max_freq",
@@ -1574,19 +1580,26 @@ static void plat_cpu_topo_init(void) {
         (unsigned long long)g_cpu_topo.big_mask, g_cpu_topo.n_big,
         (unsigned long long)g_cpu_topo.mid_big_mask, g_cpu_topo.n_mid_big,
         (unsigned long long)g_cpu_topo.prime_mask, g_cpu_topo.n_prime,
+        (unsigned long long)g_cpu_topo.render_pair_mask, g_cpu_topo.n_render_pair,
+        (unsigned long long)g_cpu_topo.guest_pair_mask, g_cpu_topo.n_guest_pair,
         (unsigned long long)g_cpu_topo.worker_mask, g_cpu_topo.n_worker,
         (unsigned long long)g_cpu_topo.guest_hot_mask, g_cpu_topo.n_guest_hot);
 }
 
 void plat_cpu_set_auto_affinity(int mode) {
     if (mode < 0) mode = 0;
-    if (mode > PLAT_CPU_AFFINITY_X925_SOLO) mode = PLAT_CPU_AFFINITY_X925_SOLO;
+    if (mode > PLAT_CPU_AFFINITY_MAX) mode = PLAT_CPU_AFFINITY_MAX;
     atomic_store_explicit(&g_cpu_auto_mode, mode, memory_order_release);
 }
 
 bool plat_cpu_is_dual_6plus2(void) {
     pthread_once(&g_topo_once, plat_cpu_topo_init);
     return g_cpu_topo.valid && g_cpu_topo.dual_6plus2;
+}
+
+bool plat_cpu_supports_big_split(void) {
+    pthread_once(&g_topo_once, plat_cpu_topo_init);
+    return plat_cpu_topo_supports_big_split(&g_cpu_topo);
 }
 
 int plat_cpu_affinity_mode(void) {
@@ -1779,7 +1792,7 @@ void plat_render_thread_pin(void) {
 
 void plat_thread_unpin(void) {
     int mode = plat_cpu_affinity_mode();
-    if (mode == PLAT_CPU_AFFINITY_X925_SOLO && g_cpu_topo.valid) {
+    if ((mode == PLAT_CPU_AFFINITY_X925_SOLO || plat_cpu_affinity_is_big_split(mode)) && g_cpu_topo.valid) {
         plat_thread_pin_role(0, PLAT_CPU_ROLE_AUX);
         uclamp_min_thread();
         return;
@@ -1905,6 +1918,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     static int state[2];  // per slot: 0 untried, 1 on, -1 off
     static APerformanceHintSession *session[2];
     static uint64_t target[2];
+    static uint64_t last_retarget_ns[2];
     static uint32_t s_applied_resume_gen;
     // (API 35+: a work duration with the GPU's time - the governor then raises the GPU's clock too)
     static AWorkDuration *(*wd_create)(void);
@@ -1920,6 +1934,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             session[i] = NULL;
             if (state[i] > 0) state[i] = 0;
             target[i] = 0;
+            last_retarget_ns[i] = 0;
         }
         s_pinned_present_tid = 0;
         s_session_threads = 0;
@@ -2078,9 +2093,15 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         if (slot != 0 || !session[0]) return;  // Render thread doesn't report separately in single-session mode
 
         if (target_ns != target[0]) {
-            int r = retarget(session[0], (int64_t)target_ns);
-            if (r != 0) { s_errors++; s_last_error = r; }
-            target[0] = target_ns;
+            uint64_t diff_ns = target_ns > target[0] ? target_ns - target[0] : target[0] - target_ns;
+            uint64_t now_rt = plat_now_ns();
+            bool major_jump = diff_ns >= 2000000ull;  // >= 2.0 ms mode switch updates immediately
+            if (major_jump || (diff_ns >= 500000ull && (!last_retarget_ns[0] || now_rt - last_retarget_ns[0] >= 500000000ull))) {
+                int r = retarget(session[0], (int64_t)target_ns);
+                if (r != 0) { s_errors++; s_last_error = r; }
+                target[0] = target_ns;
+                last_retarget_ns[0] = now_rt;
+            }
         }
         if (gpu_ns && wd) {
             int64_t now = (int64_t)plat_now_ns(), cpu = (int64_t)(work_ns ? work_ns : 1), gpu = (int64_t)gpu_ns;

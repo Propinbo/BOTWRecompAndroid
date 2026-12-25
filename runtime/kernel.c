@@ -1825,15 +1825,18 @@ void kernel_affinity_tick(void) {
     }
 
     KThread *main_t = __atomic_load_n(&g_main_thread, __ATOMIC_ACQUIRE);
+    bool isolate_render = (mode == PLAT_CPU_AFFINITY_X925_SOLO ||
+                           mode == PLAT_CPU_AFFINITY_BIG_SPLIT ||
+                           mode == PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT);
     for (KThread *t = g_threads; t; t = t->anext) {
         int32_t tid = __atomic_load_n(&t->host_tid, __ATOMIC_ACQUIRE);
         if (!t->started || t->finished || tid <= 0 || tid == self_tid) continue;
         bool want = (t == top[0] || t == top[1] || t == top[2] ||
-                     (mode == PLAT_CPU_AFFINITY_X925_SOLO && t == main_t));
+                     (isolate_render && t == main_t));
         if (want && !t->aff_promoted) {
             if (plat_thread_pin_role(tid, PLAT_CPU_ROLE_GUEST_HOT)) t->aff_promoted = true;
         } else if (!want && t->aff_promoted) {
-            int demote_role = (mode == PLAT_CPU_AFFINITY_X925_SOLO) ? PLAT_CPU_ROLE_AUX : PLAT_CPU_ROLE_ALL;
+            int demote_role = isolate_render ? PLAT_CPU_ROLE_AUX : PLAT_CPU_ROLE_ALL;
             if (plat_thread_pin_role(tid, demote_role)) t->aff_promoted = false;
         }
     }

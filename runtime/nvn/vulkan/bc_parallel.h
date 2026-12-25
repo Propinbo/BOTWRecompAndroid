@@ -210,9 +210,12 @@ static inline void vk_bc_set_affinity_tid(pid_t tid, uint64_t mask) {
 static inline void vk_bc_set_affinity(uint64_t mask) { vk_bc_set_affinity_tid(0, mask); }
 
 static inline uint64_t vk_bc_capture_fast_mask(int threads) {
-    if (plat_cpu_affinity_mode && plat_cpu_affinity_mode() == 4 && plat_cpu_role_mask) {
-        uint64_t x4_mask = plat_cpu_role_mask(3 /* PLAT_CPU_ROLE_GUEST_HOT */);
-        if (x4_mask) return x4_mask;
+    if (plat_cpu_affinity_mode && plat_cpu_role_mask) {
+        int m = plat_cpu_affinity_mode();
+        if (m == 4 || m == 5 || m == 6) {
+            uint64_t x4_mask = plat_cpu_role_mask(3 /* PLAT_CPU_ROLE_GUEST_HOT */);
+            if (x4_mask) return x4_mask;
+        }
     }
     uint64_t allowed_mask = vk_bc_effective_affinity(NULL);
     if (!allowed_mask) return 0;

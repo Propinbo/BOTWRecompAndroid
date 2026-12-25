@@ -20,6 +20,15 @@ enum {
 #ifndef PLAT_CPU_AFFINITY_X925_SOLO
 #define PLAT_CPU_AFFINITY_X925_SOLO 4
 #endif
+#ifndef PLAT_CPU_AFFINITY_BIG_SPLIT
+#define PLAT_CPU_AFFINITY_BIG_SPLIT 5
+#endif
+#ifndef PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT
+#define PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT 6
+#endif
+#ifndef PLAT_CPU_AFFINITY_MAX
+#define PLAT_CPU_AFFINITY_MAX PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT
+#endif
 
 typedef struct {
     uint64_t allowed_mask;
@@ -27,6 +36,8 @@ typedef struct {
     uint64_t big_mask;       // high-capacity cluster (cpus 4-7 on 4+3+1, cpus 6-7 on Oryon 6+2)
     uint64_t mid_big_mask;   // big_mask without prime (cpus 4-6 X4), or guest_hot_mask on 6+2
     uint64_t prime_mask;     // highest tier (cpu 7 on 4+3+1, cpus 6-7 on 6+2)
+    uint64_t render_pair_mask; // asymmetric big-split render pair (cpus 6-7 = prime + top X4 on 4+3+1)
+    uint64_t guest_pair_mask;  // asymmetric big-split guest pair (cpus 4-5 = remaining X4s on 4+3+1)
     uint64_t worker_mask;    // background worker cluster (cpus 0-3 on 4+3+1, cpus 0-1 on Oryon 6+2)
     uint64_t guest_hot_mask; // promoted hot guest cluster (big_mask/mid_big on 4+3+1, cpus 2-5 on 6+2)
     int n_allowed;
@@ -34,6 +45,8 @@ typedef struct {
     int n_big;
     int n_mid_big;
     int n_prime;
+    int n_render_pair;
+    int n_guest_pair;
     int n_worker;
     int n_guest_hot;
     bool dual_6plus2;        // true on L2-only 6+2 heterogeneous SoCs (e.g. Snapdragon 8 Elite / SM8750)
@@ -137,6 +150,20 @@ static inline void plat_cpu_topo_classify_cache(const uint32_t *cap, const long 
         out->n_worker = out->n_little;
         out->guest_hot_mask = out->big_mask;
         out->n_guest_hot = out->n_big;
+        // Asymmetric big-cluster split for 4+3+1 SoCs (e.g. Dimensity 9400+ / 9500):
+        // render_pair = {prime, highest-indexed mid_big} (cpus 6-7), guest_pair = remaining mid_big (cpus 4-5).
+        if (out->n_prime == 1 && plat_cpu_popcnt64(mid) >= 3) {
+            uint64_t top_mid = 0;
+            for (int c = 63; c >= 0; c--) {
+                if (mid & (1ull << c)) { top_mid = 1ull << c; break; }
+            }
+            if (top_mid) {
+                out->render_pair_mask = out->prime_mask | top_mid;
+                out->guest_pair_mask = mid & ~top_mid;
+                out->n_render_pair = plat_cpu_popcnt64(out->render_pair_mask);
+                out->n_guest_pair = plat_cpu_popcnt64(out->guest_pair_mask);
+            }
+        }
         out->dual_6plus2 = false;
         out->valid = true;
         return;
@@ -172,6 +199,14 @@ static inline bool plat_cpu_topo_supports_x925_solo(const PlatCpuTopo *t) {
     return t && t->valid && !t->dual_6plus2 && t->n_prime == 1 && t->n_mid_big >= 3 && t->n_little >= 2;
 }
 
+static inline bool plat_cpu_topo_supports_big_split(const PlatCpuTopo *t) {
+    return plat_cpu_topo_supports_x925_solo(t) && t->n_render_pair == 2 && t->n_guest_pair >= 2;
+}
+
+static inline bool plat_cpu_affinity_is_big_split(int mode) {
+    return mode == PLAT_CPU_AFFINITY_BIG_SPLIT || mode == PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT;
+}
+
 static inline uint64_t plat_cpu_topo_mask_for_role(const PlatCpuTopo *t, int mode, int role) {
     if (!t || mode <= 0 || !t->valid) return 0;
     if (t->dual_6plus2) {
@@ -186,6 +221,24 @@ static inline uint64_t plat_cpu_topo_mask_for_role(const PlatCpuTopo *t, int mod
             return mode == 3 ? 0 : t->guest_hot_mask;
         case PLAT_CPU_ROLE_WORKER:
             return t->worker_mask;
+        default:
+            return 0;
+        }
+    }
+    if (plat_cpu_affinity_is_big_split(mode) && plat_cpu_topo_supports_big_split(t)) {
+        switch (role) {
+        case PLAT_CPU_ROLE_ALL:
+            return t->allowed_mask;
+        case PLAT_CPU_ROLE_RENDER:
+            return t->render_pair_mask;  // cpus 6-7 (X4 fallback + X925 prime)
+        case PLAT_CPU_ROLE_PRESENT:
+            return mode == PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT ? t->render_pair_mask : t->guest_pair_mask;
+        case PLAT_CPU_ROLE_GUEST_HOT:
+            return t->guest_pair_mask;   // cpus 4-5 (hot hos-* guest threads)
+        case PLAT_CPU_ROLE_WORKER:
+            return t->little_mask;       // cpus 0-3 (shaderc / bc / prewarm / pcache)
+        case PLAT_CPU_ROLE_AUX:
+            return t->little_mask | t->guest_pair_mask;  // cpus 0-5 (strictly excludes render pair 6-7)
         default:
             return 0;
         }
@@ -234,6 +287,9 @@ static inline int plat_cpu_affinity_mode_resolve(const PlatCpuTopo *t, int confi
     if (!t || !t->valid) return 0;
     if (configured_mode == PLAT_CPU_AFFINITY_X925_SOLO &&
         (fallen_back || !plat_cpu_topo_supports_x925_solo(t))) {
+        return 1;
+    }
+    if (plat_cpu_affinity_is_big_split(configured_mode) && !plat_cpu_topo_supports_big_split(t)) {
         return 1;
     }
     return configured_mode;

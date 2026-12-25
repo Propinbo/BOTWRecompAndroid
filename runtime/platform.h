@@ -91,6 +91,7 @@ typedef struct {
     int plugged;                   // BatteryManager's EXTRA_PLUGGED: 0 on battery, else the charger's kind
 } PlatDeviceStats;
 void plat_device_stats(PlatDeviceStats *out);
+int plat_thermal_status(void);
 uint32_t plat_proc_anon_huge_mb(void);
 bool plat_proc_cpu_ticks(uint64_t *ticks_out, uint64_t *ns_out);
 // ADPF: the calling thread's work for a frame (busy, ns) and its target (the frame time it must fit)
@@ -125,13 +126,20 @@ enum {
 #ifndef PLAT_CPU_AFFINITY_X925_SOLO
 #define PLAT_CPU_AFFINITY_X925_SOLO 4
 #endif
-int plat_cpu_affinity_mode(void);  // 0=off, 1=cluster (4-7 / 6-7), 2=split, 3=render+present & workers, 4=X925 solo
+#ifndef PLAT_CPU_AFFINITY_BIG_SPLIT
+#define PLAT_CPU_AFFINITY_BIG_SPLIT 5
+#endif
+#ifndef PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT
+#define PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT 6
+#endif
+int plat_cpu_affinity_mode(void);  // 0=off, 1=cluster, 2=split, 3=render+workers, 4=X925 solo, 5=big-split(6-7/4-5), 6=big-split+present
 void plat_cpu_set_auto_affinity(int mode);  // sets default affinity mode when LARECOMP_CPU_AFFINITY env var is unset
 uint32_t plat_cpu_affinity_epoch(void);
 void plat_cpu_reapply_affinity(void);
 void plat_adpf_on_resume(void);
 void vk_android_on_resume(void);
 bool plat_cpu_is_dual_6plus2(void);
+bool plat_cpu_supports_big_split(void);
 bool plat_adpf_guests_enabled(void);  // true when hot guest tids should be added to ADPF session
 bool plat_worker_thread_pin(void);  // binds calling worker to worker_mask when mode != 0; returns true if pinned
 void plat_render_thread_pin(void);
