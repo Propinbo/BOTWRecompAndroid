@@ -13,11 +13,13 @@
 #endif
 
 #include "../../benchmark_perf.h"
+#include "../../platform.h"
 #include "../../settings.h"
 #include "vk.h"
 #include "device_compat.h"
 #include "hdr_tonemap.h"
 #include "fast_hash.h"
+#include "tex_hash_policy.h"
 #include "sampler_cache.h"
 #include "../astc.h"
 #include "../renderer.h"
@@ -1134,6 +1136,8 @@ static void destroy_image(TexBackend *b) {
     b->uploaded = false;
     b->data_hash = 0;
     b->sample_hash = 0;
+    b->wt_clean_gen = 0;
+    __atomic_fetch_add(&b->hash_gen, 1, __ATOMIC_RELEASE);
     b->wgen = 0;
     b->full_wgen = 0;
     b->soft_linear_state = 0;
@@ -1257,6 +1261,7 @@ void backend_texture_destroyed(NvnTexture *t) {
 
 // Reboot (device.c backend_reset; GPU idle): every game texture and its views go.
 static void vk_samplers_reset(void);
+static VkTexHashBudget tex_hash_budget = {.frame = ~0ull};
 
 void vk_textures_reset(void) {
     int n = g_nlive;
@@ -1265,6 +1270,7 @@ void vk_textures_reset(void) {
     while (g_nlive > 0) backend_texture_destroyed(g_live[g_nlive - 1]);
     vk_collect_dead();
     vk_samplers_reset();
+    vk_tex_budget_reset(&tex_hash_budget);
 #ifdef __ANDROID__
     vk_bc_shadows_destroy();
 #endif
@@ -1272,7 +1278,6 @@ void vk_textures_reset(void) {
 }
 
 // ================================================================== uploads (same change detection as metal.m)
-static uint64_t full_hash_budget, full_hash_budget_frame;
 
 // Low RAM (exec.c vk_low_ram): the periodic full hash of textures the page write tracking saw unwritten is left out
 // (LARECOMP_TEX_PERIODIC=1 / 0); on a 4 GB tablet the game's memory is mostly in swap, and the safety net read every
@@ -1494,28 +1499,73 @@ static void tex_emit_image_barrier(VkCommandBuffer cb, const TexBackend *b, VkPi
 // Woken 16 checks at a time (and at each present: tex_check_kick) to avoid a futex syscall per check;
 // LARECOMP_TEX_CHECK_BATCH=0 / LARECOMP_AB=<frames>:tcbatch alternates per-check wake.
 enum { TCHECK_N = 1024 };
-static struct { TexBackend *b; const uint8_t *mem; uint64_t size, expect; } tcheck_q[TCHECK_N];
+static struct {
+    TexBackend *b;
+    const uint8_t *mem;
+    uint64_t size, expect;
+    uint32_t hash_gen;
+    uint8_t full_hash;
+} tcheck_q[TCHECK_N];
 static unsigned tcheck_head, tcheck_tail;  // (head: next to take; tail: next free - under tcheck_lock)
 static TexBackend *tcheck_cur;             // (the one the helper is hashing now)
+static uintptr_t tcheck_cancel_target;     // (__atomic builtins) target b being destroyed -> chunked hash aborts < 0.3 ms
 static pthread_mutex_t tcheck_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tcheck_more = PTHREAD_COND_INITIALIZER, tcheck_idle = PTHREAD_COND_INITIALIZER;
 static int tcheck_started;
 uint64_t prof_tex_helper_jobs, prof_tex_helper_hits;
+uint64_t prof_tex_periodic_async, prof_tex_periodic_deferred, prof_tex_periodic_hits, prof_tex_wt_o1_skips;
 static void *tcheck_main(void *arg) {
     (void)arg;
+#ifdef __ANDROID__
+    uint32_t aff_epoch = plat_cpu_affinity_epoch();
+    plat_worker_thread_pin();
+#endif
     pthread_mutex_lock(&tcheck_lock);
     for (;;) {
         while (tcheck_head == tcheck_tail) pthread_cond_wait(&tcheck_more, &tcheck_lock);
+#ifdef __ANDROID__
+        uint32_t cur_epoch = plat_cpu_affinity_epoch();
+        if (cur_epoch != aff_epoch) {
+            aff_epoch = cur_epoch;
+            plat_worker_thread_pin();
+        }
+#endif
         unsigned i = tcheck_head++ % TCHECK_N;
         TexBackend *b = tcheck_q[i].b;
         if (!b) continue;  // (forgotten: tex_check_forget)
         const uint8_t *mem = tcheck_q[i].mem;
         uint64_t size = tcheck_q[i].size, expect = tcheck_q[i].expect;
+        uint32_t job_gen = tcheck_q[i].hash_gen;
+        bool is_full = tcheck_q[i].full_hash != 0;
+        if (is_full && __atomic_load_n(&b->hash_gen, __ATOMIC_ACQUIRE) != job_gen) {
+            __atomic_store_n(&b->check_queued, 0, __ATOMIC_RELEASE);
+            continue;  // (stale queued periodic job: texture already re-uploaded/discarded)
+        }
         tcheck_cur = b;
         pthread_mutex_unlock(&tcheck_lock);
-        bool differs = fnv_sample(mem, size) != expect;
+        bool cancelled = false;
+        bool differs = false;
+        if (is_full) {
+            uint64_t h = vk_fast_hash_words_cancellable(0x9E3779B97F4A7C15ull ^ size, mem, (size_t)size,
+                                                        VK_TEX_HASH_CHUNK_BYTES, &tcheck_cancel_target,
+                                                        (uintptr_t)b, &cancelled);
+            if (!cancelled) differs = (h != expect);
+        } else {
+            differs = fnv_sample(mem, size) != expect;
+        }
         pthread_mutex_lock(&tcheck_lock);
-        if (differs) __atomic_store_n(&b->check_suspect, 1, __ATOMIC_RELEASE), prof_tex_helper_hits++;
+        bool forgetting = __atomic_load_n(&tcheck_cancel_target, __ATOMIC_ACQUIRE) == (uintptr_t)b;
+        if (!forgetting) {
+            __atomic_store_n(&b->check_queued, 0, __ATOMIC_RELEASE);
+            if (!cancelled && differs &&
+                (!is_full || __atomic_load_n(&b->hash_gen, __ATOMIC_ACQUIRE) == job_gen)) {
+                __atomic_store_n(&b->check_suspect, 1, __ATOMIC_RELEASE);
+                prof_tex_helper_hits++;
+                if (is_full) prof_tex_periodic_hits++;
+            }
+        } else {
+            __atomic_store_n(&tcheck_cancel_target, 0, __ATOMIC_RELEASE);
+        }
         tcheck_cur = NULL;
         pthread_cond_broadcast(&tcheck_idle);
     }
@@ -1528,8 +1578,21 @@ static bool tex_check_thread_on(void) {
     int ab = vk_ab("texhelper");
     return ab >= 0 ? ab == 1 : on;
 }
-static bool tex_check_queue(TexBackend *b, const uint8_t *mem, uint64_t size, uint64_t expect) {  // false: full queue
+static bool tex_periodic_async_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_TEX_PERIODIC_ASYNC");
+        on = !e || atoi(e) != 0;
+    }
+    return on != 0 && tex_check_thread_on();
+}
+static bool tex_check_queue_ex(TexBackend *b, const uint8_t *mem, uint64_t size, uint64_t expect,
+                               uint32_t hash_gen, bool full_hash) {  // false: full queue or already queued
     pthread_mutex_lock(&tcheck_lock);
+    if (__atomic_load_n(&b->check_queued, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&tcheck_lock);
+        return false;
+    }
     if (!tcheck_started) {
         pthread_t th;
         tcheck_started = pthread_create(&th, NULL, tcheck_main, NULL) == 0 ? 1 : -1;
@@ -1539,16 +1602,35 @@ static bool tex_check_queue(TexBackend *b, const uint8_t *mem, uint64_t size, ui
     }
     bool ok = tcheck_started > 0 && tcheck_tail - tcheck_head < TCHECK_N;
     if (ok) {
-        tcheck_q[tcheck_tail++ % TCHECK_N] = (typeof(tcheck_q[0])){b, mem, size, expect};
+        __atomic_store_n(&b->check_queued, 1, __ATOMIC_RELEASE);
+        tcheck_q[tcheck_tail++ % TCHECK_N] = (typeof(tcheck_q[0])){b, mem, size, expect, hash_gen, full_hash ? 1u : 0u};
         prof_tex_helper_jobs++;
         static int batch = -1;
         if (batch < 0) batch = !getenv("LARECOMP_TEX_CHECK_BATCH") || atoi(getenv("LARECOMP_TEX_CHECK_BATCH"));
         extern int vk_ab(const char *what);
         int ab = vk_ab("tcbatch");
-        if (!(ab >= 0 ? ab == 1 : batch) || tcheck_tail - tcheck_head >= 16) pthread_cond_signal(&tcheck_more);
+        if (full_hash || !(ab >= 0 ? ab == 1 : batch) || tcheck_tail - tcheck_head >= 16)
+            pthread_cond_signal(&tcheck_more);
     }
     pthread_mutex_unlock(&tcheck_lock);
     return ok;
+}
+static bool tex_check_queue(TexBackend *b, const uint8_t *mem, uint64_t size, uint64_t expect) {
+    return tex_check_queue_ex(b, mem, size, expect, 0, false);
+}
+static bool try_queue_periodic_async(TexBackend *b, const uint8_t *mem, uint64_t total, uint64_t frame) {
+    if (__atomic_load_n(&b->check_queued, __ATOMIC_ACQUIRE)) return false;
+    if (!vk_tex_budget_take_async(&tex_hash_budget, total)) {
+        prof_tex_periodic_deferred++;
+        return false;
+    }
+    if (tex_check_queue_ex(b, mem, total, b->data_hash, __atomic_load_n(&b->hash_gen, __ATOMIC_RELAXED), true)) {
+        b->full_frame = frame;
+        prof_tex_periodic_async++;
+        return true;
+    }
+    prof_tex_periodic_deferred++;
+    return false;
 }
 void tex_check_kick(void) {  // (each present: the checks queued since the last wake)
     if (!tcheck_started) return;
@@ -1560,7 +1642,13 @@ static void tex_check_forget(TexBackend *b) {  // (before b is freed)
     pthread_mutex_lock(&tcheck_lock);
     for (unsigned i = tcheck_head; i != tcheck_tail; i++)
         if (tcheck_q[i % TCHECK_N].b == b) tcheck_q[i % TCHECK_N].b = NULL;
-    while (tcheck_cur == b) pthread_cond_wait(&tcheck_idle, &tcheck_lock);
+    __atomic_store_n(&b->check_queued, 0, __ATOMIC_RELEASE);
+    if (tcheck_cur == b) {
+        __atomic_store_n(&tcheck_cancel_target, (uintptr_t)b, __ATOMIC_RELEASE);
+        while (tcheck_cur == b) pthread_cond_wait(&tcheck_idle, &tcheck_lock);
+        if (__atomic_load_n(&tcheck_cancel_target, __ATOMIC_RELAXED) == (uintptr_t)b)
+            __atomic_store_n(&tcheck_cancel_target, 0, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&tcheck_lock);
 }
 
@@ -1588,20 +1676,21 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     prof_tex_checks++;
     bool suspect = __atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&b->check_suspect, 0, __ATOMIC_ACQ_REL);
     if (t->flags & 0x10) b->dynamic = true;
-    if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 4 << 20; }
+    vk_tex_budget_begin(&tex_hash_budget, frame);
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
     static int always_full = -1;
     if (always_full < 0) always_full = getenv("LARECOMP_TEX_FULLHASH") ? 1 : 0;
-    bool full = for_rt_load || b->dynamic || !b->uploaded || always_full;
-    // (safety net: a full hash now and then - one larger than the frame's budget too, as the frame's first: a texture
-    // over 4 MB never fit it, and a change its samples missed stayed unseen - TOTKRecompAndroid's 26 MB terrain atlas, 20 s)
-    bool periodic = frame - b->full_frame >= 120 && (full_hash_budget >= total || full_hash_budget == (4u << 20));
-    if (!full && periodic) { full = true; full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0; }
+    bool full = for_rt_load || b->dynamic || !b->uploaded || always_full || suspect;
+    // Staggered periodic safety-net expiry ([120..183] frames) breaks the 120 % 8 == 0 phase-lock;
+    // periodic full-hash verification of unwritten textures runs asynchronously on cpu0-3 in 1 MiB chunks.
+    uint64_t periodic_interval = vk_tex_periodic_interval((uintptr_t)b >> 6);
+    bool periodic_due = b->uploaded && !for_rt_load && !always_full && (frame - b->full_frame >= periodic_interval);
+    bool async_periodic = tex_periodic_async_on();
     if (!b->tp) b->tp = texpatch_identify(t) + 1;  // (button prompts / Hero Mode icon: re-uploaded when their look changes)
     bool restyle = b->tp > 0 && b->uploaded && b->tp_gen != texpatch_generation();
-    // The OS's page write tracking (exec.c vk_pages_changed, shared with the vertex cache): texture memory the CPU
-    // hasn't written since the last check is not hashed at all (dynamic textures were fully hashed every frame,
-    // ~2.4 MB a frame in the overworld). The periodic full hash stays as a safety net. LARECOMP_VK_TEX_WATCH=0: off.
+    // The OS's page write tracking (exec.c vk_pages_changed_fast, shared with the vertex cache): texture memory the CPU
+    // hasn't written since the last check is not hashed at all (O(1) dirty-gen fastpath avoids rescanning cold pages).
+    // The periodic full hash stays as a safety net (offloaded to cpu0-3 when async_periodic is active). LARECOMP_VK_TEX_WATCH=0: off.
     static int watch = -1;
     if (watch < 0) { const char *e = getenv("LARECOMP_VK_TEX_WATCH"); watch = !e || atoi(e) != 0; }
     // Pages the CPU wrote are hashed whole, never only sampled: this check takes the written-since mark, so a change the
@@ -1611,10 +1700,13 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     static int watch_full = -1;
     if (watch_full < 0) { const char *e = getenv("LARECOMP_TEX_WATCH_FULL"); watch_full = !e || atoi(e) != 0; }
     bool tracked = false;
+    int pages_ch = -1;
     uint32_t prev_wgen = b->wgen, now = 0;
     if (watch && !always_full) {
-        extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
-        int ch = vk_pages_changed(t->addr, total, b->wgen, &now);
+        extern int vk_pages_changed_fast(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
+                                         uint64_t *wt_clean_gen, uint32_t *wt_vc_epoch, uint64_t *o1_skips);
+        int ch = vk_pages_changed_fast(t->addr, total, b->wgen, &now, &b->wt_clean_gen, &b->wt_vc_epoch, &prof_tex_wt_o1_skips);
+        pages_ch = ch;
         if (ch > 0 && watch_full) full = true;
         if (ch >= 0) {
             tracked = true;
@@ -1626,16 +1718,34 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
                         (unsigned long long)frame, t->width, t->height, t->depth, t->format, t->layout.levels,
                         t->layout.layers, t->flags, t->target, (unsigned long long)t->addr, (unsigned long long)total);
             }
-            if (!ch && b->uploaded && !restyle && (!for_rt_load || prev_wgen == b->full_wgen)) {
+            if (!ch && b->uploaded && !restyle && !suspect && (!for_rt_load || prev_wgen == b->full_wgen)) {
                 // (low RAM: no periodic full hash of a texture the CPU hasn't written - it read every texture back
                 // in from swap, ~90 MB each 2 s on a 4 GB tablet; LARECOMP_TEX_PERIODIC=1 / 0)
                 if (for_rt_load) b->full_wgen = now;
-                if (for_rt_load || !periodic || !tex_periodic()) { prof_tex_watch_skips++; return false; }
-                if (b->dynamic) full_hash_budget = full_hash_budget > total ? full_hash_budget - total : 0;  // (the others took theirs above)
+                if (for_rt_load || !periodic_due || !tex_periodic()) { prof_tex_watch_skips++; return false; }
+                if (vk_tex_periodic_should_offload(async_periodic, b->uploaded, for_rt_load, restyle,
+                                                   b->discarded != 0, suspect, (t->flags & 0x50) != 0, ch,
+                                                   b->dynamic)) {
+                    try_queue_periodic_async(b, mem, total, frame);
+                    return false;
+                }
+                if (!vk_tex_budget_take_sync(&tex_hash_budget, total, !async_periodic)) {
+                    prof_tex_watch_skips++;
+                    return false;
+                }
+                full = true;
             }
         }
     }
-    if (!for_rt_load && b->uploaded && b->dynamic && !always_full && !restyle && !periodic && texture_unchanged(b, mem, total)) return false;
+    if (!full && periodic_due && tex_periodic()) {
+        if (vk_tex_periodic_should_offload(async_periodic, b->uploaded, for_rt_load, restyle, b->discarded != 0,
+                                           suspect, (t->flags & 0x50) != 0, pages_ch, b->dynamic)) {
+            if (try_queue_periodic_async(b, mem, total, frame)) return false;
+        } else if (vk_tex_budget_take_sync(&tex_hash_budget, total, !async_periodic)) {
+            full = true;
+        }
+    }
+    if (!for_rt_load && b->uploaded && b->dynamic && !always_full && !restyle && !periodic_due && texture_unchanged(b, mem, total)) return false;
     if (!full && !restyle) {
         prof_tex_samples++;
         // (a non-linear texture not seen changing: its sample on the helper thread, unless that already found it differing)
@@ -1707,6 +1817,8 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     bench_add(BP_TEX_BYTES, total);
     bool in_main = for_rt_load && b->uploaded;
     b->data_hash = h;
+    __atomic_fetch_add(&b->hash_gen, 1, __ATOMIC_RELEASE);
+    b->wt_clean_gen = 0;
     b->uploaded = true;
     if (tracked) b->full_wgen = now;
     undiscard(b);
@@ -1886,6 +1998,7 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
         if (!r) {
             undiscard(b);
             b->discarded = hi - lo;
+            b->wt_clean_gen = 0;
             tex_discarded_bytes += b->discarded;
             if (zero) {
                 b->disc_hash = hash_full(mem, total);

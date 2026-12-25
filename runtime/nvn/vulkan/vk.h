@@ -182,6 +182,9 @@ typedef struct TexBackend {
     bool gpu_owned, uploaded, dynamic;
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint32_t wgen, full_wgen;  // page write tracking generations (sampled/periodic and last full-hash check)
+    uint64_t wt_clean_gen;     // O(1) plat_wt_dirty_gen() snapshot stamped only when all pages in range are PROT_READ clean
+    uint32_t wt_vc_epoch;      // vc_epoch matching wt_clean_gen (invalidated on any vc_mark_gpu)
+    uint32_t hash_gen;         // monotonic upload generation (__atomic builtins) to ignore stale worker hashes
     uint8_t skip;   // guest levels left out at the top (half-size textures on low RAM: textures.c create_image)
     uint64_t discarded;  // (low RAM) guest bytes currently discarded via MADV_DONTNEED (0 if none; textures.c)
     uint64_t disc_hash;  // (discarded) the full hash of its memory right after: still that one = unchanged
@@ -213,7 +216,8 @@ typedef struct TexBackend {
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
     uint16_t view_slots[4];  // the view_tab slots this texture's views went into (textures.c views_forget)
     uint8_t view_count;      // 0..4 of them; 5: more than that - views_forget scans the table
-    uint8_t check_suspect;  // (textures.c tcheck_main) helper thread found sample differing (__atomic builtins)
+    uint8_t check_suspect;  // (textures.c tcheck_main) helper thread found sample/full hash differing (__atomic builtins)
+    uint8_t check_queued;   // (textures.c tcheck_lock) non-zero while a job for this texture is queued or in-flight
 } TexBackend;
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)

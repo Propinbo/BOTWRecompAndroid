@@ -42,6 +42,7 @@
 #include "copy_layout.h"
 #include "hdr_tonemap.h"
 #include "gres_wt_policy.h"
+#include "tex_hash_policy.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
 #include "sampler_cache.h"
@@ -2626,6 +2627,12 @@ void vk_shader_build_report(const char *where) {
             where ? where : "?", (unsigned long long)stat_gres_wt_skips,
             (unsigned long long)stat_gres_wt_page_skips, (unsigned long long)stat_gres_wt_scans,
             (unsigned long long)stat_gres_wt_races, (unsigned long long)stat_gres_wt_stale);
+    extern uint64_t prof_tex_periodic_async, prof_tex_periodic_deferred, prof_tex_periodic_hits, prof_tex_wt_o1_skips;
+    if (prof_tex_periodic_async || prof_tex_periodic_deferred || prof_tex_periodic_hits || prof_tex_wt_o1_skips)
+        LOG("[tex-smooth] (%s): o1_skips=%llu async_periodic=%llu deferred=%llu hits=%llu\n",
+            where ? where : "?", (unsigned long long)prof_tex_wt_o1_skips,
+            (unsigned long long)prof_tex_periodic_async, (unsigned long long)prof_tex_periodic_deferred,
+            (unsigned long long)prof_tex_periodic_hits);
 #endif
 }
 
@@ -10450,13 +10457,27 @@ static bool pt_init(void) {
 // Texture upload checks (textures.c): may guest memory [addr, addr + size) have changed since generation `since`?
 // 0: no CPU write since, 1: written, -1: unknown (no tracking, outside the heap, or pages the GPU writes).
 // *now: the generation to pass next time.
-int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
-    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
+int vk_pages_changed_fast(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
+                          uint64_t *wt_clean_gen, uint32_t *wt_vc_epoch, uint64_t *o1_skips) {
+    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) {
+        if (wt_clean_gen) *wt_clean_gen = 0;
+        return -1;
+    }
+    uint64_t pre_wt_gen = plat_wt_dirty_gen();
+    if (wt_clean_gen && wt_vc_epoch &&
+        vk_tex_wt_can_skip(pre_wt_gen, *wt_clean_gen, vc_epoch, *wt_vc_epoch)) {
+        *now = since;
+        if (o1_skips) (*o1_skips)++;
+        return 0;
+    }
     uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     static uint64_t pages[4096];
     uint64_t pg = VC_PAGE;
     int n = plat_written_pages(HEAP_BASE + lo, hi - lo, pages, 4096, &pg);
-    if (n < 0) return -1;
+    if (n < 0) {
+        if (wt_clean_gen) *wt_clean_gen = 0;
+        return -1;
+    }
     uint32_t g = vc_gen;
     if (n > 0) {
         g = ++vc_gen;
@@ -10467,10 +10488,23 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
     *now = g;
     int changed = 0;
     for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) {
-        if (vc_page_gpu[p]) return -1;
+        if (vc_page_gpu[p]) {
+            if (wt_clean_gen) *wt_clean_gen = 0;
+            return -1;
+        }
         if (vc_page_gen[p] > since) changed = 1;
     }
+    if (wt_clean_gen && wt_vc_epoch) {
+        uint64_t post_wt_gen = plat_wt_dirty_gen();
+        uint64_t next_gen = vk_tex_wt_next_clean_gen(pre_wt_gen, post_wt_gen, n, changed);
+        *wt_clean_gen = next_gen;
+        if (next_gen) *wt_vc_epoch = vc_epoch;
+    }
     return changed;
+}
+
+int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
+    return vk_pages_changed_fast(addr, size, since, now, NULL, NULL, NULL);
 }
 
 // Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.
