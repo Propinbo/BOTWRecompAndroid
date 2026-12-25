@@ -3551,6 +3551,13 @@ extern "C" void launcher_run(const char *root) {
             PrecompileProgress pr;
             vk_precompile_get_progress(&pr);
             if (pr.done || detached) break;
+            const char *skip_e = getenv("LARECOMP_PRECOMPILE_SKIP_MS");
+            uint32_t skip_ms = (skip_e && *skip_e) ? (uint32_t)strtoul(skip_e, NULL, 10) : 0u;
+            if (skip_ms && pr.elapsed_ms >= skip_ms) {
+                vk_precompile_detach_to_background();
+                detached = true;
+                break;
+            }
 
             static const float clear_col[4] = {0.04f, 0.05f, 0.06f, 1.0f};
             if (!vk_frame_begin(clear_col)) { SDL_Delay(16); continue; }

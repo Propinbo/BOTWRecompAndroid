@@ -13151,7 +13151,7 @@ static uint32_t keep_lookahead_dispatch(void) {
                     la_pr->meta_key_ok[0] = prog_compute_vs_meta_key(la_pr, current_trans_flags(STAGE_VERTEX),
                                                                      current_trans_flags(STAGE_FRAGMENT),
                                                                      &la_pr->meta_h1[0], &la_pr->meta_h2[0]);
-                    if (la_pr->meta_key_ok[0] && mw_meta_exists("cache/spirv", la_pr->meta_h1[0])) {
+                    if (la_pr->meta_key_ok[0] && prog_meta_exists(la_pr->meta_h1[0], la_pr->meta_h2[0])) {
                         run_job_ex(prog_fast_or_translate, la_pr, true);
                         enqueued++;
                         break;

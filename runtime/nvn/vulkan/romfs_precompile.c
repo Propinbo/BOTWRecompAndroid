@@ -903,7 +903,8 @@ static void *shader_worker_fn(void *arg_p) {
     ShaderKey vbase = {0}, fbase = {0};
     vbase.glsl = fbase.glsl = 1;
     vbase.perf = fbase.perf = g_pc.env.trsw_perf;
-    vbase.flip_y = fbase.flip_y = 1;
+    /* BOTW sets nvnDeviceSetWindowOriginMode(UPPER_LEFT=1) -> flip_y=0, keeping depth_mode=0 -> depth_minus_one=1. */
+    vbase.flip_y = fbase.flip_y = 0;
     vbase.depth_minus_one = 1;
 
     while (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
@@ -922,15 +923,17 @@ static void *shader_worker_fn(void *arg_p) {
         const RomfsCodeBlob *fb = &ctx->set->blobs[pr->fs_idx];
         uint64_t vcmax = (vb->const_off > 0x80u && vb->const_off <= vb->size) ? vb->const_off : vb->size;
         uint64_t fcmax = (fb->const_off > 0x80u && fb->const_off <= fb->size) ? fb->const_off : fb->size;
+        size_t vcb = (vb->const_off > 0x80u && vb->const_off + vb->const_sz <= vb->size) ? vb->const_sz : 0u;
+        size_t fcb = (fb->const_off > 0x80u && fb->const_off + fb->const_sz <= fb->size) ? fb->const_sz : 0u;
 
         /* 1. Compute exact runtime VS meta key (pair-keyed when MW_PERF_VSTRIM is active). */
         uint64_t vs_h1 = 0, vs_h2 = 0, pair_h1 = 0, pair_h2 = 0;
-        bool vkey_ok = mw_stage_key(vb->code, vcmax, vb->const_sz, STAGE_VERTEX, &vbase,
+        bool vkey_ok = mw_stage_key(vb->code, vcmax, vcb, STAGE_VERTEX, &vbase,
                                     g_pc.env.vs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
                                     g_pc.env.meta_build_id, &vs_h1, &vs_h2);
         if (vkey_ok && (vbase.perf & MW_PERF_VSTRIM)) {
             uint64_t fp_h1 = 0, fp_h2 = 0;
-            vkey_ok = mw_stage_key(fb->code, fcmax, fb->const_sz, STAGE_FRAGMENT, &fbase,
+            vkey_ok = mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fbase,
                                    g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
                                    g_pc.env.meta_build_id, &fp_h1, &fp_h2) &&
                       mw_vstrim_pair_key(vs_h1, vs_h2, fp_h1, fp_h2, &pair_h1, &pair_h2);
@@ -948,7 +951,7 @@ static void *shader_worker_fn(void *arg_p) {
                 ShaderKey fcheck = fbase;
                 fcheck.vs_out_mask = cached_vs_mask;
                 uint64_t fh1 = 0, fh2 = 0;
-                if (mw_stage_key(fb->code, fcmax, fb->const_sz, STAGE_FRAGMENT, &fcheck,
+                if (mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fcheck,
                                  g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
                                  g_pc.env.meta_build_id, &fh1, &fh2) &&
                     shader_pack_peek_smeta(pk, fh1, fh2, STAGE_FRAGMENT, NULL, &cached_fs_spv) &&
@@ -963,15 +966,15 @@ static void *shader_worker_fn(void *arg_p) {
 
         /* 3. Exact exec.c translation sequence: VS -> FS (with vs_out_mask) -> linear re-translate -> VSTRIM. */
         ShaderKey vk_cur = vbase, fk_cur = fbase;
-        ShaderInfo *vi = maxwell_translate_bounded(vb->code, vcmax, vb->const_sz, STAGE_VERTEX, &vk_cur);
+        ShaderInfo *vi = maxwell_translate_bounded(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur);
         ShaderInfo *fi = NULL;
         if (vi && vi->msl) {
             fk_cur.vs_out_mask = vi->out_mask;
-            fi = maxwell_translate_bounded(fb->code, fcmax, fb->const_sz, STAGE_FRAGMENT, &fk_cur);
+            fi = maxwell_translate_bounded(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fk_cur);
             if (fi && fi->msl && fi->linear_input_mask) {
                 vk_cur.linear_output_mask = fi->linear_input_mask;
                 maxwell_free(vi);
-                vi = maxwell_translate_bounded(vb->code, vcmax, vb->const_sz, STAGE_VERTEX, &vk_cur);
+                vi = maxwell_translate_bounded(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur);
             }
         }
         if (!vi || !vi->msl || !fi || !fi->msl) {
@@ -1004,11 +1007,11 @@ static void *shader_worker_fn(void *arg_p) {
             bool final_vok = vkey_ok;
             if (vk_cur.linear_output_mask) {
                 uint64_t lv1 = 0, lv2 = 0, fp1 = 0, fp2 = 0;
-                final_vok = mw_stage_key(vb->code, vcmax, vb->const_sz, STAGE_VERTEX, &vk_cur,
+                final_vok = mw_stage_key(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur,
                                          g_pc.env.vs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
                                          g_pc.env.meta_build_id, &lv1, &lv2);
                 if (final_vok && (vk_cur.perf & MW_PERF_VSTRIM)) {
-                    final_vok = mw_stage_key(fb->code, fcmax, fb->const_sz, STAGE_FRAGMENT, &fbase,
+                    final_vok = mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fbase,
                                              g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
                                              g_pc.env.meta_build_id, &fp1, &fp2) &&
                                 mw_vstrim_pair_key(lv1, lv2, fp1, fp2, &final_vh1, &final_vh2);
@@ -1019,7 +1022,7 @@ static void *shader_worker_fn(void *arg_p) {
             if (final_vok)
                 pc_store_smeta_pack(pk, final_vh1, final_vh2, STAGE_VERTEX, vi, vs_spv_h, vs_uses_vid, 0);
             uint64_t fh1 = 0, fh2 = 0;
-            if (mw_stage_key(fb->code, fcmax, fb->const_sz, STAGE_FRAGMENT, &fk_cur,
+            if (mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fk_cur,
                              g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
                              g_pc.env.meta_build_id, &fh1, &fh2))
                 pc_store_smeta_pack(pk, fh1, fh2, STAGE_FRAGMENT, fi, fs_spv_h, false, fs_gather);
@@ -1204,14 +1207,14 @@ static void run_pipeline_stage(void) {
 
     uint32_t ok_n = atomic_load_explicit(&ctx.total_ok, memory_order_relaxed);
     uint32_t fail_n = atomic_load_explicit(&ctx.total_fail, memory_order_relaxed);
+    size_t wrote = 0;
     if (ok_n > 0) {
-        size_t wrote = 0;
         vk_pipeline_cache_save_checked(&wrote);
         vk_pipe_manifest_flush();
-        PC_LOG("[precompile] Stage 2 pipelines: %u/%u built (%u failed), vk_pipelines=%.2f MiB in %.2f s (batch=%u, peak_rss=%u MiB)\n",
-               ok_n, got, fail_n, wrote / 1048576.0, (pc_now_ns() - t0) / 1e9,
-               ctx.batch_sz, atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed));
     }
+    PC_LOG("[precompile] Stage 2 pipelines: %u/%u built (%u failed), vk_pipelines=%.2f MiB in %.2f s (batch=%u, peak_rss=%u MiB)\n",
+           ok_n, got, fail_n, wrote / 1048576.0, (pc_now_ns() - t0) / 1e9,
+           ctx.batch_sz, atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed));
     pthread_mutex_destroy(&ctx.save_lock);
     free(recs);
     free(indices);
