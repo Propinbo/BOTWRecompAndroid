@@ -89,10 +89,10 @@ static void test_pacer_steady_and_menu_transition(void) {
     MaliFramePacer p = {0};
     uint64_t base = 100000000000ull;  // 100 s
 
-    // Bootstrap first frame at 40 FPS (3 * P = 24,999,999 ns)
+    // Bootstrap first frame at 40 FPS into 2.5*P queue-to-display sweet spot (20.83 ms), aiming at V_k - P/2
     uint64_t d0 = mali_pacer_next_present(&p, base, P, 40, true);
     assert(p.last_divisor == 3);
-    assert(p.next_vsync_ns == base + 3 * P);
+    assert(p.next_vsync_ns == base + 2 * P + P / 2);
     assert(d0 == p.next_vsync_ns - P / 2);
 
     // Steady 40 FPS frames arrive ~25 ms apart
@@ -131,12 +131,13 @@ static void test_pacer_antiburst_and_phase_lock(void) {
     uint64_t d1 = mali_pacer_next_present(&p, t + 3 * P, P, 40, true);
     uint64_t edge1 = p.next_vsync_ns;
 
-    // Simulate a 65 ms render stall -> cand = edge1 + 3*P is far behind now + P/2
-    uint64_t stall_now = t + 3 * P + 65000000ull;
+    // Simulate an 85 ms render stall -> cand = edge1 + 3*P is behind stall_now + P/2.
+    // At div >= 3 (120 Hz / 40 FPS), resync lands cleanly in [1.5*P, 2.5*P) (12.5..20.8 ms q2a).
+    uint64_t stall_now = t + 3 * P + 85000000ull;
     uint64_t d_late = mali_pacer_next_present(&p, stall_now, P, 40, true);
     assert(p.resync_late_count == 1);
-    assert(p.next_vsync_ns >= stall_now + P / 2);
-    assert(p.next_vsync_ns < stall_now + P / 2 + P);
+    assert(p.next_vsync_ns >= stall_now + P + P / 2);
+    assert(p.next_vsync_ns < stall_now + 2 * P + P / 2);
     assert((p.next_vsync_ns - edge1) % P == 0);  // stayed on exact integer VSync lattice
     assert(d_late == p.next_vsync_ns - P / 2);
 
@@ -167,10 +168,10 @@ static void test_pacer_slip_no_snapback(void) {
     MaliFramePacer p = {0};
     uint64_t t = 300000000000ull;
 
-    // Frame 10 schedules V1 = t + 3*P with present_id=10
+    // Frame 10 schedules V1 = t + 2.5*P with present_id=10
     uint64_t d10 = mali_pacer_next_present_ex(&p, t, P, 40, true, 10, true);
     uint64_t V1 = p.next_vsync_ns;
-    assert(V1 == t + 3 * P);
+    assert(V1 == t + 2 * P + P / 2);
     assert(d10 == V1 - P / 2);
 
     // Case 1: delta_frames == 0 (Frame 10 slipped +1 VSync late to V1 + P before Frame 11 was queued)
@@ -202,16 +203,18 @@ static void test_pacer_inflight_phase_escape(void) {
     MaliFramePacer p = {0};
     uint64_t t = 400000000000ull;
 
-    // 1. Safe initial anchor when last_actual_ns <= min_vsync: aligns inside [4*P, 5*P) (33.3..41.7 ms at present)
+    // 1. Safe initial anchor when last_actual_ns <= min_vsync: aligns inside [2.0*P, 3.0*P) (16.7..25.0 ms q2a)
     p.last_actual_ns = t - 2 * P;
     uint64_t d_safe = mali_pacer_next_present_ex(&p, t, P, 40, true, 1, true);
-    assert(p.next_vsync_ns >= t + 4 * P);
-    assert(p.next_vsync_ns < t + 5 * P);
+    assert(p.next_vsync_ns >= t + 2 * P);
+    assert(p.next_vsync_ns < t + 3 * P);
     assert(d_safe == p.next_vsync_ns - P / 2);
 
-    // 2. Two nearby in-flight slips (<= 96 frames apart) from 3*P (25 ms) trigger +1 VSync escape to 4*P (33.3 ms)
+    // 2. Two nearby in-flight slips (<= 96 frames apart) from 3*P (25.0 ms) trigger +1 VSync escape to 4*P (33.3 ms)
     mali_pacer_reset(&p);
     mali_pacer_next_present_ex(&p, t, P, 40, true, 20, true);
+    p.next_vsync_ns = t + 3 * P;
+    p.ring[0].target_vsync_ns = p.next_vsync_ns;
     uint64_t v20 = p.next_vsync_ns;
     assert(v20 == t + 3 * P);
     mali_pacer_next_present_ex(&p, t + 3 * P, P, 40, true, 21, true);
@@ -237,7 +240,7 @@ static void test_pacer_inflight_phase_escape(void) {
     mali_pacer_next_present_ex(&p, t_cur, P, 40, true, ++cur_id, true);
     uint64_t v_queued = p.next_vsync_ns;
     mali_pacer_observe_present(&p, id_slip2, v_slip2 + P, P, true);
-    assert(p.phase_shift_count == 1 && p.phase_shift_steps == 1);
+    assert(p.phase_shift_count == 1 && p.net_phase_steps == 1);
     assert(p.phase_shift_cooldown == 30u && p.consec_slips == 0);
     assert(p.next_vsync_ns == v_queued + P);
 
@@ -256,11 +259,14 @@ static void test_pacer_inflight_phase_escape(void) {
     mali_pacer_observe_present(&p, 31, v31 + 8 * P, P, true);  // +66.7 ms > 50 ms transient stall on VSync grid
     assert(p.consec_slips == 0 && p.phase_shift_count == 0 && p.next_vsync_ns == v34);
 
-    // 4. Bounded step ceiling: repeated slip pairs never push next_vsync_ns past last_now_ns + (5*P - P/16)
+    // 4. Bounded step ceiling: repeated slip pairs never push next_vsync_ns past escape ceiling (4.5*P = 37.50 ms)
     mali_pacer_reset(&p);
     uint64_t now = t;
     uint32_t pid = 100;
-    for (int f = 0; f < 100; f++) {
+    mali_pacer_next_present_ex(&p, now, P, 40, true, ++pid, true);
+    p.next_vsync_ns = now + 2 * P;
+    for (int f = 1; f < 100; f++) {
+        now += 3 * P;
         mali_pacer_next_present_ex(&p, now, P, 40, true, ++pid, true);
         if (f >= 2) {
             uint32_t obs_id = pid - 2;
@@ -270,16 +276,15 @@ static void test_pacer_inflight_phase_escape(void) {
             }
             if (tgt) mali_pacer_observe_present(&p, obs_id, tgt + P, P, true);
         }
-        now += 3 * P;
     }
-    assert(p.phase_shift_steps <= 2u);
+    assert(p.net_phase_steps <= 2);
     assert(p.phase_shift_count <= 2u);
-    assert(p.next_vsync_ns <= p.last_now_ns + 5ull * P - P / 16);
+    assert(p.next_vsync_ns <= p.last_now_ns + 4ull * P + P / 2);
 
-    // 4b. Refuse +1*P jump when already at ~35.3 ms (4.24*P) because +1*P (43.6 ms) breaches 41.15 ms ceiling
+    // 4b. Refuse +1*P jump when already at ~31.7 ms (3.8*P) because +1*P (40.0 ms) breaches 37.50 ms escape ceiling
     mali_pacer_reset(&p);
     mali_pacer_next_present_ex(&p, t, P, 40, true, 150, true);
-    p.next_vsync_ns = t + 4 * P + P / 4;
+    p.next_vsync_ns = t + 3 * P + (4 * P) / 5;
     mali_pacer_next_present_ex(&p, t + 3 * P, P, 40, true, 151, true);
     uint64_t t150 = p.ring[0].target_vsync_ns;
     mali_pacer_observe_present(&p, 150, t150 + P, P, true);
@@ -287,21 +292,163 @@ static void test_pacer_inflight_phase_escape(void) {
     mali_pacer_observe_present(&p, 151, p.ring[1].target_vsync_ns + P, P, true);
     assert(p.phase_shift_count == 0);
 
-    // 5. Sustained excess lead (42.5 ms = 5.1*P) pulls back by -1*P into ~34.2 ms within 4 frames
+    // 5. Sustained excess lead (41.7 ms = 5.0*P > 39.58 ms) pulls back by -1*P into ~33.3 ms (4V) within 6 frames,
+    //    while 4V (33.3 ms) stays strictly below pullback ceiling (39.58 ms) with zero ping-pong.
     mali_pacer_reset(&p);
     mali_pacer_next_present_ex(&p, t, P, 40, true, 200, true);
-    p.next_vsync_ns = t + 5 * P + P / 10;  // 42.5 ms lead -> exceeds 41.15 ms SF cliff threshold
-    for (int f = 1; f <= 4; f++) {
+    p.next_vsync_ns = t + 5 * P;  // 41.7 ms lead -> exceeds 39.58 ms single-buffer pullback threshold
+    for (int f = 1; f <= 6; f++) {
         mali_pacer_next_present_ex(&p, t + (uint64_t)f * 3 * P, P, 40, true, 200u + (uint32_t)f, true);
     }
-    assert(p.next_vsync_ns == p.last_now_ns + 4 * P + P / 10);
+    assert(p.next_vsync_ns == p.last_now_ns + 4 * P);
     assert(p.high_lead_streak == 0);
 
-    // 6. Timestamp jump > 100 ms & mali_pacer_reset both flush ring and phase_shift_steps cleanly
+    // 6. Timestamp jump > 100 ms & mali_pacer_reset both flush ring and net_phase_steps cleanly
     mali_pacer_next_present_ex(&p, now + 200000000ull, P, 40, true, ++pid, true);
-    assert(p.phase_shift_steps == 0 && p.consec_slips == 0 && p.high_lead_streak == 0);
+    assert(p.net_phase_steps == 0 && p.consec_slips == 0 && p.high_lead_streak == 0);
     mali_pacer_reset(&p);
     assert(p.phase_shift_count == 0 && p.ring_head == 0);
+}
+
+// Guardrail 1 regression: reproduce exact s10 Zora Plaza warmup (+1, +1 -> queue-drain pullback -1 -> steady +1)
+// plus synclag re-centering and multi-hour clean-streak decay so phase escape can never permanently lock out.
+static void test_pacer_zora_signed_net_offset(void) {
+    const uint64_t P = 8333333ull;
+    MaliFramePacer p = {0};
+    uint64_t now = 500000000000ull;
+    uint32_t pid = 1000u;
+
+    // Start at tight 2.0*P lead and trigger two warmup +1 VSync escapes
+    // (2.0*P -> 3.0*P -> 4.0*P, both strictly inside the 4.5*P escape ceiling -> net_phase_steps == +2).
+    mali_pacer_next_present_ex(&p, now, P, 40, true, ++pid, true);
+    p.next_vsync_ns = now + 2 * P;
+    for (int step = 0; step < 2; step++) {
+        for (int f = 0; f < 35; f++) {
+            now += 3 * P;
+            mali_pacer_next_present_ex(&p, now, P, 40, true, ++pid, true);
+            if (f == 32 || f == 33) {
+                uint32_t obs_id = pid - 1;
+                uint64_t tgt = 0;
+                for (uint32_t r = 0; r < MALI_PACER_RING_SIZE; r++)
+                    if (p.ring[r].present_id == obs_id) { tgt = p.ring[r].target_vsync_ns; break; }
+                assert(tgt != 0);
+                mali_pacer_observe_present(&p, obs_id, tgt + P, P, true);
+            }
+        }
+    }
+    assert(p.phase_shift_count == 2u && p.net_phase_steps == 2);
+
+    // Simulate warmup backlog draining: cand exceeds 39.58 ms (4.75*P) for 6 frames -> -1 VSync pullback.
+    // Signed net_phase_steps MUST drop immediately from +2 -> +1 (previously stuck at 2 forever!).
+    p.next_vsync_ns = now + 5 * P;
+    for (int f = 0; f < 6; f++) {
+        now += 3 * P;
+        mali_pacer_next_present_ex(&p, now, P, 40, true, ++pid, true);
+    }
+    assert(p.phase_pullback_count == 1u);
+    assert(p.net_phase_steps == 1);
+
+    // Now simulate steady-state Zora where GPU finishes right on the latch edge (lead ~2.5*P),
+    // causing two in-flight +1 VSync slips. Because net_phase_steps == 1 < 2, +1 VSync escape MUST fire!
+    p.next_vsync_ns = now + 2 * P + P / 2;
+    p.phase_shift_cooldown = 0;
+    uint64_t shifts_before = p.phase_shift_count;
+    for (int f = 0; f < 4; f++) {
+        now += 3 * P;
+        mali_pacer_next_present_ex(&p, now, P, 40, true, ++pid, true);
+        if (f == 1 || f == 2) {
+            uint32_t obs_id = pid - 1;
+            uint64_t tgt = 0;
+            for (uint32_t r = 0; r < MALI_PACER_RING_SIZE; r++)
+                if (p.ring[r].present_id == obs_id) { tgt = p.ring[r].target_vsync_ns; break; }
+            assert(tgt != 0);
+            mali_pacer_observe_present(&p, obs_id, tgt + P, P, true);
+        }
+    }
+    assert(p.phase_shift_count == shifts_before + 1u);
+    assert(p.net_phase_steps == 2);
+
+    // Synclag / scene-load re-centering zeroes net_phase_steps and clears next_vsync_ns while preserving
+    // hardware VSync anchor (last_actual_ns, vsync_period_ns) so the next frame re-anchors cleanly in [2.0*P, 3.0*P).
+    uint64_t saved_actual = p.last_actual_ns;
+    mali_pacer_recenter(&p);
+    assert(p.next_vsync_ns == 0 && p.last_actual_ns == saved_actual && p.vsync_period_ns == P);
+    assert(p.net_phase_steps == 0 && p.consec_slips == 0 && p.phase_shift_cooldown == 0);
+    now += 3 * P;
+    mali_pacer_next_present_ex(&p, now, P, 40, true, ++pid, true);
+    assert(p.next_vsync_ns >= now + 2 * P && p.next_vsync_ns < now + 3 * P);
+
+    // Sustained 120 clean presents decay net_phase_steps back toward 0 cleanly.
+    p.net_phase_steps = 2;
+    for (int f = 0; f < 122; f++) {
+        now += 3 * P;
+        mali_pacer_next_present_ex(&p, now, P, 40, true, ++pid, true);
+        if (f >= 1) {
+            uint32_t obs_id = pid - 1;
+            uint64_t tgt = 0;
+            for (uint32_t r = 0; r < MALI_PACER_RING_SIZE; r++)
+                if (p.ring[r].present_id == obs_id) { tgt = p.ring[r].target_vsync_ns; break; }
+            if (tgt) mali_pacer_observe_present_ex(&p, obs_id, tgt, 14000000ull, P, true);
+        }
+    }
+    assert(p.net_phase_steps == 1);
+}
+
+// Guardrail 2 regression: thermal-aware closed-loop ADPF hysteresis, deadband, backoff, hitch rejection, and dwell.
+static void test_adpf_closed_loop_ctrl(void) {
+    MaliAdpfCtrl c;
+    mali_adpf_ctrl_reset(&c);
+    const uint64_t base_40 = 27500000ull;  // 22.0 ms effective @ 20% margin
+
+    // 1. Deadband [18.5 .. 24.8 ms]: zero retargets across 100 frames (Korok ~20.8 ms & Zora ~23.5 ms stay calm).
+    for (int i = 0; i < 100; i++) {
+        uint64_t raw = mali_adpf_ctrl_update(&c, true, (i & 1) ? 24.0 : 20.8, 17.2, 0, base_40);
+        assert(raw == base_40);
+    }
+    assert(c.retarget_down_count == 0 && c.retarget_up_count == 0);
+    assert(fabs(c.eff_target_ms - 22.0) < 1e-6);
+
+    // 2. Heavy GPU load (25.2 ms > 24.8 ms) when cool (TS=0) with clean stripped CPU (17.0 ms) steps down
+    //    smoothly in -0.5 ms increments with >= 60-frame dwell down to 20.5 ms floor (25.625 ms raw).
+    uint64_t prev_raw = base_40;
+    int last_change_frame = -100;
+    for (int i = 0; i < 360; i++) {
+        uint64_t raw = mali_adpf_ctrl_update(&c, true, 25.2, 17.0, 0, base_40);
+        if (raw != prev_raw) {
+            assert(i - last_change_frame >= 60);  // >= 1.5 s Binder rate-limit dwell respected
+            assert(raw < prev_raw);
+            last_change_frame = i;
+            prev_raw = raw;
+        }
+    }
+    assert(fabs(c.eff_target_ms - 20.5) < 1e-6);
+    assert(prev_raw == 25625000ull);
+    assert(c.retarget_down_count == 3u);
+
+    // 3. Transient >60 ms scene-load hitch must not destabilize or trigger spurious retargets.
+    uint64_t down_before = c.retarget_down_count;
+    assert(mali_adpf_ctrl_update(&c, true, 95.0, 80.0, 0, base_40) == 25625000ull);
+    assert(c.retarget_down_count == down_before);
+
+    // 4. Thermal back-off: when thermal_status == 1 (LIGHT), even with heavy 25.5 ms GPU, controller MUST NOT
+    //    tighten and instead backs off gently (+0.5 ms steps) up to 22.5 ms to arrest thermal runaway.
+    uint64_t up_before = c.retarget_up_count;
+    for (int i = 0; i < 320; i++) {
+        mali_adpf_ctrl_update(&c, true, 25.5, 19.0, 1, base_40);
+    }
+    assert(c.retarget_down_count == down_before);
+    assert(fabs(c.eff_target_ms - 22.5) < 1e-6);
+    assert(c.retarget_up_count == up_before + 4u);  // 20.5 -> 22.5 in 0.5 ms steps
+
+    // 5. Light plains (< 16.0 ms GPU, < 14.0 ms CPU, TS=0) relax smoothly in +0.5 ms steps up to 23.5 ms ceiling.
+    for (int i = 0; i < 400; i++) {
+        mali_adpf_ctrl_update(&c, true, 15.2, 13.0, 0, base_40);
+    }
+    assert(fabs(c.eff_target_ms - 23.5) < 1e-6);
+
+    // 6. Leaving 40 FPS (menu/30 FPS) resets cleanly to base_raw_ns.
+    assert(mali_adpf_ctrl_update(&c, false, 15.0, 12.0, 0, 25000000ull) == 25000000ull);
+    assert(fabs(c.eff_target_ms - 22.0) < 1e-6 && c.ring_count == 0);
 }
 
 static void test_adpf_target_ns(void) {
@@ -426,7 +573,9 @@ int main(void) {
     test_pacer_antiburst_and_phase_lock();
     test_pacer_slip_no_snapback();
     test_pacer_inflight_phase_escape();
+    test_pacer_zora_signed_net_offset();
     test_adpf_target_ns();
+    test_adpf_closed_loop_ctrl();
     test_late_latch_pacer();
     test_pacer_refresh_guard_60hz_fallback();
     printf("PASS test_mali_40fps_pacer (all assertions)\n");

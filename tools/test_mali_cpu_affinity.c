@@ -66,6 +66,27 @@ static void test_dimensity_9400_plus_capacity(void) {
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_WORKER) == 0x0Full);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_AUX) == 0x0Full);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_ALL) == 0xFFull);
+
+    // Asymmetric big-cluster split (modes 5 & 6): render pair {6,7} (survives cpu7 park on cpu6),
+    // guest pair {4,5}, workers {0..3}, aux/demoted capped to {0..5} (0x3F, zero overlap with render pair).
+    assert(plat_cpu_topo_supports_big_split(&t));
+    assert(t.render_pair_mask == 0xC0ull && t.n_render_pair == 2);
+    assert(t.guest_pair_mask == 0x30ull && t.n_guest_pair == 2);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, PLAT_CPU_ROLE_RENDER) == 0xC0ull);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, PLAT_CPU_ROLE_PRESENT) == 0x30ull);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, PLAT_CPU_ROLE_GUEST_HOT) == 0x30ull);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, PLAT_CPU_ROLE_WORKER) == 0x0Full);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, PLAT_CPU_ROLE_AUX) == 0x3Full);
+    assert((plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, PLAT_CPU_ROLE_RENDER) &
+            plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, PLAT_CPU_ROLE_AUX)) == 0);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT, PLAT_CPU_ROLE_RENDER) == 0xC0ull);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT, PLAT_CPU_ROLE_PRESENT) == 0xC0ull);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT, PLAT_CPU_ROLE_GUEST_HOT) == 0x30ull);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT, PLAT_CPU_ROLE_WORKER) == 0x0Full);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT, PLAT_CPU_ROLE_AUX) == 0x3Full);
+    assert(plat_cpu_affinity_mode_resolve(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, false) == PLAT_CPU_AFFINITY_BIG_SPLIT);
+    assert(plat_cpu_affinity_mode_resolve(&t, PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT, false) ==
+           PLAT_CPU_AFFINITY_BIG_SPLIT_PRESENT);
 }
 
 static void test_dimensity_9500_mt6993_capacity(void) {
@@ -131,6 +152,8 @@ static void test_sd8_gen3_and_invalid_topologies(void) {
     assert(plat_cpu_topo_mask_for_role(&t, 3, PLAT_CPU_ROLE_GUEST_HOT) == 0);
     assert(plat_cpu_topo_mask_for_role(&t, 3, PLAT_CPU_ROLE_WORKER) == 0x03ull);
     assert(!plat_cpu_topo_supports_x925_solo(&t));
+    assert(!plat_cpu_topo_supports_big_split(&t));
+    assert(plat_cpu_affinity_mode_resolve(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, false) == 1);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_RENDER) == 0xC0ull);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_PRESENT) == 0x3Cull);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_AUX) == 0xFFull);
@@ -146,6 +169,8 @@ static void test_sd8_gen3_and_invalid_topologies(void) {
     plat_cpu_topo_classify_cache(cap_4p4, NULL, 1, 8, 0xFFull, &t);
     assert(t.valid && !t.dual_6plus2 && t.little_mask == 0x0Full && t.big_mask == 0xF0ull);
     assert(!plat_cpu_topo_supports_x925_solo(&t));
+    assert(!plat_cpu_topo_supports_big_split(&t));
+    assert(plat_cpu_affinity_mode_resolve(&t, PLAT_CPU_AFFINITY_BIG_SPLIT, false) == 1);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_RENDER) == 0xF0ull);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_AUX) == 0xFFull);
 
