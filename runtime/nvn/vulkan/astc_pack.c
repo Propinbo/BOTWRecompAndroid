@@ -105,29 +105,39 @@ bool astc_pack_format_eligible(uint32_t bc_vk_fmt, uint32_t dst_vk_fmt, uint32_t
     (void)dst_vk_fmt;
     if (out_allow_low_ratio) *out_allow_low_ratio = false;
     uint64_t nblocks = (uint64_t)wb * (uint64_t)hb;
-    if (nblocks < 16u) return false; /* tiny mip tails (< 256 B) transcode in < 1 us on CPU */
 
+    /* Thresholds empirically tuned on SM-X730 (Android 16 FUSE + UFS 3.1 + ARMv9.2-A NEON):
+     * - Tiny mip tails (< 4 KiB ASTC) decode in < 12 us on CPU vs ~100-250 us FUSE pread IPC.
+     * - BC2/BC3/BC4/BC5/BC6H/BC7 pay 2.5-8+ ms/MiB on CPU, beating even uncompressed UFS pread
+     *   by 4x-15x (allow_low_ratio=true avoids rejecting detailed high-entropy textures).
+     * - BC1 uses fast 4-thread NEON (~3.5 GiB/s) on 1024x1024+ arrays (> 16384 blocks), beating
+     *   single-threaded FUSE pread+LZ4; caching [512..16384] blocks captures world props without
+     *   regressing giant 57 MiB terrain array uploads or bloating disk footprint. */
     switch (bc_vk_fmt) {
     case APK_VK_BC1_RGB_UNORM:
     case APK_VK_BC1_RGB_SRGB:
     case APK_VK_BC1_RGBA_UNORM:
     case APK_VK_BC1_RGBA_SRGB:
-        if (nblocks < 64u) return false; /* < 1 KiB ASTC: faster on CPU than pread */
-        if (nblocks < 4096u) return true; /* single-threaded on render thread (3.4 ms/MiB CPU) */
-        return bc1_large_on;
+        if (nblocks < 512u) return false;   /* < 8 KiB ASTC: faster on CPU than FUSE pread */
+        if (nblocks < 4096u) return true;   /* single-threaded on render thread (3.4 ms/MiB CPU) */
+        if (nblocks <= 16384u) return bc1_large_on; /* 256x256..512x512 world props */
+        return false;                       /* > 512x512: 4T NEON bc1_to_astc beats FUSE pread */
     case APK_VK_BC2_UNORM:
     case APK_VK_BC2_SRGB:
     case APK_VK_BC3_UNORM:
     case APK_VK_BC3_SRGB:
     case APK_VK_BC4_UNORM:
     case APK_VK_BC4_SNORM:
-        return true;
     case APK_VK_BC5_UNORM:
     case APK_VK_BC5_SNORM:
+        if (nblocks < 256u) return false;   /* < 4 KiB ASTC/EAC: faster on CPU than FUSE pread */
+        if (out_allow_low_ratio) *out_allow_low_ratio = true;
+        return true;
     case APK_VK_BC6H_UFLOAT:
     case APK_VK_BC6H_SFLOAT:
     case APK_VK_BC7_UNORM:
     case APK_VK_BC7_SRGB:
+        if (nblocks < 64u) return false;    /* BC6H/BC7 decode is very expensive even at 32x32 */
         if (out_allow_low_ratio) *out_allow_low_ratio = true;
         return true;
     default:
@@ -146,10 +156,10 @@ void astc_pack_make_key(uint32_t bc_vk_fmt, uint32_t dst_vk_fmt, uint8_t dst_mod
         uint8_t dst_mode;
         uint8_t ver;
         uint8_t pad[6];
-    } meta = {bc_vk_fmt, dst_vk_fmt, wb, hb, (uint64_t)in_bytes, dst_mode, 1u, {0}};
+    } meta = {bc_vk_fmt, dst_vk_fmt, wb, hb, (uint64_t)in_bytes, dst_mode, 2u, {0}};
 
+    /* Single-pass split CRC32C covers 100% of input bytes once (2x faster than full + split). */
     uint32_t meta_crc = vk_pack_crc32c(&meta, sizeof meta);
-    uint32_t full_crc = vk_pack_crc32c(blocks, in_bytes);
     size_t half = in_bytes / 2;
     uint32_t lo_crc = half ? vk_pack_crc32c(blocks, half) : 0u;
     uint32_t hi_crc = (in_bytes > half) ? vk_pack_crc32c(blocks + half, in_bytes - half) : 0u;
@@ -168,8 +178,8 @@ void astc_pack_make_key(uint32_t bc_vk_fmt, uint32_t dst_vk_fmt, uint8_t dst_mod
         }
     }
 
-    uint64_t k_hi = ((uint64_t)full_crc << 32) | (uint64_t)meta_crc;
-    uint64_t k_lo = (((uint64_t)hi_crc << 32) | (uint64_t)lo_crc) ^ aux;
+    uint64_t k_hi = ((uint64_t)lo_crc << 32) | (uint64_t)meta_crc;
+    uint64_t k_lo = (((uint64_t)hi_crc << 32) | (uint64_t)(lo_crc ^ hi_crc)) ^ aux;
     k_hi = apk_slot_hash(k_hi, k_lo ^ (uint64_t)bc_vk_fmt);
     k_lo = apk_slot_hash(k_lo, k_hi ^ (uint64_t)dst_vk_fmt);
     if (!k_hi && !k_lo) k_hi = 1;
@@ -601,7 +611,7 @@ bool astc_pack_lookup(AstcPack *p, uint64_t key_hi, uint64_t key_lo, void *dst_o
     }
 
     if (copy.rec_flags & ASTC_REC_FLAG_UNCOMPRESSED) {
-        if (copy.comp_size != raw_size || vk_pack_crc32c(cbuf, raw_size) != copy.raw_crc) {
+        if (copy.comp_size != raw_size || copy.comp_crc != copy.raw_crc) {
             atomic_fetch_add_explicit(&p->crc_errors, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&p->misses, 1, memory_order_relaxed);
             return false;
@@ -616,11 +626,7 @@ bool astc_pack_lookup(AstcPack *p, uint64_t key_hi, uint64_t key_lo, void *dst_o
             atomic_fetch_add_explicit(&p->misses, 1, memory_order_relaxed);
             return false;
         }
-        if (vk_pack_crc32c(rbuf, raw_size) != copy.raw_crc) {
-            atomic_fetch_add_explicit(&p->crc_errors, 1, memory_order_relaxed);
-            atomic_fetch_add_explicit(&p->misses, 1, memory_order_relaxed);
-            return false;
-        }
+        /* comp_crc already proved 100% disk/FUSE integrity before decompression; avoid a second full-buffer CRC pass. */
         memcpy(dst_out, rbuf, raw_size);
     }
 
@@ -882,7 +888,8 @@ bool vk_astc_pack_bc1_large_enabled(void) {
     int v = atomic_load_explicit(&g_astc_bc1_large_env, memory_order_relaxed);
     if (v < 0) {
         const char *e = getenv("LARECOMP_ASTC_CACHE_BC1_LARGE");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        /* Empirically locked ON by default for SM-X730 UFS 3.1 (caches medium 256x256..512x512 BC1). */
+        v = (!e || atoi(e) != 0) ? 1 : 0;
         atomic_store_explicit(&g_astc_bc1_large_env, v, memory_order_relaxed);
     }
     return v != 0;

@@ -14,10 +14,12 @@
 extern "C" {
 #endif
 
-#define SHADER_PACK_FILE_MAGIC "BOTWSPK1"
-#define SHADER_PACK_VERSION    1u
-#define SHADER_PACK_REC_MAGIC  0x524B5053u  /* "SPKR" */
-#define SHADER_PACK_MAX_PAYLOAD (16u * 1024u * 1024u)
+#define SHADER_PACK_FILE_MAGIC   "BOTWSPK1"
+#define SHADER_PACK_TABLE_MAGIC  "SHPKTBL1"
+#define SHADER_PACK_FOOTER_MAGIC "SHPKIDX1"
+#define SHADER_PACK_VERSION      1u
+#define SHADER_PACK_REC_MAGIC    0x524B5053u  /* "SPKR" */
+#define SHADER_PACK_MAX_PAYLOAD  (16u * 1024u * 1024u)
 
 enum {
     SHADER_PACK_FLAG_IMPORTED_LOOSE = 1u << 0,
@@ -65,6 +67,22 @@ typedef struct {
     uint8_t occupied;
     uint8_t pad;
 } ShaderPackSlot;
+_Static_assert(sizeof(ShaderPackSlot) == 48, "ShaderPackSlot must stay 48 bytes");
+
+typedef struct {
+    char magic[8];        /* SHADER_PACK_FOOTER_MAGIC ("SHPKIDX1") */
+    uint32_t version;     /* SHADER_PACK_VERSION */
+    uint32_t entry_count; /* number of ShaderPackSlot entries at data_end + 16 */
+    uint64_t data_end;    /* aligned end of record stream (before 16 B table sentinel) */
+    uint64_t table_bytes; /* entry_count * sizeof(ShaderPackSlot) */
+    uint32_t table_crc;   /* CRC32C of slot array */
+    uint32_t count_spv;
+    uint32_t count_fp16;
+    uint32_t count_smeta;
+    uint8_t reserved[12];
+    uint32_t footer_crc;  /* CRC32C of bytes [0..60) */
+} ShaderPackFooter;
+_Static_assert(sizeof(ShaderPackFooter) == 64, "ShaderPackFooter must stay 64 bytes");
 
 typedef struct {
     uint64_t hits_spv;
@@ -112,6 +130,8 @@ typedef struct {
     _Atomic uint32_t count_fp16;
     _Atomic uint32_t count_smeta;
     uint64_t truncated_bytes;
+    bool opened_via_footer;
+    _Atomic bool footer_dirty;
     bool open_ok;
 } ShaderPack;
 

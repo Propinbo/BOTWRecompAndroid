@@ -128,7 +128,18 @@ static void test_roundtrip_vstrim_and_corruption(const char *dir) {
     free(dec->msl);
     free(dec);
 
-    /* Close and append torn/corrupt tail bytes; verify reopen truncates tail cleanly. */
+    /* First verify clean reopen uses the single-read SHPKIDX1 trailing footer! */
+    ShaderPackStats st_before_close;
+    shader_pack_get_stats(&pk, &st_before_close);
+    uint64_t clean_data_end = (st_before_close.file_bytes + 15ull) & ~15ull;
+    shader_pack_close(&pk);
+
+    assert(shader_pack_open(&pk, ppath, false));
+    assert(pk.opened_via_footer);
+    assert(shader_pack_peek_smeta(&pk, pair1_h1, pair1_h2, STAGE_VERTEX, &out_mask, &out_spv));
+    assert(out_mask == 0x0007u && out_spv == vs_spv_h);
+
+    /* Close and append torn/corrupt tail bytes; verify reopen falls back to linear scan and truncates cleanly. */
     shader_pack_close(&pk);
     int raw_fd = open(ppath, O_RDWR);
     assert(raw_fd >= 0);
@@ -146,10 +157,11 @@ static void test_roundtrip_vstrim_and_corruption(const char *dir) {
     close(raw_fd);
 
     assert(shader_pack_open(&pk, ppath, false));
+    assert(!pk.opened_via_footer);
     ShaderPackStats st2;
     shader_pack_get_stats(&pk, &st2);
-    assert(st2.truncated_bytes == sizeof junk);
-    assert(st2.file_bytes == clean_sz);
+    assert(st2.truncated_bytes >= sizeof junk);
+    assert(st2.file_bytes == clean_data_end);
 
     /* Corrupt SPV must fail CRC32C and return NULL, then self-heal on re-store. */
     assert(shader_pack_load(&pk, SHADER_PACK_KIND_SPV, vs_spv_h, 0, &got_sz, NULL, NULL) == NULL);
@@ -165,6 +177,28 @@ static void test_roundtrip_vstrim_and_corruption(const char *dir) {
     uint8_t *fp16_got = shader_pack_load(&pk, SHADER_PACK_KIND_SPV_FP16, fs_spv_h, 0, &got_sz, NULL, NULL);
     assert(fp16_got && got_sz == sizeof spv_fp16 && memcmp(fp16_got, spv_fp16, sizeof spv_fp16) == 0);
     free(fp16_got);
+
+    /* Simulate crash after appending a small record on top of a footer-opened pack (without flushing footer). */
+    shader_pack_close(&pk);
+    assert(shader_pack_open(&pk, ppath, false));
+    assert(pk.opened_via_footer);
+    uint32_t spv_small[8];
+    make_valid_spv(spv_small, 8, 99);
+    uint64_t small_h = 0x777788889999AAAAull;
+    assert(shader_pack_store(&pk, SHADER_PACK_KIND_SPV, 0, small_h, 0, 8, 0, spv_small, sizeof spv_small, false));
+    /* Crash simulation: close raw fd directly without calling shader_pack_close() (no new footer written). */
+    int leaked_fd = pk.fd;
+    pk.fd = -1;
+    shader_pack_close(&pk);
+    close(leaked_fd);
+
+    assert(shader_pack_open(&pk, ppath, false));
+    assert(!pk.opened_via_footer);
+    uint8_t *small_got = shader_pack_load(&pk, SHADER_PACK_KIND_SPV, small_h, 0, &got_sz, NULL, NULL);
+    assert(small_got && got_sz == sizeof spv_small && memcmp(small_got, spv_small, sizeof spv_small) == 0);
+    free(small_got);
+    assert(shader_pack_has(&pk, SHADER_PACK_KIND_SPV, vs_spv_h, 0));
+    assert(shader_pack_has(&pk, SHADER_PACK_KIND_SPV_FP16, fs_spv_h, 0));
 
     shader_pack_close(&pk);
     unlink(ppath);

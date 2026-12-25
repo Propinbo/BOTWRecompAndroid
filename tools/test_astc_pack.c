@@ -34,20 +34,24 @@ static void fill_incompressible(uint8_t *buf, size_t n, uint32_t seed) {
 
 static void test_policy(void) {
     bool low_r = false;
-    /* Tiny mip tail (< 16 blocks) skipped. */
-    assert(!astc_pack_format_eligible(137, 157, 2, 2, true, &low_r));
-    /* BC3 (137), BC4 (139), BC5u (141), BC5s (142), BC6H (143), BC7 (145) always on. */
-    assert(astc_pack_format_eligible(137, 157, 16, 16, false, &low_r) && !low_r);
-    assert(astc_pack_format_eligible(139, 9, 16, 16, false, &low_r) && !low_r);
+    /* Tiny mip tails skipped (CPU transcode < 12 us beats FUSE pread IPC). */
+    assert(!astc_pack_format_eligible(137, 157, 8, 8, true, &low_r));
+    assert(!astc_pack_format_eligible(141, 157, 8, 8, true, &low_r));
+    assert(!astc_pack_format_eligible(143, 97, 4, 4, true, &low_r));
+    /* BC3 (137), BC4 (139), BC5u (141), BC5s (142), BC6H (143), BC7 (145) always on with allow_low_ratio. */
+    assert(astc_pack_format_eligible(137, 157, 16, 16, false, &low_r) && low_r);
+    assert(astc_pack_format_eligible(139, 9, 16, 16, false, &low_r) && low_r);
     assert(astc_pack_format_eligible(141, 157, 16, 16, false, &low_r) && low_r);
     assert(astc_pack_format_eligible(142, 17, 16, 16, false, &low_r) && low_r);
     assert(astc_pack_format_eligible(143, 97, 8, 8, false, &low_r) && low_r);
     assert(astc_pack_format_eligible(145, 37, 8, 8, false, &low_r) && low_r);
-    /* BC1 (131/132): < 64 blocks skipped, [64, 4096) always on, >= 4096 gated by bc1_large_on. */
-    assert(!astc_pack_format_eligible(132, 158, 4, 4, true, &low_r));
+    /* BC1 (131/132): < 512 blocks skipped, [512, 4096) always on, [4096, 16384] gated by bc1_large_on,
+     * > 16384 (1024x1024+ arrays) kept on 4-thread NEON CPU. */
+    assert(!astc_pack_format_eligible(132, 158, 16, 16, true, &low_r));
     assert(astc_pack_format_eligible(132, 158, 32, 32, false, &low_r) && !low_r);
     assert(!astc_pack_format_eligible(132, 158, 128, 128, false, &low_r));
     assert(astc_pack_format_eligible(132, 158, 128, 128, true, &low_r) && !low_r);
+    assert(!astc_pack_format_eligible(132, 158, 256, 256, true, &low_r));
 }
 
 static void test_lazy_growth_roundtrip_and_corruption(const char *dir) {
