@@ -304,10 +304,13 @@ static inline uint64_t mw_meta_payload_hash(const MwMetaHdr *hdr, const MwMetaTe
     return a ? a : 1;
 }
 
-static inline bool mw_meta_store(const char *dir, uint64_t h1, uint64_t h2, int stage, const ShaderInfo *si,
-                                 uint64_t spv_hash, bool vs_uses_vid, uint8_t fs_gather) {
-    if (!dir || !*dir || !h1 || !h2 || !si || !spv_hash || si->ntex < 0 || si->ntex > 64) return false;
-    if (stage != STAGE_VERTEX && stage != STAGE_FRAGMENT) return false;
+static inline size_t mw_meta_encode(uint64_t h1, uint64_t h2, int stage, const ShaderInfo *si,
+                                    uint64_t spv_hash, bool vs_uses_vid, uint8_t fs_gather,
+                                    uint8_t *out_buf, size_t out_cap) {
+    if (!h1 || !h2 || !si || !spv_hash || si->ntex < 0 || si->ntex > 64 || !out_buf) return 0;
+    if (stage != STAGE_VERTEX && stage != STAGE_FRAGMENT) return 0;
+    size_t need = sizeof(MwMetaHdr) + (size_t)si->ntex * sizeof(MwMetaTex);
+    if (out_cap < need) return 0;
 
     MwMetaHdr hdr;
     memset(&hdr, 0, sizeof hdr);
@@ -355,50 +358,17 @@ static inline bool mw_meta_store(const char *dir, uint64_t h1, uint64_t h2, int 
     }
     hdr.payload_hash = mw_meta_payload_hash(&hdr, tex, hdr.ntex);
 
-    static _Atomic uint64_t tmp_seq;
-    uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
-    char path[256], tmp[288];
-    int pn = snprintf(path, sizeof path, "%s/%016llx.smeta", dir, (unsigned long long)h1);
-    if (pn < 0 || (size_t)pn >= sizeof path) return false;
-    int tn = snprintf(tmp, sizeof tmp, "%s.%llx", path, (unsigned long long)seq);
-    if (tn < 0 || (size_t)tn >= sizeof tmp) return false;
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return false;
-    bool ok = fwrite(&hdr, sizeof hdr, 1, f) == 1 &&
-              (!hdr.ntex || fwrite(tex, sizeof(MwMetaTex), hdr.ntex, f) == hdr.ntex);
-    if (fflush(f) != 0) ok = false;
-    if (fclose(f) != 0) ok = false;
-    bool renamed = ok && rename(tmp, path) == 0;
-#ifdef _WIN32
-    if (!renamed && ok) {
-        remove(path);
-        renamed = rename(tmp, path) == 0;
-    }
-#endif
-    if (!renamed) {
-        remove(tmp);
-        return false;
-    }
-    return true;
+    memcpy(out_buf, &hdr, sizeof hdr);
+    if (hdr.ntex) memcpy(out_buf + sizeof hdr, tex, (size_t)hdr.ntex * sizeof(MwMetaTex));
+    return need;
 }
 
-static inline ShaderInfo *mw_meta_load(const char *dir, uint64_t want_h1, uint64_t want_h2, int want_stage,
-                                       uint64_t *out_spv_hash, bool *out_vs_uses_vid, uint8_t *out_fs_gather) {
-    if (!dir || !*dir || !want_h1 || !want_h2 || !out_spv_hash ||
+static inline ShaderInfo *mw_meta_decode(const uint8_t *buf, size_t n, uint64_t want_h1, uint64_t want_h2,
+                                         int want_stage, uint64_t *out_spv_hash, bool *out_vs_uses_vid,
+                                         uint8_t *out_fs_gather) {
+    if (!buf || n < sizeof(MwMetaHdr) || !want_h1 || !want_h2 || !out_spv_hash ||
         (want_stage != STAGE_VERTEX && want_stage != STAGE_FRAGMENT))
         return NULL;
-    char path[256];
-    int pn = snprintf(path, sizeof path, "%s/%016llx.smeta", dir, (unsigned long long)want_h1);
-    if (pn < 0 || (size_t)pn >= sizeof path) return NULL;
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-
-    enum { MW_BUF_CAP = sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex) + 1 };
-    uint8_t buf[MW_BUF_CAP];
-    size_t n = fread(buf, 1, sizeof buf, f);
-    bool io_err = ferror(f) != 0;
-    fclose(f);
-    if (io_err || n < sizeof(MwMetaHdr) || n >= MW_BUF_CAP) return NULL;
 
     MwMetaHdr hdr;
     memcpy(&hdr, buf, sizeof hdr);
@@ -461,4 +431,58 @@ static inline ShaderInfo *mw_meta_load(const char *dir, uint64_t want_h1, uint64
     if (out_vs_uses_vid) *out_vs_uses_vid = (hdr.bool_flags & MW_BF_VS_USES_VID) != 0;
     if (out_fs_gather) *out_fs_gather = hdr.fs_gather;
     return si;
+}
+
+static inline bool mw_meta_store(const char *dir, uint64_t h1, uint64_t h2, int stage, const ShaderInfo *si,
+                                 uint64_t spv_hash, bool vs_uses_vid, uint8_t fs_gather) {
+    if (!dir || !*dir) return false;
+    enum { MW_BUF_CAP = sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex) };
+    uint8_t buf[MW_BUF_CAP];
+    size_t sz = mw_meta_encode(h1, h2, stage, si, spv_hash, vs_uses_vid, fs_gather, buf, sizeof buf);
+    if (!sz) return false;
+
+    static _Atomic uint64_t tmp_seq;
+    uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
+    char path[256], tmp[288];
+    int pn = snprintf(path, sizeof path, "%s/%016llx.smeta", dir, (unsigned long long)h1);
+    if (pn < 0 || (size_t)pn >= sizeof path) return false;
+    int tn = snprintf(tmp, sizeof tmp, "%s.%llx", path, (unsigned long long)seq);
+    if (tn < 0 || (size_t)tn >= sizeof tmp) return false;
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    bool ok = fwrite(buf, 1, sz, f) == sz;
+    if (fflush(f) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+    bool renamed = ok && rename(tmp, path) == 0;
+#ifdef _WIN32
+    if (!renamed && ok) {
+        remove(path);
+        renamed = rename(tmp, path) == 0;
+    }
+#endif
+    if (!renamed) {
+        remove(tmp);
+        return false;
+    }
+    return true;
+}
+
+static inline ShaderInfo *mw_meta_load(const char *dir, uint64_t want_h1, uint64_t want_h2, int want_stage,
+                                       uint64_t *out_spv_hash, bool *out_vs_uses_vid, uint8_t *out_fs_gather) {
+    if (!dir || !*dir || !want_h1 || !want_h2 || !out_spv_hash ||
+        (want_stage != STAGE_VERTEX && want_stage != STAGE_FRAGMENT))
+        return NULL;
+    char path[256];
+    int pn = snprintf(path, sizeof path, "%s/%016llx.smeta", dir, (unsigned long long)want_h1);
+    if (pn < 0 || (size_t)pn >= sizeof path) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+
+    enum { MW_BUF_CAP = sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex) + 1 };
+    uint8_t buf[MW_BUF_CAP];
+    size_t n = fread(buf, 1, sizeof buf, f);
+    bool io_err = ferror(f) != 0;
+    fclose(f);
+    if (io_err || n < sizeof(MwMetaHdr) || n >= MW_BUF_CAP) return NULL;
+    return mw_meta_decode(buf, n, want_h1, want_h2, want_stage, out_spv_hash, out_vs_uses_vid, out_fs_gather);
 }

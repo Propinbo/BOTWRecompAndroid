@@ -44,6 +44,7 @@
 #include "gres_wt_policy.h"
 #include "tex_hash_policy.h"
 #include "shader_meta_cache.h"
+#include "shader_pack.h"
 #include "vk.h"
 #include "sampler_cache.h"
 #ifdef __ANDROID__
@@ -2633,6 +2634,16 @@ void vk_shader_build_report(const char *where) {
             where ? where : "?", (unsigned long long)prof_tex_wt_o1_skips,
             (unsigned long long)prof_tex_periodic_async, (unsigned long long)prof_tex_periodic_deferred,
             (unsigned long long)prof_tex_periodic_hits);
+    ShaderPack *spk = vk_shader_pack_global();
+    if (spk) {
+        ShaderPackStats pst;
+        shader_pack_get_stats(spk, &pst);
+        LOG("[shader-pack] (%s): spv=%u fp16=%u smeta=%u hits(spv=%llu fp16=%llu smeta=%llu) misses=%llu stores=%llu dedup=%llu crc_err=%llu size=%.2f MiB\n",
+            where ? where : "?", pst.count_spv, pst.count_fp16, pst.count_smeta,
+            (unsigned long long)pst.hits_spv, (unsigned long long)pst.hits_fp16, (unsigned long long)pst.hits_smeta,
+            (unsigned long long)pst.misses, (unsigned long long)pst.stores, (unsigned long long)pst.dedup_skips,
+            (unsigned long long)pst.crc_errors, pst.file_bytes / 1048576.0);
+    }
 #endif
 }
 
@@ -3022,6 +3033,7 @@ void vk_exec_init(void) {
     qcom_no_switch();
     cbwin_wanted();
     gmem_miss_log_on();
+    vk_shader_pack_init();
 #endif
     if (prof) {
         prof_up_ns = 0;
@@ -5494,13 +5506,73 @@ static bool prog_compute_vs_meta_key(const Prog *p, uint32_t vs_tf, uint32_t fs_
     return mw_vstrim_pair_key(vs_h1, vs_h2, fs_pre_h1, fs_pre_h2, out_h1, out_h2);
 }
 
+static bool prog_meta_exists(uint64_t h1, uint64_t h2) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        if (shader_pack_has(pk, SHADER_PACK_KIND_SMETA_V6, h1, h2)) return true;
+        if (!vk_shader_pack_allow_loose_fallback()) return false;
+    }
+    return mw_meta_exists("cache/spirv", h1);
+}
+
+static bool prog_meta_peek_stage(uint64_t h1, uint64_t h2, int stage, uint32_t *out_mask, uint64_t *out_spv_hash) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        if (shader_pack_peek_smeta(pk, h1, h2, (uint8_t)stage, out_mask, out_spv_hash)) return true;
+        if (!vk_shader_pack_allow_loose_fallback()) return false;
+    }
+    return mw_meta_peek_stage("cache/spirv", h1, h2, stage, out_mask, out_spv_hash);
+}
+
+static ShaderInfo *prog_meta_load(uint64_t h1, uint64_t h2, int stage, uint64_t *out_spv_hash,
+                                  bool *out_vs_uses_vid, uint8_t *out_fs_gather) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        size_t sz = 0;
+        uint8_t *raw = shader_pack_load(pk, SHADER_PACK_KIND_SMETA_V6, h1, h2, &sz, NULL, NULL);
+        if (raw) {
+            ShaderInfo *si = mw_meta_decode(raw, sz, h1, h2, stage, out_spv_hash, out_vs_uses_vid, out_fs_gather);
+            free(raw);
+            if (si) return si;
+        }
+        if (!vk_shader_pack_allow_loose_fallback()) return NULL;
+        ShaderInfo *loose = mw_meta_load("cache/spirv", h1, h2, stage, out_spv_hash, out_vs_uses_vid, out_fs_gather);
+        if (loose) {
+            enum { MW_BUF_CAP = sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex) };
+            uint8_t mbuf[MW_BUF_CAP];
+            bool vid = out_vs_uses_vid ? *out_vs_uses_vid : false;
+            uint8_t gat = out_fs_gather ? *out_fs_gather : 0;
+            size_t msz = mw_meta_encode(h1, h2, stage, loose, *out_spv_hash, vid, gat, mbuf, sizeof mbuf);
+            if (msz) shader_pack_store(pk, SHADER_PACK_KIND_SMETA_V6, (uint8_t)stage, h1, h2,
+                                       loose->out_mask, *out_spv_hash, mbuf, msz, false);
+        }
+        return loose;
+    }
+    return mw_meta_load("cache/spirv", h1, h2, stage, out_spv_hash, out_vs_uses_vid, out_fs_gather);
+}
+
+static bool prog_meta_store(uint64_t h1, uint64_t h2, int stage, const ShaderInfo *si,
+                            uint64_t spv_hash, bool vs_uses_vid, uint8_t fs_gather) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        enum { MW_BUF_CAP = sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex) };
+        uint8_t mbuf[MW_BUF_CAP];
+        size_t msz = mw_meta_encode(h1, h2, stage, si, spv_hash, vs_uses_vid, fs_gather, mbuf, sizeof mbuf);
+        if (!msz) return false;
+        return shader_pack_store(pk, SHADER_PACK_KIND_SMETA_V6, (uint8_t)stage, h1, h2,
+                                 si->out_mask, spv_hash, mbuf, msz, false);
+    }
+    vk_shader_cache_ensure_dirs();
+    return mw_meta_store("cache/spirv", h1, h2, stage, si, spv_hash, vs_uses_vid, fs_gather);
+}
+
 #ifdef __ANDROID__
-// Verify both .smeta headers and both target .spv binaries exist on disk before taking the synchronous inline path.
+// Verify both .smeta headers and both target .spv binaries exist before taking the synchronous inline path.
 static bool prog_inline_warm_ready(const Prog *p, uint32_t fs_tf, uint32_t *out_vs_mask,
                                    uint64_t *out_fs_h1, uint64_t *out_fs_h2) {
     uint32_t vs_out_mask = 0;
     uint64_t vs_spv_h = 0, fs_spv_h = 0, fs_h1 = 0, fs_h2 = 0;
-    if (!mw_meta_peek_stage("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_out_mask, &vs_spv_h))
+    if (!prog_meta_peek_stage(p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_out_mask, &vs_spv_h))
         return false;
     if (!vk_spirv_has_cached(vs_spv_h)) return false;
     ShaderKey fs_key = p->fkey;
@@ -5508,7 +5580,7 @@ static bool prog_inline_warm_ready(const Prog *p, uint32_t fs_tf, uint32_t *out_
     if (!mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &fs_key,
                       fs_tf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &fs_h1, &fs_h2))
         return false;
-    if (!mw_meta_peek_stage("cache/spirv", fs_h1, fs_h2, STAGE_FRAGMENT, NULL, &fs_spv_h)) return false;
+    if (!prog_meta_peek_stage(fs_h1, fs_h2, STAGE_FRAGMENT, NULL, &fs_spv_h)) return false;
     if (!vk_spirv_has_cached(fs_spv_h)) return false;
     *out_vs_mask = vs_out_mask;
     *out_fs_h1 = fs_h1;
@@ -5686,11 +5758,10 @@ static void compile_program(void *arg) {
     free(p->vi->msl); p->vi->msl = NULL;
     free(p->fi->msl); p->fi->msl = NULL;
     if (sv && sf && !atomic_load_explicit(&jobs_abort, memory_order_acquire) && meta_cache_on() && vs_spv_h && fs_spv_h) {
-        vk_shader_cache_ensure_dirs();
         if (p->meta_key_ok[0])
-            mw_meta_store("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, p->vi, vs_spv_h, p->vs_uses_vid, 0);
+            prog_meta_store(p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, p->vi, vs_spv_h, p->vs_uses_vid, 0);
         if (p->meta_key_ok[1])
-            mw_meta_store("cache/spirv", p->meta_h1[1], p->meta_h2[1], STAGE_FRAGMENT, p->fi, fs_spv_h, false, p->fs_gather);
+            prog_meta_store(p->meta_h1[1], p->meta_h2[1], STAGE_FRAGMENT, p->fi, fs_spv_h, false, p->fs_gather);
     }
     compile_program_from_spirv(p, sv, nv, sf, nf, false);
 }
@@ -5894,7 +5965,7 @@ static bool prog_load_from_meta_cache(Prog *p, bool have_fs_key, uint32_t expect
                                                      &p->meta_h1[0], &p->meta_h2[0]);
     }
     if (p->meta_key_ok[0])
-        vi = mw_meta_load("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_spv_h, &vs_uses_vid, NULL);
+        vi = prog_meta_load(p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_spv_h, &vs_uses_vid, NULL);
     if (vi) {
         uint64_t fs_h1 = 0, fs_h2 = 0;
         bool fs_key_ok = false;
@@ -5910,7 +5981,7 @@ static bool prog_load_from_meta_cache(Prog *p, bool have_fs_key, uint32_t expect
                                      &fs_h1, &fs_h2);
         }
         if (fs_key_ok) {
-            fi = mw_meta_load("cache/spirv", fs_h1, fs_h2, STAGE_FRAGMENT, &fs_spv_h, NULL, &fs_gather);
+            fi = prog_meta_load(fs_h1, fs_h2, STAGE_FRAGMENT, &fs_spv_h, NULL, &fs_gather);
             if (fi) {
                 sv = vk_spirv_load_cached(vs_spv_h, &nv);
                 sf = sv ? vk_spirv_load_cached(fs_spv_h, &nf) : NULL;
@@ -6018,7 +6089,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     if (prog_meta_allowed(p)) {
         uint32_t vs_tf = current_trans_flags(STAGE_VERTEX), fs_tf = current_trans_flags(STAGE_FRAGMENT);
         p->meta_key_ok[0] = prog_compute_vs_meta_key(p, vs_tf, fs_tf, &p->meta_h1[0], &p->meta_h2[0]);
-        if (p->meta_key_ok[0] && mw_meta_exists("cache/spirv", p->meta_h1[0])) {
+        if (p->meta_key_ok[0] && prog_meta_exists(p->meta_h1[0], p->meta_h2[0])) {
 #ifdef __ANDROID__
             // Try inline SPIR-V meta load only when both .smeta headers and both .spv binaries exist on disk
             // (bounded for regular draws, direct on urgent keep draws); cold .spv misses dispatch async.
@@ -10819,6 +10890,7 @@ void vk_exec_reset(void) {
     warm_budget_fps_frame = ~0ull;
 #endif
     vk_shader_build_report("reboot");
+    vk_shader_pack_flush();
     int np = 0, ng = 0, kept = 0;
     for (size_t i = 0; i < prog_cache.capacity; i++) {
         Prog *p = prog_cache.entries[i].object;

@@ -3460,6 +3460,8 @@ static void quick_exit_handler(void) {
         vkDeviceWaitIdle(g_vk.dev);
 #endif
         if (trace) LOG("[vk] exit: saving the pipeline cache\n");
+        extern void vk_shader_pack_flush(void);
+        vk_shader_pack_flush();
         vk_pipeline_cache_save();
     }
     if (trace) LOG("[vk] exit: terminating\n");
@@ -4024,7 +4026,9 @@ int ui_run(void) {
 #ifdef __ANDROID__
             if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) {
                 extern void vk_prewarm_flush_now(void);  // (exec.c, pipeline_prewarm.inc: the learned pipeline list, if it grew)
+                extern void vk_shader_pack_flush(void);
                 vk_prewarm_flush_now();
+                vk_shader_pack_flush();
                 vk_pipeline_cache_save();  // (may not come back)
             }
             if (e.type == SDL_EVENT_AUDIO_DEVICE_REMOVED) audio_on_device_removed();

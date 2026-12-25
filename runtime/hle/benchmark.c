@@ -208,8 +208,13 @@ static void read_power_full(Power *p);
 static void refresh_cache_passport(bool finalize) {
     if (g_cache_passport.finalized) return;
     read_power_full(&g_cache_passport.power);
-    bench_count_spirv_dir("cache/spirv", &g_cache_passport.spirv_base,
-                          &g_cache_passport.spirv_fp16, &g_cache_passport.spirv_smeta);
+#ifdef __ANDROID__
+    extern bool vk_shader_pack_counts(int *out_spv, int *out_fp16, int *out_smeta);
+    if (!vk_shader_pack_counts(&g_cache_passport.spirv_base, &g_cache_passport.spirv_fp16,
+                               &g_cache_passport.spirv_smeta))
+#endif
+        bench_count_spirv_dir("cache/spirv", &g_cache_passport.spirv_base,
+                              &g_cache_passport.spirv_fp16, &g_cache_passport.spirv_smeta);
     extern uint64_t vk_spirv_misses(void), vk_spirv_hits(void);
     extern size_t vk_pipeline_cache_loaded_bytes(void);
     g_cache_passport.spirv_hits = vk_spirv_hits();

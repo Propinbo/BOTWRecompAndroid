@@ -7,6 +7,7 @@
 
 #include "shaders.h"
 #include "shader_cache.h"
+#include "shader_pack.h"
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -41,7 +42,7 @@ static _Atomic uint64_t spirv_misses, spirv_hits;  // (hle/benchmark.c: disk cac
 uint64_t vk_spirv_misses(void) { return atomic_load_explicit(&spirv_misses, memory_order_relaxed); }
 uint64_t vk_spirv_hits(void) { return atomic_load_explicit(&spirv_hits, memory_order_relaxed); }
 
-static uint32_t *cache_load(uint64_t h, size_t *nwords) {
+static uint32_t *cache_load_loose(uint64_t h, size_t *nwords) {
     char path[64];
     snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
     FILE *f = fopen(path, "rb");
@@ -60,6 +61,26 @@ static uint32_t *cache_load(uint64_t h, size_t *nwords) {
     return d;
 }
 
+static uint32_t *cache_load(uint64_t h, size_t *nwords) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        size_t sz = 0;
+        uint8_t *raw = shader_pack_load(pk, SHADER_PACK_KIND_SPV, h, 0, &sz, NULL, NULL);
+        if (raw) {
+            if ((sz & 3u) == 0 && vk_shader_cache_framed((const uint32_t *)raw, sz / 4)) {
+                *nwords = sz / 4;
+                return (uint32_t *)raw;
+            }
+            free(raw);
+        }
+        if (!vk_shader_pack_allow_loose_fallback()) return NULL;
+        uint32_t *loose = cache_load_loose(h, nwords);
+        if (loose) shader_pack_store(pk, SHADER_PACK_KIND_SPV, 0, h, 0, (uint32_t)*nwords, 0, loose, *nwords * 4, false);
+        return loose;
+    }
+    return cache_load_loose(h, nwords);
+}
+
 static pthread_once_t cache_dirs_once = PTHREAD_ONCE_INIT;
 static void cache_dirs_init(void) { mkdir("cache", 0755); mkdir("cache/spirv", 0755); }
 void vk_shader_cache_ensure_dirs(void) { pthread_once(&cache_dirs_once, cache_dirs_init); }
@@ -69,6 +90,11 @@ uint32_t *vk_spirv_load_cached(uint64_t h, size_t *nwords) {
 }
 bool vk_spirv_has_cached(uint64_t h) {
     if (!h || getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL) return false;
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        if (shader_pack_has(pk, SHADER_PACK_KIND_SPV, h, 0)) return true;
+        if (!vk_shader_pack_allow_loose_fallback()) return false;
+    }
     char path[64];
     snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
 #ifdef _WIN32
@@ -98,9 +124,23 @@ uint32_t *vk_spirv_apply_fp16_sidecar(uint64_t base_h, uint32_t *base_spv, size_
 #ifdef __ANDROID__
     if (!g_vk.mali_fp16_frag || !base_h || !base_spv || !nwords || *nwords <= 5) return base_spv;
     bool nocache = getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
+    ShaderPack *pk = nocache ? NULL : vk_shader_pack_global();
+    if (pk) {
+        size_t sz = 0;
+        uint8_t *raw = shader_pack_load(pk, SHADER_PACK_KIND_SPV_FP16, base_h, 0, &sz, NULL, NULL);
+        if (raw) {
+            if ((sz & 3u) == 0 && vk_shader_cache_framed((const uint32_t *)raw, sz / 4)) {
+                atomic_fetch_add_explicit(&g_fp16_hits, 1, memory_order_relaxed);
+                free(base_spv);
+                *nwords = sz / 4;
+                return (uint32_t *)raw;
+            }
+            free(raw);
+        }
+    }
     char spath[80];
     snprintf(spath, sizeof spath, "cache/spirv/%016llx.fp16.spv", (unsigned long long)base_h);
-    if (!nocache) {
+    if (!nocache && (!pk || vk_shader_pack_allow_loose_fallback())) {
         FILE *f = fopen(spath, "rb");
         if (f) {
             long n = (!fseek(f, 0, SEEK_END)) ? ftell(f) : -1;
@@ -111,6 +151,7 @@ uint32_t *vk_spirv_apply_fp16_sidecar(uint64_t base_h, uint32_t *base_spv, size_
             }
             fclose(f);
             if (d && vk_shader_cache_framed(d, (size_t)n / 4)) {
+                if (pk) shader_pack_store(pk, SHADER_PACK_KIND_SPV_FP16, 0, base_h, 0, (uint32_t)((size_t)n / 4), 0, d, (size_t)n, false);
                 atomic_fetch_add_explicit(&g_fp16_hits, 1, memory_order_relaxed);
                 free(base_spv);
                 *nwords = (size_t)n / 4;
@@ -130,16 +171,20 @@ uint32_t *vk_spirv_apply_fp16_sidecar(uint64_t base_h, uint32_t *base_spv, size_
             (unsigned long long)rw, (unsigned long long)base_h, *nwords, st.decorated_ids, st.relaxed_float_alu,
             st.total_float_alu, (unsigned long long)dec);
     if (!nocache && vk_shader_cache_framed(base_spv, *nwords)) {
-        vk_shader_cache_ensure_dirs();
-        uint64_t seq = atomic_fetch_add_explicit(&g_fp16_tmp_seq, 1, memory_order_relaxed);
-        char tmp[112];
-        snprintf(tmp, sizeof tmp, "%s.tmp.%llu", spath, (unsigned long long)seq);
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            size_t total = *nwords * 4;
-            bool ok = fwrite(base_spv, 1, total, f) == total && fflush(f) == 0;
-            if (fclose(f) != 0) ok = false;
-            if (!ok || rename(tmp, spath) != 0) unlink(tmp);
+        if (pk) {
+            shader_pack_store(pk, SHADER_PACK_KIND_SPV_FP16, 0, base_h, 0, (uint32_t)*nwords, 0, base_spv, *nwords * 4, false);
+        } else {
+            vk_shader_cache_ensure_dirs();
+            uint64_t seq = atomic_fetch_add_explicit(&g_fp16_tmp_seq, 1, memory_order_relaxed);
+            char tmp[112];
+            snprintf(tmp, sizeof tmp, "%s.tmp.%llu", spath, (unsigned long long)seq);
+            FILE *f = fopen(tmp, "wb");
+            if (f) {
+                size_t total = *nwords * 4;
+                bool ok = fwrite(base_spv, 1, total, f) == total && fflush(f) == 0;
+                if (fclose(f) != 0) ok = false;
+                if (!ok || rename(tmp, spath) != 0) unlink(tmp);
+            }
         }
     }
     return base_spv;
@@ -150,6 +195,11 @@ uint32_t *vk_spirv_apply_fp16_sidecar(uint64_t base_h, uint32_t *base_spv, size_
 #endif
 }
 static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        shader_pack_store(pk, SHADER_PACK_KIND_SPV, 0, h, 0, (uint32_t)nwords, 0, spv, nwords * 4, false);
+        return;
+    }
     pthread_once(&cache_dirs_once, cache_dirs_init);
     char path[64], tmp[80];
     snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
