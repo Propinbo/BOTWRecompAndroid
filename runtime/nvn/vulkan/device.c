@@ -2726,6 +2726,8 @@ void vk_frame_end(const char *shot_path) {
         }
         uint64_t vp = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
         if (display_timing) poll_past_presents(vp);
+        extern double vk_frame_gpu_ms(void);
+        mali_pacer_note_gpu_ms(&g_mali_pacer, vk_frame_gpu_ms());
         uint64_t desired = mali_pacer_next_present_ex(&g_mali_pacer, plat_now_ns(), vp, framepace_target(),
                                                       display_timing, when.presentID, framepace_wants_120hz());
         uint64_t step_ns = g_mali_pacer.vsync_period_ns && g_mali_pacer.last_divisor

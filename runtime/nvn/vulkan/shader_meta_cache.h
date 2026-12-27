@@ -54,6 +54,7 @@ enum {
     MW_TF_NO_UNORM_ROUND   = 1u << 22,
     MW_TF_CB1_OPAQUE       = 1u << 23,  // (maxwell_cb1_opaque: Mali r42-r47 Arm erratum 3787671)
     MW_TF_FINITE_POS       = 1u << 24,  // (maxwell_finite_position: LARECOMP_FINITE_POSITION)
+    MW_TF_EARLY_ZS_ALPHA   = 1u << 25,  // (LARECOMP_EARLY_ZS_ALPHA: EarlyFragmentTests for discard+no_ds_write)
 };
 
 enum {

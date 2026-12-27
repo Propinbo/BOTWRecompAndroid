@@ -1876,7 +1876,100 @@ void plat_adpf_on_resume(void) {
 
 static pthread_mutex_t adpf_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// Optional Proxy-TID ADPF (LARECOMP_ADPF_PROXY=0|1|2, default 0 until A/B locked on ColorOS 17 / MT6993):
+// 1 = single cpu4-6 proxy TID so PowerHAL boosts GPU+big cluster without resetting unregistered vk-render's Cpus_allowed;
+// 2 = dual-cluster proxy ([cpu4-6 proxy, cpu7 self-repinning heartbeat]) boosting both C1-Premium and C1-Ultra DVFS domains.
+static int s_adpf_proxy_mode = -1;
+static pthread_once_t s_adpf_proxy_once = PTHREAD_ONCE_INIT;
+static _Atomic int32_t s_adpf_proxy_mid_tid;
+static _Atomic int32_t s_adpf_proxy_prime_tid;
+static pthread_mutex_t s_adpf_proxy_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_adpf_proxy_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t s_adpf_proxy_pulse;
+
+static int adpf_proxy_mode(void) {
+    if (s_adpf_proxy_mode < 0) {
+        const char *e = getenv("LARECOMP_ADPF_PROXY");
+        int v = e ? atoi(e) : 0;
+        s_adpf_proxy_mode = (v == 1 || v == 2) ? v : 0;
+    }
+    return s_adpf_proxy_mode;
+}
+
+static void *adpf_proxy_thread_fn(void *arg) {
+    int is_prime = (int)(intptr_t)arg;
+    pthread_setname_np(pthread_self(), is_prime ? "adpf-proxy-p7" : "adpf-proxy-mid");
+    uint64_t want_mask = 0;
+    if (g_cpu_topo.valid) {
+        if (is_prime && g_cpu_topo.prime_mask) want_mask = g_cpu_topo.prime_mask;
+        else want_mask = (g_cpu_topo.big_mask & ~g_cpu_topo.prime_mask) ? (g_cpu_topo.big_mask & ~g_cpu_topo.prime_mask) : g_cpu_topo.big_mask;
+    }
+    if (want_mask) apply_cpu_mask(0, want_mask);
+    int32_t my_tid = (int32_t)gettid();
+    if (is_prime) atomic_store_explicit(&s_adpf_proxy_prime_tid, my_tid, memory_order_release);
+    else atomic_store_explicit(&s_adpf_proxy_mid_tid, my_tid, memory_order_release);
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&s_adpf_proxy_mu);
+        while (s_adpf_proxy_pulse == seen) pthread_cond_wait(&s_adpf_proxy_cv, &s_adpf_proxy_mu);
+        seen = s_adpf_proxy_pulse;
+        pthread_mutex_unlock(&s_adpf_proxy_mu);
+        // Re-assert target cluster mask (PowerHAL resets registered TIDs to 0xff) and do a tiny 2 us heartbeat
+        // so MediaTek PowerHAL tracks this proxy TID on the intended DVFS domain without stealing real CPU time.
+        if (want_mask) apply_cpu_mask(0, want_mask);
+        uint64_t t0 = plat_now_ns();
+        while (plat_now_ns() - t0 < 2000ull) { __asm__ volatile("yield" ::: "memory"); }
+    }
+    return NULL;
+}
+
+static void adpf_proxy_spawn_once(void) {
+    pthread_once(&g_topo_once, plat_cpu_topo_init);
+    int pm = adpf_proxy_mode();
+    if (pm <= 0) return;
+    pthread_t th1;
+    if (pthread_create(&th1, NULL, adpf_proxy_thread_fn, (void *)(intptr_t)0) == 0) pthread_detach(th1);
+    if (pm == 2 && g_cpu_topo.valid && g_cpu_topo.prime_mask) {
+        pthread_t th2;
+        if (pthread_create(&th2, NULL, adpf_proxy_thread_fn, (void *)(intptr_t)1) == 0) pthread_detach(th2);
+    }
+    // Brief bounded spin so TIDs are ready before first session create
+    uint64_t dl = plat_now_ns() + 20000000ull;
+    while (plat_now_ns() < dl) {
+        if (atomic_load_explicit(&s_adpf_proxy_mid_tid, memory_order_acquire) > 0 &&
+            (pm < 2 || !g_cpu_topo.prime_mask || atomic_load_explicit(&s_adpf_proxy_prime_tid, memory_order_acquire) > 0))
+            break;
+        struct timespec ts = {0, 200000};
+        nanosleep(&ts, NULL);
+    }
+    LOG("[android] ADPF proxy mode=%d active (mid_tid=%d prime_tid=%d)\n", pm,
+        atomic_load_explicit(&s_adpf_proxy_mid_tid, memory_order_acquire),
+        atomic_load_explicit(&s_adpf_proxy_prime_tid, memory_order_acquire));
+}
+
+static void adpf_proxy_kick_periodic(void) {
+    if (adpf_proxy_mode() <= 0) return;
+    static uint64_t s_last_kick_ns;
+    uint64_t now = plat_now_ns();
+    if (now - s_last_kick_ns < 50000000ull) return;  // 20 Hz heartbeat (~2 us on proxy thread)
+    s_last_kick_ns = now;
+    pthread_mutex_lock(&s_adpf_proxy_mu);
+    s_adpf_proxy_pulse++;
+    pthread_cond_broadcast(&s_adpf_proxy_cv);
+    pthread_mutex_unlock(&s_adpf_proxy_mu);
+}
+
 static int adpf_collect_tids(int32_t out[5]) {
+    int pm = adpf_proxy_mode();
+    if (pm > 0) {
+        pthread_once(&s_adpf_proxy_once, adpf_proxy_spawn_once);
+        int n = 0;
+        int32_t mid = atomic_load_explicit(&s_adpf_proxy_mid_tid, memory_order_acquire);
+        int32_t pri = atomic_load_explicit(&s_adpf_proxy_prime_tid, memory_order_acquire);
+        if (mid > 0) out[n++] = mid;
+        if (pm == 2 && pri > 0 && pri != mid) out[n++] = pri;
+        if (n > 0) return n;
+    }
     int n = 0;
     int32_t cand[5] = {s_presenting_tid, s_render_tid, s_guest_tids[0], s_guest_tids[1], s_guest_tids[2]};
     for (int i = 0; i < 5; i++) {
@@ -2123,6 +2216,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             }
         }
         if (slot != 0 || !session[0]) return;  // Render thread doesn't report separately in single-session mode
+        adpf_proxy_kick_periodic();
 
         if (target_ns != target[0]) {
             uint64_t diff_ns = target_ns > target[0] ? target_ns - target[0] : target[0] - target_ns;

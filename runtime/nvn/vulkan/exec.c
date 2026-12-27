@@ -71,6 +71,7 @@ typedef VkSpan CbwinSpan;
 #include "fast_hash.h"
 #include "gres_wt_policy.h"
 #include "tex_hash_policy.h"
+#include "vc_crc32_filter.h"
 #define VK_BINDING_INFO_DEFINED
 #include "render_hotpath.h"
 #include "dyn_ubo_policy.h"
@@ -2857,6 +2858,12 @@ const char *renderer_stats(void) {
             snprintf(stats_text + n, sizeof stats_text - n,  " | vcache %llu hit %llu in place %.1f MB copied, %llu queries %.2f ms, %llu pages written",
                      (unsigned long long)prof_vc_hits, (unsigned long long)prof_vc_bypass, prof_vc_copied / 1048576.0,
                      (unsigned long long)prof_vc_queries, prof_vc_scan_ns / 1e6, (unsigned long long)prof_vc_scan_pages);
+            if (vc_crc_on > 0) {
+                n = strlen(stats_text);
+                snprintf(stats_text + n, sizeof stats_text - n, " (crc skip=%llu dirty=%llu)",
+                         (unsigned long long)g_vc_crc.skips, (unsigned long long)g_vc_crc.dirty);
+                g_vc_crc.skips = g_vc_crc.dirty = 0;
+            }
             prof_vc_hits = prof_vc_bypass = prof_vc_copied = prof_vc_queries = prof_vc_scan_pages = prof_vc_scan_ns = 0;
             extern uint64_t prof_tex_watch_skips;
             n = strlen(stats_text);
@@ -5469,6 +5476,12 @@ static uint32_t current_trans_flags(int stage) {
     if (cbwin_wanted()) tf |= MW_TF_CB_WINDOW;
     if (cb1_opaque_on()) tf |= MW_TF_CB1_OPAQUE;
     if (finite_position_on()) tf |= MW_TF_FINITE_POS;
+    static int s_early_zs_alpha = -1;
+    if (s_early_zs_alpha < 0) {
+        const char *e = getenv("LARECOMP_EARLY_ZS_ALPHA");
+        s_early_zs_alpha = e && atoi(e) != 0;
+    }
+    if (stage == STAGE_FRAGMENT && s_early_zs_alpha) tf |= MW_TF_EARLY_ZS_ALPHA;
     uint32_t api = g_vk.api ? g_vk.api : VK_API_VERSION_1_3;
     if (api < VK_API_VERSION_1_2) tf |= MW_TF_API_11;
     else if (api < VK_API_VERSION_1_3) tf |= MW_TF_API_12;
@@ -5476,6 +5489,12 @@ static uint32_t current_trans_flags(int stage) {
 #else
     if (cb1_opaque_on()) tf |= MW_TF_CB1_OPAQUE;
     if (finite_position_on()) tf |= MW_TF_FINITE_POS;
+    static int s_early_zs_alpha = -1;
+    if (s_early_zs_alpha < 0) {
+        const char *e = getenv("LARECOMP_EARLY_ZS_ALPHA");
+        s_early_zs_alpha = e && atoi(e) != 0;
+    }
+    if (stage == STAGE_FRAGMENT && s_early_zs_alpha) tf |= MW_TF_EARLY_ZS_ALPHA;
     (void)stage;
 #endif
     return tf;
@@ -9793,8 +9812,13 @@ static void gres_sync(GaRes *e) {
             vc_last_dirty_gen = g_now;
             if (n < 0 || n >= 4096) {
                 for (uint64_t p = p0; p < p1; p++) vc_page_gen[p] = g_now;
+                if (vc_crc_on > 0) vc_crc_invalidate_range(&g_vc_crc, p0, p1);
             } else {
-                for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) >> 12] = g_now;
+                for (int k = 0; k < n; k++) {
+                    uint64_t p = (pages[k] - HEAP_BASE) >> 12;
+                    vc_page_gen[p] = g_now;
+                    if (vc_crc_on > 0) vc_crc_invalidate_page(&g_vc_crc, p);
+                }
             }
         }
         bool full_scan = gres_wt_needs_full_scan(n, 4096, e->wt_dirty_seen, e->vc_seen_gen);
@@ -10660,6 +10684,8 @@ static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (
 static int vc_npend;
 static uint32_t *vc_page_gen;  // per heap page: the generation of its last CPU write seen (vc_gen when observed)
 static uint8_t *vc_page_gpu;   // per heap page: written by the GPU
+static VcPageCrcFilter g_vc_crc;
+static int vc_crc_on = -1;
 static uint32_t vc_gen = 1, vc_epoch = 1;  // (epoch: bumped when pages turn GPU-written: entries check again)
 static uint64_t vc_bytes;
 #define VC_DEAD 1024
@@ -10668,6 +10694,28 @@ static int vc_ndead;
 static int vc_on = -1;
 // (profiler: draws served / read in place, bytes refreshed, write tracking queries, written pages seen, query time)
 uint64_t prof_vc_hits, prof_vc_bypass, prof_vc_copied, prof_vc_queries, prof_vc_scan_pages, prof_vc_scan_ns;
+
+static bool vc_crc_filter_enabled(void) {
+    if (vc_crc_on < 0) {
+        const char *e = getenv("LARECOMP_VC_CRC32_FILTER");
+#ifdef __ANDROID__
+        vc_crc_on = e ? (atoi(e) != 0) : (vk_gpu_is_mali_g1_ultra() ? 1 : 0);
+#else
+        vc_crc_on = e ? (atoi(e) != 0) : 0;
+#endif
+        if (vc_crc_on) {
+            if (!vc_crc_init(&g_vc_crc, HEAP_MAX)) {
+                vc_crc_on = 0;
+            } else {
+                LOG("[vk] vc crc32c sub-page filter: on (%llu pages, %.2f MiB, hw=%d)\n",
+                    (unsigned long long)g_vc_crc.npages,
+                    (double)(g_vc_crc.npages * 4ull + ((g_vc_crc.npages + 7ull) >> 3)) / (1024.0 * 1024.0),
+                    VC_CRC32C_HW);
+            }
+        }
+    }
+    return vc_crc_on > 0;
+}
 
 static void vc_free_dead(bool all) {
     uint64_t done = vk_completed_seq();
@@ -10682,6 +10730,7 @@ static void vc_free_dead(bool all) {
 static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it are done)
     if (vc_ndead == VC_DEAD) { vk_wait_seq(vk_pending_seq() - 1); vc_free_dead(false); }
     if (vc_ndead == VC_DEAD) return false;  // (all read by the pending submission: keep it)
+    if (vc_crc_on > 0) vc_crc_invalidate_range(&g_vc_crc, e->lo / VC_PAGE, e->hi / VC_PAGE);
     vc_dead[vc_ndead].b = e->buf; vc_dead[vc_ndead].m = e->mem; vc_dead[vc_ndead++].seq = e->used_seq;
     vc_bytes -= e->hi - e->lo;
     memset(e, 0, sizeof *e);
@@ -10732,8 +10781,16 @@ int vk_pages_changed_fast(uint64_t addr, uint64_t size, uint32_t since, uint32_t
     if (n > 0) {
         g = ++vc_gen;
         vc_last_dirty_gen = g;
-        if (n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
-        else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) / VC_PAGE] = g;
+        if (n >= 4096) {
+            for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
+            if (vc_crc_on > 0) vc_crc_invalidate_range(&g_vc_crc, lo / VC_PAGE, hi / VC_PAGE);
+        } else {
+            for (int k = 0; k < n; k++) {
+                uint64_t p = (pages[k] - HEAP_BASE) / VC_PAGE;
+                vc_page_gen[p] = g;
+                if (vc_crc_on > 0) vc_crc_invalidate_page(&g_vc_crc, p);
+            }
+        }
     }
     *now = g;
     int changed = 0;
@@ -10762,6 +10819,7 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
 static void vc_mark_gpu(uint64_t lo, uint64_t hi) {
     if (!pt_init()) return;
     for (uint64_t p = lo / VC_PAGE; p < (hi + VC_PAGE - 1) / VC_PAGE && p < HEAP_MAX / VC_PAGE; p++) vc_page_gpu[p] = 1;
+    if (vc_crc_on > 0) vc_crc_invalidate_range(&g_vc_crc, lo / VC_PAGE, (hi + VC_PAGE - 1) / VC_PAGE);
     vc_epoch++;
 }
 
@@ -10838,6 +10896,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, NULL) != VK_SUCCESS) { memset(e, 0, sizeof *e); return false; }
         e->lo = lo; e->hi = hi;
+        if (vc_crc_on > 0) vc_crc_invalidate_range(&g_vc_crc, lo / VC_PAGE, hi / VC_PAGE);
         vc_bytes += hi - lo;
     }
     if (e->epoch != vc_epoch) {  // (pages turned GPU-written since: is this range one of them?)
@@ -10871,6 +10930,7 @@ void vc_flush(void) {
     uint32_t g = ++vc_gen;
     static uint64_t pages[4096];
     uint64_t t0 = SDL_GetTicksNS();
+    bool use_crc = vc_crc_filter_enabled();
     for (int i = 0; i < vc_npend;) {
         uint64_t lo = vc_tab[vc_pend[i]].lo, hi = vc_tab[vc_pend[i]].hi;
         int j = i + 1;
@@ -10879,8 +10939,16 @@ void vc_flush(void) {
         uint64_t pg = VC_PAGE;
         int n = plat_written_pages(HEAP_BASE + lo, hi - lo, pages, 4096, &pg);
         prof_vc_queries++;
-        if (n < 0 || n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;  // (all)
-        else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) / VC_PAGE] = g;
+        if (n < 0 || n >= 4096) {
+            for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;  // (all)
+            if (use_crc) vc_crc_invalidate_range(&g_vc_crc, lo / VC_PAGE, hi / VC_PAGE);
+        } else {
+            for (int k = 0; k < n; k++) {
+                uint64_t p = (pages[k] - HEAP_BASE) / VC_PAGE;
+                if (!use_crc || vc_crc_should_bump_gen(&g_vc_crc, p, (const void *)(uintptr_t)(HEAP_BASE + p * VC_PAGE)))
+                    vc_page_gen[p] = g;
+            }
+        }
         if (n > 0) prof_vc_scan_pages += (uint64_t)n;
         i = j;
     }
@@ -11043,6 +11111,7 @@ void vk_exec_reset(void) {
     vc_free_dead(true);
     vc_bytes = 0;
     if (vc_page_gpu) memset(vc_page_gpu, 0, HEAP_MAX / VC_PAGE);
+    if (vc_crc_on > 0) vc_crc_invalidate_all(&g_vc_crc);
     vc_epoch++;
     dchain = false;
     dchain_after = false;

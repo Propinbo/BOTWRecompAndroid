@@ -36,7 +36,16 @@ typedef struct {
     uint32_t clean_present_streak;
     uint64_t last_now_ns;
     uint32_t high_lead_streak;
+    float last_gpu_ms;           // smoothed recent GPU frame time (0 = unset; >=20.5 ms suppresses premature -1V pullbacks)
 } MaliFramePacer;
+
+static inline void mali_pacer_note_gpu_ms(MaliFramePacer *p, double gpu_ms) {
+    if (!p || gpu_ms <= 0.5 || gpu_ms > 60.0) return;
+    float g = (float)gpu_ms;
+    if (p->last_gpu_ms <= 0.0f) p->last_gpu_ms = g;
+    else if (g > p->last_gpu_ms) p->last_gpu_ms += (g - p->last_gpu_ms) * 0.50f;
+    else p->last_gpu_ms += (g - p->last_gpu_ms) * 0.05f;
+}
 
 static inline bool mali_pacer_valid_period(uint64_t vsync_period_ns, bool lock_120hz) {
     if (lock_120hz) return vsync_period_ns >= 7500000ull && vsync_period_ns <= 9200000ull;
@@ -243,13 +252,15 @@ static inline uint64_t mali_pacer_next_present_ex(MaliFramePacer *p, uint64_t no
     if (p->phase_shift_cooldown > 0) p->phase_shift_cooldown--;
 
     uint64_t min_vsync = now_ns + P / 2;
+    bool gpu_bound = (div >= 3u && p->last_gpu_ms >= 20.5f);
     if (!p->next_vsync_ns) {
         uint64_t anchor = 0;
         if (p->last_actual_ns > 0 && p->last_actual_ns <= min_vsync) {
             // Queue-to-display sweet spot on 120 Hz Mali (now_ns is vkQueuePresentKHR after ~16 ms RT work):
             // anchor in [2.0*P, 3.0*P) (16.7..25.0 ms q2a -> ~33..41 ms total handoff-to-display lead),
-            // keeping at most 1 unpresented buffer in SurfaceFlinger while letting heavy scenes escape +1V if needed.
-            uint64_t anchor_floor = (div >= 3u) ? (now_ns + 2ull * P) : (min_vsync + P / 2);
+            // or [2.5*P, 3.5*P) when GPU-bound (>=20.5 ms GPU) so heavy scenes do not bounce off the 3V cliff.
+            uint64_t anchor_floor = gpu_bound ? (now_ns + 2ull * P + P / 2)
+                                  : ((div >= 3u) ? (now_ns + 2ull * P) : (min_vsync + P / 2));
             if (anchor_floor < p->last_actual_ns) anchor_floor = min_vsync + P / 2;
             uint64_t k = (anchor_floor - p->last_actual_ns + P - 1) / P;
             anchor = p->last_actual_ns + k * P;
@@ -263,9 +274,10 @@ static inline uint64_t mali_pacer_next_present_ex(MaliFramePacer *p, uint64_t no
         // Clock/suspend jump guard
         if (cand > now_ns + 4 * step_ns) cand = now_ns + step_ns;
         // Anti-burst resync on late frame: jump cleanly forward on the exact integer VSync lattice
-        // into [1.5*P, 2.5*P) (12.5..20.8 ms q2a) at 120 Hz / 40 FPS without stacking 2+ SF buffers.
+        // into [1.5*P, 2.5*P) (or [2.5*P, 3.5*P) when GPU-bound) without stacking 2+ SF buffers.
         if (cand < min_vsync) {
-            uint64_t resync_floor = (div >= 3u) ? (now_ns + P + P / 2) : min_vsync;
+            uint64_t resync_floor = gpu_bound ? (now_ns + 2ull * P + P / 2)
+                                  : ((div >= 3u) ? (now_ns + P + P / 2) : min_vsync);
             uint64_t k = (resync_floor - cand + P - 1) / P;
             cand += k * P;
             p->resync_late_count++;
@@ -276,13 +288,19 @@ static inline uint64_t mali_pacer_next_present_ex(MaliFramePacer *p, uint64_t no
         } else if (div >= 3u && cand > now_ns + step_ns + 2ull * P - P / 4) {
             // Pull back -1 VSync whenever warmup backlog pushes queue-to-display lead past 4.75*P (39.58 ms)
             // for 6 consecutive frames, freeing signed net_phase_steps headroom immediately.
-            if (++p->high_lead_streak >= 6u && cand >= min_vsync + P) {
+            // Suppress premature pullback on GPU-bound scenes (>=20.5 ms GPU, e.g. eldin-road HDR10 where RT
+            // finishes 7-10 ms ahead of GPU) unless lead exceeds 5.5*P after 60 clean presents.
+            bool allow_pullback = !gpu_bound ||
+                                  (p->clean_present_streak >= 60u && cand > now_ns + step_ns + 2ull * P + P / 2);
+            if (allow_pullback && ++p->high_lead_streak >= 6u && cand >= min_vsync + P) {
                 cand -= P;
                 p->high_lead_streak = 0;
                 p->consec_slips = 0;
                 p->clean_present_streak = 0;
                 if (p->net_phase_steps > -2) p->net_phase_steps--;
                 p->phase_pullback_count++;
+            } else if (!allow_pullback) {
+                p->high_lead_streak = 0;
             }
         } else {
             p->high_lead_streak = 0;
