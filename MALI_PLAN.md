@@ -46,12 +46,17 @@ Full 83-row historical release-check polling log (2026-10-31 to 2026-11-16): `.m
    - Verified `52/52` Bionic PASS + `0` SIGILL across all 3 `MT6993` clusters (`ARMv9.3-A +nomops +nomemtag`), `#626` translucent menus & user 197-file mod visually spotless, `WT_FAULT_RUN_KB=256` gated on `0xe8800010`, fresh `7`-scene `IRPGO` (`0` warnings, `BOTWRecompAndroid-s14-092-findx9pro.apk` `95e0f5506bb4`), `40 FPS` `85% SDR` `100.0% <=3V` / `100%` native `HDR10` `40.3 FPS` (`0` skip/comp/`>50ms`), `7,459` loose `spirv` cleaned (`~382 MB`), `0` `_bench_*`, `72/72` saves `0` SHA diffs.
    - **Next (S14.3 Upstream Backport):** Backport the 5 live-hardware bug fixes discovered during S14 into open upstream PRs `#854`, `#855`, `#856` (with mandatory `independent-verifier` review) and reconcile `#852` with `05b491f`.
 
+3. **`[COMPLETE]` Stage K (Stage S15) — OPPO Find X9 Pro (`PLG110`, `MT6993` / `Mali-G1-Ultra MC12`) Wide Color Gamut (`Display P3`) & Micro-Optimizations (`ec13255`):**
+   - Built atop `ed9bb31` in `.mali/worktrees/s15-findx9pro-wcg-opt` on NDK r30 LTS (`Clang 21.0.0`) with `#854`/`#856` backports, perceptual Wide Color Gamut (`wide_gamut.h` Oklab `p3_natural` + `p3_vivid` across both `HDR10` and native `10-bit SDR Display P3`, authentic `Rec.709` 2D HUD `0.18/255` delta, 11-locale UI), bidirectional `90/270` Direct Pre-Rotation (`0` offscreen blit) + explicit `FP16` post-shaders + `color.frag` fusion, 64-bit dual-lane hardware `CRC32C` sub-page WT filter, and G1-Ultra GPU-bound pacer hysteresis (`Early-ZS`, `ADPF_PROXY`, and `-align-all-nofallthru-blocks=6` empirically gated OFF/reverted).
+   - Passed `9/9` ARM64 Bionic tests + 3-lens `independent-verifier` review (`CODE_REVIEW.md`), collected fresh 7-scene `findx9pro_s15.profdata` (`0` PGO warnings, `BOTWRecompAndroid-s15-092-findx9pro.apk` `b48d2557e8dc`), verified `85% HDR10 P3` (`kakariko 40.24 / 1% 34.66 / 97.8% <=3V`), `85% 10-bit SDR P3` (`100.0% <=3V`, `DEVICE DISPLAY_P3`), `100% Native HDR10 P3` (`kakariko 40.33 / 1% 37.51`), `75% @ 60 FPS` (`eldin 60.00 / 1% 54.27`), plain icon boot, `0` `_bench_*`, and `71/71` saves `0` SHA-256 diffs.
+
 ## 4. Completed & Retired Campaigns Index
 
 Detailed historical milestone specifications are archived in `.mali/archive/MALI_PLAN_COMPLETED_2026_10_11.md`; retired Adreno 830 notes live in `.mali/archive/AGENTS_ADRENO830_ARCHIVE.md`.
 
 | Period | Milestone / Campaign | Pinned SHA / Tag | Outcome & Artifacts |
 |---|---|---|---|
+| `2026-12-27` | `PLG110` Stage S15 (`Display P3` WCG + Direct Pre-Rotate/FP16/CRC32C) | `feat/s15-findx9pro-wcg-opt` (`ec13255`) | **COMPLETE.** `9/9` Bionic, 3-lens review, `0`-warn `IRPGO`, `85% HDR10 P3` `+3.6..+5.2` `1% low`, `10-bit SDR P3 100% <=3V`, `71/71` saves `0` diffs. |
 | `2026-12-27` | `PLG110` Stage S14 (`MT6993` / `Mali-G1-Ultra` Daily Driver) | `feat/s14-findx9pro-g1` (`09b7e33`) | **COMPLETE.** `52/52` Bionic, `0`-warn `IRPGO`, `85% SDR 100% <=3V` / `100% HDR10 (md=1) 40.3 FPS`, `72/72` saves `0` diffs. |
 | `2026-12-26` | Upstream 5-PR Bulk Wave (`#852`–`#856`) | `285c09c` (`1ea8015`..`47084a9`) | **OPEN / MERGEABLE** *(5 S14 fixes queued for `#854`–`#856`)*. 5 conflict-free PRs, 3-lens review PASS, `37/37` Bionic PASS. |
 | `2026-12-25..26` | `SM-X730` Stages S10–S13.1 (`v0.9.2-beta` unrooted) | `archive/20261226/s13.1-pack-polish` (`dfb395c`) | **COMPLETE.** Indexed packs, `romfs` precompiler, async tex-hash, thermal ADPF/pacer, `55/55` Bionic. |

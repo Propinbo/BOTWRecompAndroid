@@ -4,6 +4,7 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-27). Query sele
 
 ## Table of Contents
 
+- [2026-12-27] oppo-plg110-stage-s15-wcg-and-opt — Stage S15 Wide Color Gamut (`HDR10` + `10-bit SDR Display P3`), Bidirectional Direct Pre-Rotate, `FP16` Post-Shaders, 64-bit `CRC32C` WT & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-27] oppo-plg110-stage-s14-4-hdr10-fix-and-pr855 — Stage S14.4 HDR10 Brightness/Colorimetry/Readback/PQ-Shader Fix, PR `#855` 3-Lens Hardening & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-27] pr-bulk-092-s14-backports — Stage S14 Live-Hardware Bugfix Backports & Adversarial Review Hardening for `#854`–`#856` (DONE)
 - [2026-12-27] oppo-plg110-stage-s14-findx9pro-g1 — OPPO Find X9 Pro (`PLG110`, `MT6993` / `Mali-G1-Ultra MC12` `r54p1-707b555`) Stage S14 Daily Driver & `ThinLTO+IRPGO` Deploy (DONE)
@@ -19,6 +20,29 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-27). Query sele
 - [2026-12-13] sm-x730-stage-s6-v071-lecture-visuals — SM-X730 Stage S6 (`v0.7.1-beta`), Visual Pack, Lecture Auto-Suspend & Fresh `ThinLTO+PGO` Deploy (COMPLETE)
 - [2026-12-10] sm-x730-s5-main-hdrfix — SM-X730 Upstream Main Rebase (`v0.6.4-beta`), HDR10/PQ-SGSR1 Visual Fixes, SFU Opt & Eco PGO Redeploy (COMPLETE)
 - Historical Archive Digest (2026-10-30 to 2026-12-08)
+
+---
+
+## [2026-12-27] oppo-plg110-stage-s15-wcg-and-opt — Stage S15 Wide Color Gamut (`HDR10` + `10-bit SDR Display P3`), Bidirectional Direct Pre-Rotate, `FP16` Post-Shaders, 64-bit `CRC32C` WT & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
+
+- **Architecture, Implementation & Empirical A/B Gating ([REPORT.md](.mali/silicon-9500/s15_ab/REPORT.md), [CODE_REVIEW.md](.mali/silicon-9500/s15_ab/CODE_REVIEW.md), [s15_plan_probe/REPORT.md](.mali/silicon-9500/s15_plan_probe/REPORT.md)):**
+  - Branched `.mali/worktrees/s15-findx9pro-wcg-opt` (`feat/s15-findx9pro-wcg-opt`) from `ed9bb31` on **NDK r30 LTS** (`30.0.16248370`, `Clang 21.0.0`), leaving `pr-bulk-1..5` (`#852`–`#856`) and `s14-findx9pro-g1` untouched.
+  - **S15.0 (`4d8e490`):** Folded `#854` (`8dac006`) and `#856` (`68a138a`) post-S14 review fixes across 11 files.
+  - **S15.1 (`f4643f1`, LOCKED ON):** Added perceptual Wide Color Gamut (`wide_gamut.h`: `GAMUT_REC709` default, `GAMUT_P3_NATURAL` Oklab chroma expansion with neutral + `[25°..65°]` skin protection and bright HDR emissive retention, `GAMUT_P3_VIVID` Switch OLED blend) supporting BOTH `HDR10` (`BT2020_PQ`) and native **`10-bit SDR Display P3`** (`A2B10G10R10_UNORM_PACK32 + VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT`), signed extended-Rec.709 FP16 3D carrier, authentic `Rec.709` 2D HUD (`imgui_p3.frag`, `0.18/255` solid HUD parity vs stock SDR), and 11-locale `i18n_*.inc` UI. `SurfaceFlinger` verified `DEVICE` scanout (`forceClientComposition=false`) on both `BT2020_PQ` and `DISPLAY_P3`, with `1.68%–10.79%` true out-of-Rec.709 P3 pixels (`[wcg-shot]`).
+  - **S15.2 (`8d7d4e9`, LOCKED ON on `0xe8800010`):** Bidirectional `ROTATE_90 (0x2)` + `ROTATE_270 (0x8)` Direct Pre-Rotation (`prerot_math.h`, `0` offscreen blit, rotated ImGui shaders/scissors with logical `DisplaySize`, live `SUBOPTIMAL` transform recreate) + explicit `FP16` post-shaders (`present_fp16`, `sgsr1_fp16`, `edge_aa_fp16`, `hdr_tonemap_fp16` keeping FP32 UVs/PQ/Oklab) + `color.frag` fusion into `present`. Pre-PGO A/B cut `eldin-road` GPU p50 `-0.86 ms` (`22.30 -> 21.44 ms`) and lifted `kakariko-day` `1% low` to `37.47` (`<=3V 99.5%`).
+  - **S15.3 + S15.4 + S15.5 Empirical Gates (`ff1d891` -> `ec13255`):**
+    - `VC_CRC32_FILTER` (64-bit dual-lane hardware CRC32C over dynamic `HEAP_MAX / 4096` = `851,968` pages) & `MaliFramePacer` GPU-bound hysteresis (`LARECOMP_MALI_PACER_GPU_HYST`): **LOCKED ON** on `vk_gpu_is_mali_g1_ultra()` (`eldin-road` RT `15.70/21.36 -> 14.57/18.39 ms`, `pullbacks=0`, `zora-plaza` `<=3V 99.3%`).
+    - `Early-ZS` (`LARECOMP_EARLY_ZS_ALPHA`): **LOCKED OFF** (`22.15 ms` vs `21.82 ms` OFF — `r54p1` HW EZS already active on `no_ds_write`).
+    - `ADPF_PROXY` (`LARECOMP_ADPF_PROXY`): **LOCKED OFF** (`-1.4..-8.5 FPS` `1% low` & `+4.3..+5.9 C` SoC hotter — MediaTek PowerHAL requires direct `vk-render` registration for per-task `uclamp.min`).
+    - `-mllvm -align-all-nofallthru-blocks=6`: **REVERTED** (`+0.65..+0.95 ms` RT p50 & `-4.6..-5.6 FPS` `1% low` L1I cache bloat).
+  - **3-Lens Independent Review & Freeze (`ec13255`):** Resolved all `CRITICAL`, `MAJOR`, and valid `MINOR` findings across WCG/FP16/pre-rotate, concurrency/64-bit CRC32C ABA/writeback invalidation/pacer `SM-X730` gating, and Desktop/i18n non-regression; passed `9/9` ARM64 Bionic unit tests on `PLG110`.
+- **Fresh 7-Scene `ThinLTO + IRPGO` Production Build & Final Cooled Verification (`PLG110`, `0` PGO Warnings):**
+  - Merged `8` `.profraw` files (`findx9pro_s15.profdata`, `1,594,512` B, `5,945` functions, `82,773` blocks, `22.04B` counts); archived `BOTWRecompAndroid-s15-092-findx9pro.apk` (`SHA-256: b48d2557e8dc07f76391b908ef7b88085b955fabb3df6d6feb4ef70699121558`, cert `60fa2a5f...`).
+  - **`85% @ 40 FPS HDR10 P3 Natural`** (SKIN peak `41.7 C` vs S14 `42.7 C`, `0/0` skip/comp): `kakariko-day` `40.24 FPS` (`1% 34.66` `+3.61`, `0.1% 33.38` `+5.41`, `<=3V 97.8%`), `zora-plaza` `40.11 FPS` (`1% 33.68` `+2.60`, `0.1% 32.97` `+8.01`, `<=3V 96.3%`), `korok-clearing` `39.98 FPS` (`1% 31.35`, `<=3V 96.2%`), `eldin-road` `40.33 FPS` (`1% 39.09`, `RT 15.77/20.73 ms`, `<=3V 90.9%` `+5.5 pp`).
+  - **`85% @ 40 FPS 10-bit SDR P3 Natural`** (SKIN `41.5 C`, SOC `74.3 C`, `0/0`): `kakariko-day` `40.32 FPS` (`1% 39.11`, `<=3V 100.0%`), `zora-plaza` `40.31 FPS` (`1% 39.47`, `<=3V 100.0%`), `korok-clearing` `40.24 FPS` (`1% 34.34`, `<=3V 99.0%`), `eldin-road` `40.32 FPS` (`1% 39.31`, `RT 14.00/19.27 ms`, `<=3V 100.0%`).
+  - **`100% Native @ 40 FPS HDR10 P3`** (SKIN `41.3 C`): `kakariko-day` `40.33 FPS` (`1% 37.51` `+5.20`, `RT 19.42/24.44 ms`, `<=3V 97.7%`), `eldin-road` `40.33 FPS` (`1% 39.19`, `RT 15.02/20.30 ms`, `<=3V 93.2%` `+9.1 pp`), `zora-plaza` `39.98 FPS` (`<=3V 94.5%`).
+  - **`75% @ 60 FPS HDR10 P3`** (`0/0`): `kakariko-day` `48.12` (`1% 32.96`), `zora-plaza` `50.76` (`1% 35.81`), `eldin-road` `60.00` (`1% 54.27`, `0.1% 52.34`, `<=3V 99.8%`).
+  - Deployed live INI (`color_gamut = p3_natural`, `no_game_fxaa = 1`, backed up to `.s14.bak` & `.mali/user-backup/2026-12-27-pre-s15-deploy/`), purged `_bench_*` via `--ez bench_clean true` and `/data/local/tmp/botwrecompandroid-tests`, verified plain icon boot (`[vk-hdr] mode=2 gamut=1 metadata=1`, `direct pre-rotation 0 offscreen blit`, `0` errors), and verified `71/71` saves + root INI = `0` SHA-256 diffs.
 
 ---
 
