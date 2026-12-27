@@ -611,6 +611,7 @@ void vk_device_fault_probe(void) {
 // vsync before one (backend_vsync_offset). LARECOMP_PACE_VSYNC=0: off, the extension not even enabled.
 static bool display_timing;
 bool vk_display_timing_on(void) { return display_timing; }
+static void android_update_auto_affinity(void);
 static bool g_driver_props;
 // Huawei Maleoon (vendor 0x19e5): classic render passes on Automatic. The 920C crashed in its vkCmdBeginRendering
 // on entering the world in all five #240 logs (0.5.3 with each 16-bit depth, 0.6.0 with copies instead of in-place
@@ -816,7 +817,9 @@ static void create_device(void) {
     bool have_smf_ext = has_ext(ep, ne, VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME);
     bool have_rp2 = g_vk.api >= VK_API_VERSION_1_2 || has_ext(ep, ne, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
 #endif
+    bool have_hdr_metadata = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
     free(ep);
+    ep = NULL;
 
     // features the backend relies on (all present on current desktop drivers)
     VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -1215,7 +1218,6 @@ static void create_device(void) {
         f13.pipelineCreationCacheControl = pcc_enable_v13;
     LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
 #endif
-    bool have_hdr_metadata = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
     if (have_hdr_metadata && n_ext < sizeof ext / sizeof ext[0]) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
@@ -1320,6 +1322,7 @@ static void create_device(void) {
     g_pcache_loaded_bytes = sz;
 #ifdef __ANDROID__
     LOG("[vk-cache] %s: %zu KB\n", PCACHE_FILE, sz >> 10);
+    android_update_auto_affinity();
 #endif
     free(data);
 }

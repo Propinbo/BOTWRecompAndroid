@@ -637,7 +637,9 @@ void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
 #endif
     {  // (read here, not in the fault handler: getenv isn't signal-safe)
         const char *e = getenv("LARECOMP_WT_FAULT_RUN_KB");
-        long kb = e ? atol(e) : 128;
+        extern bool vk_gpu_is_mali_g1_ultra(void) __attribute__((weak));
+        long def_kb = (vk_gpu_is_mali_g1_ultra && vk_gpu_is_mali_g1_ultra()) ? 256 : 128;
+        long kb = e ? atol(e) : def_kb;
         wt_frun = kb < 4 ? 1 : (uint64_t)kb >> 2;  // (at least the next page: a store across a boundary, wt_fault)
         const char *he = getenv("LARECOMP_WT_HOT_TTL");
         long ttl = he ? atol(he) : 32;
