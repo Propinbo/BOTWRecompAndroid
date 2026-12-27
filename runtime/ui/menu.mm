@@ -1104,6 +1104,11 @@ static void tab_display(void) {
         }
     }
     opt_section("Color");
+    {
+        static const char *gamut_names[] = {"Original (Rec.709)", "Natural Wide (Display P3)", "Vivid (Switch OLED)"};
+        opt_choice("Color gamut", &g_settings.color_gamut, gamut_names, 3, GAMUT_REC709,
+                   "Expands 3D world colors into Display P3 on wide-gamut OLED displays while keeping 2D HUD and menus in Rec.709. Natural Wide preserves neutrals and skin tones; Vivid emulates Switch OLED.");
+    }
     {   // (rounded to the step: a slider's float must come back to exactly 1 for the pass to be skipped)
         float sat = g_settings.color_saturation, con = g_settings.color_contrast, bri = g_settings.color_brightness;
         if (opt_slider("Saturation", &sat, 0.5f, 1.5f, 0.05f, 1.0f, "%.2f",

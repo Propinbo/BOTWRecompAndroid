@@ -35,6 +35,7 @@ Settings g_settings = {
     .center_world_map = false,
     .fullscreen = false,
     .color_saturation = 1.0f, .color_contrast = 1.0f, .color_brightness = 1.0f,
+    .color_gamut = GAMUT_REC709,
     .volume = 1.0f,
     .music_volume = 100,
     .effects_volume = 100,
@@ -286,6 +287,7 @@ void settings_reset_defaults(void) {
     g_settings.color_saturation = d->color_saturation;
     g_settings.color_contrast = d->color_contrast;
     g_settings.color_brightness = d->color_brightness;
+    g_settings.color_gamut = d->color_gamut;
     g_settings.hdr_mode = d->hdr_mode;
     g_settings.hdr_paper_white = d->hdr_paper_white;
     g_settings.hdr_paper_white_auto = d->hdr_paper_white_auto;
@@ -376,6 +378,10 @@ void settings_load(void) {
         else if (!strcmp(key, "color_saturation")) g_settings.color_saturation = (float)atof(val);
         else if (!strcmp(key, "color_contrast")) g_settings.color_contrast = (float)atof(val);
         else if (!strcmp(key, "color_brightness")) g_settings.color_brightness = (float)atof(val);
+        else if (!strcmp(key, "color_gamut"))
+            g_settings.color_gamut = (!strcmp(val, "p3_natural") || !strcmp(val, "natural") || !strcmp(val, "1")) ? GAMUT_P3_NATURAL
+                                   : (!strcmp(val, "p3_vivid") || !strcmp(val, "vivid") || !strcmp(val, "2")) ? GAMUT_P3_VIVID
+                                   : GAMUT_REC709;
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
         else if (!strcmp(key, "music_volume")) g_settings.music_volume = atoi(val);
         else if (!strcmp(key, "effects_volume")) g_settings.effects_volume = atoi(val);
@@ -570,6 +576,7 @@ void settings_load(void) {
     g_settings.music_volume = g_settings.music_volume < 0 ? 0 : g_settings.music_volume > 100 ? 100 : g_settings.music_volume;
     g_settings.effects_volume = g_settings.effects_volume < 0 ? 0 : g_settings.effects_volume > 100 ? 100 : g_settings.effects_volume;
     if (g_settings.hdr_mode < HDR_OFF || g_settings.hdr_mode > HDR_SCRGB) g_settings.hdr_mode = d_hdr_default();
+    if (g_settings.color_gamut < GAMUT_REC709 || g_settings.color_gamut > GAMUT_P3_VIVID) g_settings.color_gamut = GAMUT_REC709;
     if (g_settings.hdr_paper_white < 80) g_settings.hdr_paper_white = 80;
     if (g_settings.hdr_paper_white > 400) g_settings.hdr_paper_white = 400;
     if (g_settings.hdr_peak_nits < 600) g_settings.hdr_peak_nits = 600;
@@ -674,6 +681,8 @@ static void settings_save_locked(void) {
                                         : g_settings.scale_filter == SCALE_FILTER_FSR1 ? "fsr1" : "bilinear");
 #endif
     fprintf(f, "color_saturation = %.2f\ncolor_contrast = %.2f\ncolor_brightness = %.2f\n", g_settings.color_saturation, g_settings.color_contrast, g_settings.color_brightness);
+    fprintf(f, "color_gamut = %s\n", g_settings.color_gamut == GAMUT_P3_NATURAL ? "p3_natural"
+                                   : g_settings.color_gamut == GAMUT_P3_VIVID ? "p3_vivid" : "rec709");
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     fprintf(f, "hdr_mode = %s\n", g_settings.hdr_mode == HDR_AUTO ? "auto" : g_settings.hdr_mode == HDR_PQ10 ? "hdr10"
                                  : g_settings.hdr_mode == HDR_SCRGB ? "scrgb" : "off");
@@ -791,6 +800,30 @@ static int normalize_aniso(int n) {
     if (n <= 4) return ANISO_4X;
     if (n <= 8) return ANISO_8X;
     return ANISO_16X;
+}
+
+static int parse_gamut_env(const char *v) {
+    if (!v || !*v) return -1;
+    if (!strcmp(v, "0") || ascii_ieq(v, "off") || ascii_ieq(v, "rec709") || ascii_ieq(v, "srgb")) return GAMUT_REC709;
+    if (!strcmp(v, "1") || ascii_ieq(v, "p3") || ascii_ieq(v, "natural") || ascii_ieq(v, "p3_natural")) return GAMUT_P3_NATURAL;
+    if (!strcmp(v, "2") || ascii_ieq(v, "vivid") || ascii_ieq(v, "p3_vivid") || ascii_ieq(v, "oled")) return GAMUT_P3_VIVID;
+    return -1;
+}
+
+int settings_eff_color_gamut(void) {
+    int env = -1;
+#ifdef __ANDROID__
+    static _Atomic int c = -2;
+    env = atomic_load_explicit(&c, memory_order_relaxed);
+    if (env == -2) {
+        env = parse_gamut_env(getenv("LARECOMP_COLOR_GAMUT"));
+        atomic_store_explicit(&c, env, memory_order_relaxed);
+    }
+#else
+    env = parse_gamut_env(getenv("LARECOMP_COLOR_GAMUT"));
+#endif
+    int v = env >= 0 ? env : __atomic_load_n(&g_settings.color_gamut, __ATOMIC_RELAXED);
+    return (v >= GAMUT_REC709 && v <= GAMUT_P3_VIVID) ? v : GAMUT_REC709;
 }
 
 int settings_eff_hdr_mode(void) {

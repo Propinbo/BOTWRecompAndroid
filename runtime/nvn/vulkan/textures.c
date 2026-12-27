@@ -606,7 +606,7 @@ void renderer_set_ssao_scale(float half_sx, float half_sy, float q_sx, float q_s
 uint64_t renderer_present_count(void);
 static bool format_supports(VkFormat f, VkFormatFeatureFlags want);
 static bool tex_want_hdr_fp16(const NvnTexture *t, uint8_t rs_group, bool *is_display_0x25_out) {
-    if (!g_vk.hdr_active || !t) return false;
+    if ((!g_vk.hdr_active && !g_vk.wcg_sdr_active) || !t) return false;
     bool depthfmt = renderer_format_is_depth(t->format);
     if (depthfmt || (t->format != 0x3Du && t->format != 0x25u)) return false;
     static VkPhysicalDevice fp16_phys;
@@ -625,8 +625,9 @@ static bool tex_want_hdr_fp16(const NvnTexture *t, uint8_t rs_group, bool *is_di
 static bool rs_stale(const NvnTexture *t, const TexBackend *b) {
     if (b->rs_group && (b->sx != g_rs[b->rs_group][0] || b->sy != g_rs[b->rs_group][1]))
         return true;
-    if (!g_vk.hdr_active && !b->hdr_fp16_rt) return false;
-    if (b->hdr_fp16_failed && g_vk.hdr_active) return false;
+    bool fp16_scene = g_vk.hdr_active || g_vk.wcg_sdr_active;
+    if (!fp16_scene && !b->hdr_fp16_rt) return false;
+    if (b->hdr_fp16_failed && fp16_scene) return false;
     return b->hdr_fp16_rt != tex_want_hdr_fp16(t, b->rs_group, NULL);
 }
 

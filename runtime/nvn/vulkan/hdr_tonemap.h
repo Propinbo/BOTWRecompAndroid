@@ -12,6 +12,7 @@ enum {
     VK_HDR_SC_NONE = 0,
     VK_HDR_SC_HDR10_PQ = 1,
     VK_HDR_SC_SCRGB = 2,
+    VK_HDR_SC_SDR_P3 = 3,
 };
 
 static inline float vk_hdr_pq_oetf(float L) {
@@ -316,9 +317,10 @@ static inline void vk_present_rotate_fill_pc(float out[16], int rot_mode) {
 }
 
 #if defined(VK_VERSION_1_0)
-static inline uint8_t vk_select_hdr_surface_format(const VkSurfaceFormatKHR *fmts, uint32_t nf,
-                                                   int want_mode, bool has_colorspace_ext, bool panel_hdr,
-                                                   VkSurfaceFormatKHR *out_sf) {
+static inline uint8_t vk_select_display_surface_format(const VkSurfaceFormatKHR *fmts, uint32_t nf,
+                                                       int want_mode, int want_gamut,
+                                                       bool has_colorspace_ext, bool panel_hdr,
+                                                       VkSurfaceFormatKHR *out_sf) {
     if (!fmts || !nf || !out_sf) return 0;
     *out_sf = fmts[0];
     if (nf == 1 && fmts[0].format == VK_FORMAT_UNDEFINED) out_sf->format = VK_FORMAT_B8G8R8A8_UNORM;
@@ -335,11 +337,25 @@ static inline uint8_t vk_select_hdr_surface_format(const VkSurfaceFormatKHR *fmt
                 idx_scrgb = (int)i;
         }
         if (want_mode == 3) {
-            if (idx_scrgb >= 0) { *out_sf = fmts[idx_scrgb]; return 2; }
-            if (idx_pq >= 0) { *out_sf = fmts[idx_pq]; return 1; }
+            if (idx_scrgb >= 0) { *out_sf = fmts[idx_scrgb]; return VK_HDR_SC_SCRGB; }
+            if (idx_pq >= 0) { *out_sf = fmts[idx_pq]; return VK_HDR_SC_HDR10_PQ; }
         } else {
-            if (idx_pq >= 0) { *out_sf = fmts[idx_pq]; return 1; }
-            if (idx_scrgb >= 0) { *out_sf = fmts[idx_scrgb]; return 2; }
+            if (idx_pq >= 0) { *out_sf = fmts[idx_pq]; return VK_HDR_SC_HDR10_PQ; }
+            if (idx_scrgb >= 0) { *out_sf = fmts[idx_scrgb]; return VK_HDR_SC_SCRGB; }
+        }
+    }
+    if (want_gamut > 0 && has_colorspace_ext) {
+        int idx_p3_10 = -1, idx_p3_rgba8 = -1, idx_p3_bgra8 = -1;
+        for (uint32_t i = 0; i < nf; i++) {
+            if (fmts[i].colorSpace != VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT) continue;
+            if (idx_p3_10 < 0 && fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) idx_p3_10 = (int)i;
+            else if (idx_p3_rgba8 < 0 && fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) idx_p3_rgba8 = (int)i;
+            else if (idx_p3_bgra8 < 0 && fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) idx_p3_bgra8 = (int)i;
+        }
+        int best = idx_p3_10 >= 0 ? idx_p3_10 : idx_p3_rgba8 >= 0 ? idx_p3_rgba8 : idx_p3_bgra8;
+        if (best >= 0) {
+            *out_sf = fmts[best];
+            return VK_HDR_SC_SDR_P3;
         }
     }
     for (uint32_t i = 0; i < nf; i++) {
@@ -348,7 +364,13 @@ static inline uint8_t vk_select_hdr_surface_format(const VkSurfaceFormatKHR *fmt
             break;
         }
     }
-    return 0;
+    return VK_HDR_SC_NONE;
+}
+
+static inline uint8_t vk_select_hdr_surface_format(const VkSurfaceFormatKHR *fmts, uint32_t nf,
+                                                   int want_mode, bool has_colorspace_ext, bool panel_hdr,
+                                                   VkSurfaceFormatKHR *out_sf) {
+    return vk_select_display_surface_format(fmts, nf, want_mode, 0, has_colorspace_ext, panel_hdr, out_sf);
 }
 
 static inline bool vk_hdr_promote_rt_target(bool hdr_active, bool fp16_ok, bool depthfmt, uint8_t target,

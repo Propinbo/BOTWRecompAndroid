@@ -31,6 +31,7 @@ enum { SCALE_FILTER_BILINEAR = 0, SCALE_FILTER_NEAREST = 1, SCALE_FILTER_BICUBIC
 enum { FG_LSFG = 0, FG_S2NFG = 1 };  // Settings.fg_engine: who makes the frames (vulkan/lsfg; vulkan/s2nfg.c)
 enum { AA_OFF = 0, AA_SMAA = 1, AA_FXAA = 2 };
 enum { HDR_OFF = 0, HDR_AUTO = 1, HDR_PQ10 = 2, HDR_SCRGB = 3 };
+enum { GAMUT_REC709 = 0, GAMUT_P3_NATURAL = 1, GAMUT_P3_VIVID = 2 };
 enum { ANISO_DEFAULT = 0, ANISO_4X = 4, ANISO_8X = 8, ANISO_16X = 16 };
 enum { AUDIO_CH_STEREO = 0, AUDIO_CH_51 = 1 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
@@ -58,6 +59,7 @@ typedef struct {
                          // (not the 3D scene's upscale: upscaler)
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     float color_saturation, color_contrast, color_brightness;  // Video > Color: a last post pass (1 / 1 / 1: off)
+    int color_gamut;     // GAMUT_*: Off / Original Rec.709 (0), Natural Wide Display P3 (1), Vivid Switch OLED (2)
     int hdr_mode;        // HDR_*: swapchain and post-tonemap display mode (Off / Auto / HDR10 PQ / scRGB)
     int hdr_paper_white; // 80..400 nits reference white level for HUD and SDR diffuse
     bool hdr_paper_white_auto; // ambient-linked Auto Paper White from display brightness
@@ -223,6 +225,7 @@ bool settings_host_portuguese(void);  // (settings_menu_language is "pt")
 bool settings_eff_late_input_latch(void);
 #endif
 int settings_eff_hdr_mode(void);
+int settings_eff_color_gamut(void);
 float settings_eff_hdr_paper_white(void);
 bool settings_eff_hdr_paper_white_auto(void);
 float settings_eff_hdr_peak_nits(void);

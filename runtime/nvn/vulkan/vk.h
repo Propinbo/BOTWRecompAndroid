@@ -95,8 +95,9 @@ typedef struct {
     uint32_t sc_count;
     VkImage sc_images[VK_MAX_SWAP_IMAGES];
     VkImageView sc_views[VK_MAX_SWAP_IMAGES];
-    bool aniso, hdr_active;
+    bool aniso, hdr_active, wcg_sdr_active, shader_float16;
     uint8_t hdr_swapchain_kind;
+    int direct_prerot_mode;  // 0: off/offscreen, 1: ROTATE_270 (0x8), 2: ROTATE_90 (0x2)
     float max_aniso, hdr_applied_paper_white, hdr_applied_peak;
     bool ext_hdr_metadata, ext_swapchain_colorspace;
     VkColorSpaceKHR sc_colorspace;

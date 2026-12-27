@@ -27,6 +27,7 @@
 #include "../../ui/menu.h"
 #include "vk.h"
 #include "hdr_tonemap.h"
+#include "wide_gamut.h"
 #include "s2nsr.h"
 #include "s2nfg.h"
 #include "dyn_vi.h"
@@ -1064,6 +1065,7 @@ static void create_device(void) {
     b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
 #ifdef __ANDROID__
     if (g_vk.api >= VK_API_VERSION_1_2) f12.shaderFloat16 = h12.shaderFloat16;
+    g_vk.shader_float16 = g_vk.api >= VK_API_VERSION_1_2 && h12.shaderFloat16 != VK_FALSE;
     // (and scalar block layout: Lossless.dll's SPIR-V isn't ours to check, so without it no frame generation)
     g_vk.lsfg_features = g_vk.api >= VK_API_VERSION_1_2 && h12.shaderFloat16 && h12.scalarBlockLayout &&
                          h->shaderStorageImageExtendedFormats &&
@@ -1633,6 +1635,7 @@ static void swapchain_surface_lost(VkSwapchainKHR old) {
 #endif
 
 static int s_sc_built_want_mode = -1;
+static int s_sc_built_want_gamut = -1;
 
 #ifdef __ANDROID__
 static float vk_hdr_desired_headroom(float pw) {
@@ -1829,9 +1832,12 @@ static void create_swapchain(void) {
     float sdr_ratio = 1.0f;
 #endif
     int want_hdr_mode = settings_eff_hdr_mode();
+    int want_gamut = settings_eff_color_gamut();
     VkSurfaceFormatKHR sf = {0};
-    uint8_t hdr_kind = vk_select_hdr_surface_format(fmts, nf, want_hdr_mode, g_vk.ext_swapchain_colorspace, panel_hdr, &sf);
+    uint8_t hdr_kind = vk_select_display_surface_format(fmts, nf, want_hdr_mode, want_gamut,
+                                                        g_vk.ext_swapchain_colorspace, panel_hdr, &sf);
     s_sc_built_want_mode = want_hdr_mode;
+    s_sc_built_want_gamut = want_gamut;
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;  // (asked for: the driver may make more, up to VK_MAX_SWAP_IMAGES)
@@ -1878,15 +1884,16 @@ static void create_swapchain(void) {
     g_vk.sc_format = sf.format;
     g_vk.sc_colorspace = sf.colorSpace;
     g_vk.hdr_swapchain_kind = hdr_kind;
-    g_vk.hdr_active = hdr_kind != VK_HDR_SC_NONE;
+    g_vk.hdr_active = (hdr_kind == VK_HDR_SC_HDR10_PQ || hdr_kind == VK_HDR_SC_SCRGB);
+    g_vk.wcg_sdr_active = (hdr_kind == VK_HDR_SC_SDR_P3);
     g_vk.sc_extent = ext;
     float pw = vk_hdr_resolve_paper_white(true);
     float peak = vk_hdr_effective_peak(pw, want_hdr_mode);
     vk_apply_hdr_metadata(pw, peak);
     vk_imgui_backend_refresh();
-    LOG("[vk-hdr] mode=%d active=%d kind=%u fmt=%d cs=%d paper_white=%.0f peak=%.0f md_peak=%.0f sdr_ratio=%.2f metadata=%d ext_cs=%d fmts=%u\n",
-        want_hdr_mode, g_vk.hdr_active ? 1 : 0, (unsigned)hdr_kind, (int)sf.format, (int)sf.colorSpace,
-        pw, peak, s_hdr_applied_md_peak, sdr_ratio,
+    LOG("[vk-hdr] mode=%d gamut=%d active=%d wcg_sdr=%d kind=%u fmt=%d cs=%d paper_white=%.0f peak=%.0f md_peak=%.0f sdr_ratio=%.2f metadata=%d ext_cs=%d fmts=%u\n",
+        want_hdr_mode, want_gamut, g_vk.hdr_active ? 1 : 0, g_vk.wcg_sdr_active ? 1 : 0, (unsigned)hdr_kind,
+        (int)sf.format, (int)sf.colorSpace, pw, peak, s_hdr_applied_md_peak, sdr_ratio,
         (g_vk.ext_hdr_metadata && vk_hdr_metadata_env_enabled()) ? 1 : 0, g_vk.ext_swapchain_colorspace ? 1 : 0, nf);
 #ifdef __ANDROID__
     VK_CHECK(vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, NULL));
@@ -2204,7 +2211,10 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
 #endif
     {
         int want_hdr_mode = settings_eff_hdr_mode();
-        if (g_vk.swapchain && s_sc_built_want_mode >= 0 && want_hdr_mode != s_sc_built_want_mode) {
+        int want_gamut = settings_eff_color_gamut();
+        bool gamut_sc_changed = (want_hdr_mode == HDR_OFF && s_sc_built_want_gamut >= 0 &&
+                                 ((want_gamut != 0) != (s_sc_built_want_gamut != 0)));
+        if (g_vk.swapchain && ((s_sc_built_want_mode >= 0 && want_hdr_mode != s_sc_built_want_mode) || gamut_sc_changed)) {
             recreate_swapchain();
         } else if (g_vk.swapchain && g_vk.hdr_active) {
             float pw = vk_hdr_resolve_paper_white(false);
@@ -2754,7 +2764,41 @@ void vk_frame_end(const char *shot_path) {
         uint64_t npix = (uint64_t)w * h;
         uint64_t bpp = shot_fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
         vk_readback_ready(npix * bpp);
-        if (shot_hdr_kind != VK_HDR_SC_NONE) {
+        if (shot_hdr_kind == VK_HDR_SC_SDR_P3) {
+            uint8_t *rgba8 = malloc(npix * 4);
+            if (rgba8) {
+                bool is_10bit = (shot_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || shot_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+                bool bgr = (shot_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || shot_fmt == VK_FORMAT_B8G8R8A8_UNORM || shot_fmt == VK_FORMAT_B8G8R8A8_SRGB);
+                uint64_t outside_709 = 0;
+                for (uint64_t i = 0; i < npix; i++) {
+                    float pr, pg, pb;
+                    if (is_10bit) {
+                        uint32_t v = ((const uint32_t *)shot.ptr)[i];
+                        uint32_t c0 = v & 0x3FFu, c1 = (v >> 10) & 0x3FFu, c2 = (v >> 20) & 0x3FFu;
+                        pr = vk_hdr_srgb_to_linear((float)(bgr ? c2 : c0) / 1023.0f);
+                        pg = vk_hdr_srgb_to_linear((float)c1 / 1023.0f);
+                        pb = vk_hdr_srgb_to_linear((float)(bgr ? c0 : c2) / 1023.0f);
+                    } else {
+                        const uint8_t *p = (const uint8_t *)shot.ptr + i * 4;
+                        pr = vk_hdr_srgb_to_linear((float)p[bgr ? 2 : 0] / 255.0f);
+                        pg = vk_hdr_srgb_to_linear((float)p[1] / 255.0f);
+                        pb = vk_hdr_srgb_to_linear((float)p[bgr ? 0 : 2] / 255.0f);
+                    }
+                    float c7[3];
+                    vk_wcg_p3_to_rec709(pr, pg, pb, c7);
+                    if (c7[0] < -0.005f || c7[1] < -0.005f || c7[2] < -0.005f ||
+                        c7[0] > 1.005f || c7[1] > 1.005f || c7[2] > 1.005f) outside_709++;
+                    rgba8[i * 4 + 0] = vk_hdr_linear_to_srgb_u8(c7[0]);
+                    rgba8[i * 4 + 1] = vk_hdr_linear_to_srgb_u8(c7[1]);
+                    rgba8[i * 4 + 2] = vk_hdr_linear_to_srgb_u8(c7[2]);
+                    rgba8[i * 4 + 3] = 255;
+                }
+                LOG("[wcg-shot] fmt=%d cs=%d pct_outside_709=%.2f%%\n",
+                    (int)shot_fmt, (int)shot_cs, npix ? 100.0 * (double)outside_709 / (double)npix : 0.0);
+                vk_save_png(shot_path, rgba8, w, h);
+                free(rgba8);
+            }
+        } else if (shot_hdr_kind != VK_HDR_SC_NONE) {
             uint8_t *rgba8 = malloc(npix * 4);
             if (rgba8) {
                 float pw = shot_pw;

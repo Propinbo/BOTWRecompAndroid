@@ -33,6 +33,8 @@ static VkShaderModule select_imgui_frag_shader(void) {
         return vk_builtin_shader("imgui_hdr10.frag");
     if (g_vk.hdr_swapchain_kind == VK_HDR_SC_SCRGB)
         return vk_builtin_shader("imgui_scrgb.frag");
+    if (g_vk.hdr_swapchain_kind == VK_HDR_SC_SDR_P3)
+        return vk_builtin_shader("imgui_p3.frag");
     return VK_NULL_HANDLE;
 }
 
@@ -57,7 +59,8 @@ extern "C" bool vk_imgui_backend_init(void) {
         int slot = find_ctx_slot(ctx);
         if (slot >= 0 && g_ctx_state[slot].fmt == g_vk.sc_format &&
             g_ctx_state[slot].hdr_kind == g_vk.hdr_swapchain_kind &&
-            (g_vk.hdr_swapchain_kind == VK_HDR_SC_NONE || fabsf(g_ctx_state[slot].paper_white - pw) < 0.5f)) {
+            ((g_vk.hdr_swapchain_kind == VK_HDR_SC_NONE || g_vk.hdr_swapchain_kind == VK_HDR_SC_SDR_P3) ||
+             fabsf(g_ctx_state[slot].paper_white - pw) < 0.5f)) {
             return true;
         }
         extern void vk_frame_suspend(void);

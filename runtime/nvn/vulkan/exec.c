@@ -14917,7 +14917,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt, uint32_t write_mas
             b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = b};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &post_set_layout));
-        VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64};
+        VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80};
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                          .pSetLayouts = &post_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &post_layout));
@@ -15246,7 +15246,7 @@ static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
         const char *e = getenv("LARECOMP_HDR_TONEMAP");
         tm_on = e ? atoi(e) != 0 : 1;
     }
-    if (!tm_on || !g_vk.hdr_active || g_cur_fs_hash != BOTW_TONEMAP_FS_HASH) return false;
+    if (!tm_on || (!g_vk.hdr_active && !g_vk.wcg_sdr_active) || g_cur_fs_hash != BOTW_TONEMAP_FS_HASH) return false;
     if (!pr || !pr->fi || pr->fi->ntex < 2 || !st.program) return false;
     if (st.rt.ncolor != 1 || !st.rt.color[0] || (st.color_state[0] & 1) || st.ds[0] || st.ds[3]) return false;
     uint32_t rt_wmask = st.channel_mask & 0xFu;
@@ -15291,15 +15291,17 @@ static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
     VkCommandBuffer cb = vk_cmd();
     VkImageView views[2] = {v0, v1};
     float pw = fmaxf(g_vk.hdr_applied_paper_white, 1.0f);
-    float peak = fmaxf(g_vk.hdr_applied_peak / pw, 1.0f);
-    float pc[16] = {
+    float peak = g_vk.hdr_active ? fmaxf(g_vk.hdr_applied_peak / pw, 1.0f) : 1.0f;
+    int gamut_mode = settings_eff_color_gamut();
+    float pc[20] = {
         1.0f / (float)rt_b->width, 1.0f / (float)rt_b->height, cb1[0], cb1[1],
         cb1[2], cb3[0], cb3[1], peak,
         0.0f, 0.0f, 0.0f, 0.0f,
         0.0f, 0.0f, 0.0f, 0.0f,
+        (float)gamut_mode, 0.0f, 0.0f, 0.0f,
     };
-    gp_mark(cb, "hdr tonemap %ux%u (peak=%.2fx)", rt_b->width, rt_b->height, peak);
-    post_pass_ex_smp(cb, "hdr_tonemap.frag", views, samplers, 2, rt_b, rt_b->format, pc, 64, false, false, rt_wmask);
+    gp_mark(cb, "hdr tonemap %ux%u (peak=%.2fx gamut=%d)", rt_b->width, rt_b->height, peak, gamut_mode);
+    post_pass_ex_smp(cb, "hdr_tonemap.frag", views, samplers, 2, rt_b, rt_b->format, pc, 80, false, false, rt_wmask);
     if (g_vk.props.vendorID == 0x13B5) {
         VkMemoryBarrier2 mb = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -15484,7 +15486,8 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
                 if (mode == UPSCALE_SGSR1) {
                     float sharp = settings_eff_sgsr_sharpness();
                     float pq_scale = (b->hdr_fp16_rt && g_vk.hdr_active)
-                                   ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f) : 0.0f;
+                                   ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f)
+                                   : (b->hdr_fp16_rt && g_vk.wcg_sdr_active) ? -1.0f : 0.0f;
                     float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, sharp, pq_scale};
                     bool narrow_sgsr = false;
                     if (direct_sgsr) {
