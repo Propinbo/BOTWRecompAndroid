@@ -2178,11 +2178,14 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     const uint64_t acquire_ns = 1000000000ull;
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_ACQUIRE, 0);  // (freeze watchdog)
-    if (render_start) s->acquire = plat_now_ns();
+    uint64_t acq_t0 = plat_now_ns();
+    if (render_start) s->acquire = acq_t0;
 #endif
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
-    if (render_start) s->acquired = plat_now_ns();
+    uint64_t acq_t1 = plat_now_ns();
+    if (acq_t1 > acq_t0) vk_async_note_block_wait_ns(acq_t1 - acq_t0);
+    if (render_start) s->acquired = acq_t1;
     vk_wd_leave(wd_mark);
 #endif
     if (r == VK_TIMEOUT || r == VK_NOT_READY) {
@@ -2196,9 +2199,12 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
 #ifdef __ANDROID__
         s->render = 0;  // A retry would combine multiple acquires with swapchain reconstruction.
         wd_mark = vk_wd_enter(WD_R_ACQUIRE, 1);
+        acq_t0 = plat_now_ns();
 #endif
         r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
+        acq_t1 = plat_now_ns();
+        if (acq_t1 > acq_t0) vk_async_note_block_wait_ns(acq_t1 - acq_t0);
         vk_wd_leave(wd_mark);
 #endif
         if (r == VK_TIMEOUT || r == VK_NOT_READY) { LOG("[vk] still no window image: frame skipped\n"); return false; }
@@ -2560,6 +2566,41 @@ void vk_frame_end(const char *shot_path) {
         if (display_timing) when.desiredPresentTime = g_present_at;
         else if (g_present_at > plat_now_ns()) plat_sleep_until_ns(g_present_at);
         g_present_at = 0;
+    } else if (mali_40fps_pacer_active()) {
+        uint32_t rgen = atomic_load_explicit(&g_mali_pacer_recenter_gen, memory_order_acquire);
+        if (rgen != g_mali_pacer_applied_recenter_gen) {
+            g_mali_pacer_applied_recenter_gen = rgen;
+            mali_pacer_recenter(&g_mali_pacer);
+        }
+        uint64_t vp = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+        if (display_timing) poll_past_presents(vp);
+        uint64_t desired = mali_pacer_next_present_ex(&g_mali_pacer, plat_now_ns(), vp, framepace_target(),
+                                                      display_timing, when.presentID, framepace_wants_120hz());
+        uint64_t step_ns = g_mali_pacer.vsync_period_ns && g_mali_pacer.last_divisor
+                               ? (uint64_t)g_mali_pacer.last_divisor * g_mali_pacer.vsync_period_ns : 0;
+        atomic_store_explicit(&g_mali_pacer_step_ns, step_ns, memory_order_relaxed);
+        if (!g_mali_pacer_logged) {
+            g_mali_pacer_logged = true;
+            LOG("[pace] mali 120Hz 1:3/1:4 pacer active (display_timing=%d, vsync=%.3f ms, div=%u)\n",
+                display_timing, g_mali_pacer.vsync_period_ns / 1e6, g_mali_pacer.last_divisor);
+        }
+        if (desired) {
+            if (display_timing) {
+                when.desiredPresentTime = desired;
+            } else {
+                uint64_t st0 = plat_now_ns();
+                if (desired > st0) {
+                    WdMark sleep_wd = vk_wd_enter(WD_R_QUEUE_PRESENT, present_id);
+                    plat_sleep_until_ns(desired);
+                    vk_wd_leave(sleep_wd);
+                    uint64_t st1 = plat_now_ns();
+                    extern void vk_async_note_present_sleep_ns(uint64_t ns);
+                    if (st1 > st0) vk_async_note_present_sleep_ns(st1 - st0);
+                }
+            }
+        }
+    } else if (atomic_load_explicit(&g_mali_pacer_step_ns, memory_order_relaxed) != 0) {
+        atomic_store_explicit(&g_mali_pacer_step_ns, 0, memory_order_relaxed);
     }
     uint64_t queued = plat_now_ns();
 #endif
@@ -2570,8 +2611,10 @@ void vk_frame_end(const char *shot_path) {
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
     vk_queue_lock(false);
 #ifdef __ANDROID__
+    uint64_t pres_ret_ns = plat_now_ns();
+    if (pres_ret_ns > queued) vk_async_note_block_wait_ns(pres_ret_ns - queued);
     if (s) {
-        s->returned = plat_now_ns();
+        s->returned = pres_ret_ns;
         s->present = queued;
     }
     vk_wd_leave(wd_mark);
