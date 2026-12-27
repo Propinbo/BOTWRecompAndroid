@@ -1231,11 +1231,18 @@ uint32_t plat_live_display_hz_gen(void) { return atomic_load_explicit(&g_live_di
 uint64_t plat_live_display_hz_ns(void) { return atomic_load_explicit(&g_live_disp_hz_ns, memory_order_acquire); }
 bool plat_set_preferred_display_hz(float hz) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-    jclass cls = env ? (*env)->FindClass(env, "com/botwrecompandroid/BOTWRecompAndroidActivity") : NULL;
-    if (!cls) return false;
-    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "setPreferredDisplayHz", "(F)Z");
-    jboolean ok = mid ? (*env)->CallStaticBooleanMethod(env, cls, mid, (jfloat)hz) : JNI_FALSE;
-    (*env)->DeleteLocalRef(env, cls);
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return false;
+    jclass cls = (*env)->GetObjectClass(env, act);
+    jboolean ok = JNI_FALSE;
+    if (cls) {
+        jmethodID mid = (*env)->GetStaticMethodID(env, cls, "setPreferredDisplayHz", "(F)Z");
+        if (mid) ok = (*env)->CallStaticBooleanMethod(env, cls, mid, (jfloat)hz);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = JNI_FALSE; }
+        (*env)->DeleteLocalRef(env, cls);
+    }
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = JNI_FALSE; }
+    (*env)->DeleteLocalRef(env, act);
     return ok == JNI_TRUE;
 }
 JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeDisplayRefreshHz(
