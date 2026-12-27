@@ -5,7 +5,7 @@ Last updated: `2026-12-27` (`Europe/Moscow`)
 ## Upstream & Baseline
 
 - **Latest `upstream/main` & fork `main`:** Synced to `285c09c` (`v0.9.2-beta` `39d3132` + 4 commits incl. `#847`, `#848`; `origin/main` fast-forwarded `2026-12-27`). Watch `upstream/fix/pipeline-cache-limit` (`05b491f`) for `#852` overlap.
-- **Open Upstream PRs (`5/5 MERGEABLE`):** `#852`–`#856` atop `285c09c` (`0` conflicts, `37/37` Bionic PASS). **Action needed before merge:** backport 5 Stage S14 bugs found live on `PLG110` into `#854`/`#855`/`#856` (`FindClass` crash, `want_fifo120` recreate loop, dropped pacer/ADPF/wait-strip call sites, `VK_EXT_hdr_metadata` UAF, USB 1 Hz `read_power` stall).
+- **Open Upstream PRs (`5/5 MERGEABLE`):** `#852`–`#856` atop `285c09c` (`0` conflicts across `10/10` pairwise & `4/4` 5-way permutations, canonical union tree `9ed241f6`, `45/45` union Bionic PASS on `PLG110`). Stage S14 live-hardware fixes + 3-lens adversarial review hardening backported and pushed into `#854` (`8dac006`), `#855` (`a0f68e9`), and `#856` (`68a138a`).
 - **Key Archive Tags:** `archive/20261226/s13.1-pack-polish` (`dfb395c`), `archive/20261227/{s8-benchmark-v3,s9-oppo-x9pro,pr-586-final,pr-w1-*}`, `archive/20261210/odin3-local-ultra` (`3f420b7`).
 
 ## Active Worktrees (`7` linked + root)
@@ -17,9 +17,9 @@ Last updated: `2026-12-27` (`Europe/Moscow`)
 | `.mali/worktrees/s13-pack-precompile` | `feat/mali-s13-pack-precompile` | `dfb395c` | **Stage S13.1 `SM-X730` Daily Driver** (warm build; `SHPKIDX1`/`APKIDX1` packs, `romfs` precompiler) |
 | `.mali/worktrees/pr-bulk-1-shaders-packs-mali-rp` | `feat/bulk-1-shaders-packs-mali-rp` | `1ea8015` | Open PR `#852` (Shaders, packs, precompiler, ROAA, Mali RP/CSF) |
 | `.mali/worktrees/pr-bulk-2-astc-pack-wt-texhash-hotpaths` | `feat/bulk-2-astc-pack-wt-texhash-hotpaths` | `d1477c1` | Open PR `#853` (`LZ4 astc_cache.pack`, BC4 compute, `O(1)` WT, async tex-hash) |
-| `.mali/worktrees/pr-bulk-3-pacing-physics-adpf-affinity` | `feat/bulk-3-pacing-physics-adpf-affinity` | `e1e6dbb` | Open PR `#854` (`40 FPS` pacer, `1.9.0` physics, `Yaz0`, thermal ADPF, affinity) |
-| `.mali/worktrees/pr-bulk-4-hdr10-visuals-edgeaa-audio51` | `feat/bulk-4-hdr10-visuals-edgeaa-audio51` | `6f29881` | Open PR `#855` (`HDR10`/ProXDR, `vk_present_rotate`, Edge AA, `5.1` AAudio) |
-| `.mali/worktrees/pr-bulk-5-benchmark-b1-hardening` | `feat/bulk-5-benchmark-b1-hardening` | `47084a9` | Open PR `#856` (Stage B1 benchmark hardening & unrooted janitor) |
+| `.mali/worktrees/pr-bulk-3-pacing-physics-adpf-affinity` | `feat/bulk-3-pacing-physics-adpf-affinity` | `8dac006` | Open PR `#854` (`40 FPS` pacer, `1.9.0` physics, `Yaz0`, thermal ADPF, ColorOS affinity) |
+| `.mali/worktrees/pr-bulk-4-hdr10-visuals-edgeaa-audio51` | `feat/bulk-4-hdr10-visuals-edgeaa-audio51` | `a0f68e9` | Open PR `#855` (`HDR10`/ProXDR `md=1`, `vk_present_rotate`, Edge AA, `5.1` AAudio) |
+| `.mali/worktrees/pr-bulk-5-benchmark-b1-hardening` | `feat/bulk-5-benchmark-b1-hardening` | `68a138a` | Open PR `#856` (Stage B1 benchmark hardening, USB power/THP guard & unrooted janitor) |
 
 ## Physical Devices & Backup Guards (Unrooted Dual-Mali)
 
@@ -32,5 +32,5 @@ Last updated: `2026-12-27` (`Europe/Moscow`)
 
 ## Active Priorities & Latest Progress
 
-- **Next Priority (Upstream PR Sync):** Backport the 5 Stage S14 live-hardware bug fixes into open PRs `#854`, `#855`, `#856` (plus multi-agent pre-PR review) and monitor `upstream/fix/pipeline-cache-limit` (`05b491f`) for `#852`.
-- **Latest (`MALI_PROGRESS.md`):** `oppo-plg110-stage-s14-findx9pro-g1`, `workspace-cleanup-and-dual-mali-pivot`, `pr-bulk-092-upstream-wave`, `sm-x730-stage-s13-pack-precompile`, `sm-x730-stage-s12-texhash-smooth`, `sm-x730-stage-s11-tabs11-pacing-vrs`.
+- **Next Priority (Upstream PR Sync):** Monitor upstream maintainer review on `#852`–`#856` and watch `upstream/fix/pipeline-cache-limit` (`05b491f`) for `#852` overlap.
+- **Latest (`MALI_PROGRESS.md`):** `pr-bulk-092-s14-backports`, `oppo-plg110-stage-s14-findx9pro-g1`, `workspace-cleanup-and-dual-mali-pivot`, `pr-bulk-092-upstream-wave`, `sm-x730-stage-s13-pack-precompile`, `sm-x730-stage-s12-texhash-smooth`.

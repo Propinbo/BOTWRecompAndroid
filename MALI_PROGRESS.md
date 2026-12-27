@@ -4,6 +4,7 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-27). Query sele
 
 ## Table of Contents
 
+- [2026-12-27] pr-bulk-092-s14-backports — Stage S14 Live-Hardware Bugfix Backports & Adversarial Review Hardening for `#854`–`#856` (DONE)
 - [2026-12-27] oppo-plg110-stage-s14-findx9pro-g1 — OPPO Find X9 Pro (`PLG110`, `MT6993` / `Mali-G1-Ultra MC12` `r54p1-707b555`) Stage S14 Daily Driver & `ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-27] workspace-cleanup-and-dual-mali-pivot — Workspace Cleanup, Odin 3 / OP13 Retirement, `main` Sync (`285c09c`) & Unrooted Dual-Mali Pivot (DONE)
 - [2026-12-26] pr-bulk-092-upstream-wave — 5-PR Conflict-Free Upstream Bulk Wave (`#852`–`#856`) atop `285c09c` & `S13.1` Restore (DONE)
@@ -17,6 +18,20 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-27). Query sele
 - [2026-12-13] sm-x730-stage-s6-v071-lecture-visuals — SM-X730 Stage S6 (`v0.7.1-beta`), Visual Pack, Lecture Auto-Suspend & Fresh `ThinLTO+PGO` Deploy (COMPLETE)
 - [2026-12-10] sm-x730-s5-main-hdrfix — SM-X730 Upstream Main Rebase (`v0.6.4-beta`), HDR10/PQ-SGSR1 Visual Fixes, SFU Opt & Eco PGO Redeploy (COMPLETE)
 - Historical Archive Digest (2026-10-30 to 2026-12-08)
+
+---
+
+## [2026-12-27] pr-bulk-092-s14-backports — Stage S14 Live-Hardware Bugfix Backports & Adversarial Review Hardening for `#854`–`#856` (DONE)
+
+- **Selective Backports & Strict Domain Isolation ([CODE_REVIEW.md](.mali/pr-bulk-092/CODE_REVIEW.md)):**
+  - **`#854` (`feat/bulk-3-pacing-physics-adpf-affinity`, `8dac006` atop `e1e6dbb`, 36 files):** Backported ColorOS 17 `allowed=0xf0 -> 0xff` cgroup mask probe (`cpu_topo.h`, `android.c`, expanded `test_mali_cpu_affinity.c`, standalone `test_android_runtime.ps1`), JNI `SDL_GetAndroidActivity()` + `GetObjectClass()` `SIGABRT` fix in `plat_set_preferred_display_hz()`, `want_fifo120()` infinite swapchain recreate loop fix (`device.c`), auto-affinity epoch re-pinning across `#854`-owned threads (`async.c`, `exec.c`, `bc_parallel.h`, `android.c`, zero `#853` `astc_pack` references), and restored `mali_pacer_next_present_ex()` / `g_mali_pacer_step_ns`, `vk_async_note_block_wait_ns()`, `vk_adpf_adapt_target_ns()` + `LARECOMP_ADPF_GPU` + `kernel_affinity_tick()`, ADPF session re-pinning, and `create_device()` `android_update_auto_affinity()`. Zero `WT_FAULT_RUN_KB=256` heuristic leak.
+  - **`#855` (`feat/bulk-4-hdr10-visuals-edgeaa-audio51`, `a0f68e9` atop `6f29881`, 39 files):** Backported `VK_EXT_hdr_metadata` query before `free(ep); ep = NULL;` (`device.c`, `metadata=1` on ProXDR HDR10).
+  - **`#856` (`feat/bulk-5-benchmark-b1-hardening`, `68a138a` atop `47084a9`, 15 files):** Backported `power_start.plugged == 0 && !win_power.usb_confounded` guard skipping USB-confounded 1 Hz `read_power()` polling inside `S_WINDOW` (`benchmark.c`).
+- **Mandatory 3-Lens Adversarial Pre-PR Review & Hardening (`5` CRITICAL, `9` MAJOR, and valid MINOR resolved):**
+  - `#854`: fixed `setPreferredDisplayHz()` UI-thread return race/per-frame `WindowManager.setAttributes()` IPC storm; guarded `framepace.c:in_menu()` outer `UI_SCREENS` pointer against early-boot `SIGSEGV`; added `pthread_once` + fast-path equality check in `plat_cpu_set_auto_affinity()`; declared `plat_max_refresh_hz()` in `platform.h`, cached it across frames, and gated 60-FPS 120 Hz lock + `LARECOMP_ADPF_STRIP_WAITS` to Mali (preserving Adreno 830 + Turnip defaults and eliminating menu refresh/affinity thrash); fixed `vk_bc_pool_run()` `mode 1 -> 0` unpinning via weak `plat_cpu_all_cores_mask()`; fixed `vk_pace_frame()` steady-state `env_fps` override; guarded `framepace.c:198` for `-U__ANDROID__` and `async.c` `bench_clock()` under `#ifdef BP_ASYNC_*_NS`; hardened `plat_cpu_topo_probe_effective_mask()` / `parse_cpulist()` with edge-case tests.
+  - `#855`: resolved `pfn_set_hdr_metadata` via `vkGetDeviceProcAddr` for desktop link parity; routed `ensureHdrRatioListener()` onto the UI thread (`BOTWRecompAndroidActivity.java`); removed dangling `#ifdef __ANDROID__` `if (replace_fxaa && rt_b)` before `vk_end_pass()` in `exec.c`.
+  - `#856`: removed unconditional `plat_proc_anon_huge_mb()` (`/proc/self/smaps_rollup` `mmap_lock` walk) from `plat_device_stats()` so on-battery 1 Hz `read_power()` stays lightweight; locked `bench_trace_set_target_fps()`.
+- **Verification & Push:** `10/10` pairwise + `4/4` 5-way sequential merge permutations = `0` conflicts (canonical union tree `9ed241f60f0691f10e1521b158b8ef9c63e96674`); `3/3` `workspace_check.py pr` PASS; `4/4` Gradle Release APKs (`#854`, `#855`, `#856`, 5-way union) built PASS with `0` warnings in touched files; `7/7` host Python suites PASS; standalone ARM64 Bionic suites (`#854` `15/15`, `#855` `6/6`, `#856` `2/2`) + **`45/45` 5-way union Bionic PASS** on `PLG110` (`/data/local/tmp/botwrecompandroid-tests` cleaned; live `S14` PGO APK & `72/72` saves untouched); pushed via `--force-with-lease` to `origin` and verified `5/5 MERGEABLE (CLEAN)` on GitHub (`#852`–`#856`).
 
 ---
 
