@@ -935,12 +935,16 @@ void vk_pace_frame(void) {
     idx = (idx + 1) % 60;
     if (!pace_on) return;  // (measured and counted all the same: LARECOMP_LOG_PACE, the stats)
 #ifdef __ANDROID__
-    if (fps_mode_now()) {  // (Video: Frame rate 20 / 30 / 40-45 / 60 / 120) fixed: no measuring, no trials
-        bool slow = fps_mode_now() == 1 || fps_mode_now() == 3;
-        static int logged_fps;
-        if (slow != pace_slow || fps_mode_fps() != logged_fps) LOG("[pace] frame rate set to %d fps\n", logged_fps = fps_mode_fps());
-        pace_slow = slow;
-        return;
+    {
+        int env_fps = framepace_env_target_fps();
+        if (env_fps >= 0 || fps_mode_now()) {  // (Video: Frame rate 20 / 30 / 40-45 / 60 / 120) fixed: no measuring, no trials
+            int cur_fps = env_fps >= 0 ? env_fps : fps_mode_fps();
+            bool slow = env_fps >= 0 ? (env_fps > 0 && env_fps <= 30) : (fps_mode_now() == 1 || fps_mode_now() == 3);
+            static int logged_fps = -1;
+            if (slow != pace_slow || cur_fps != logged_fps) LOG("[pace] frame rate set to %d fps\n", logged_fps = cur_fps);
+            pace_slow = slow;
+            return;
+        }
     }
 #endif
 #ifdef __ANDROID__
@@ -1058,7 +1062,7 @@ static void cq_resolve(int i) {  // (cq_lock held) submission slot i is done: it
             }
             if (s1 > s0) {
                 uint64_t ns = (uint64_t)(s1 - (s0 > last_end ? s0 : last_end > s1 ? s1 : last_end));
-                gpu_busy_total += ns;
+                atomic_fetch_add_explicit(&gpu_busy_total, ns, memory_order_relaxed);
                 vk_timing_trace_submission(ns, q->presentation);
             }
             if (s1 > last_end) last_end = s1;

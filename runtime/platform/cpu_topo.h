@@ -275,6 +275,7 @@ static inline uint64_t plat_cpu_topo_parse_cpulist(const char *s) {
     uint64_t mask = 0;
     while (*s) {
         while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n' || *s == ',') s++;
+        if (!*s) break;
         if (*s < '0' || *s > '9') break;
         unsigned lo = 0;
         while (*s >= '0' && *s <= '9') {
@@ -291,9 +292,13 @@ static inline uint64_t plat_cpu_topo_parse_cpulist(const char *s) {
                 s++;
             }
         }
-        if (hi < lo) { unsigned tmp = lo; lo = hi; hi = tmp; }
-        for (unsigned c = lo; c <= hi && c < 64u; c++) mask |= 1ull << c;
-        while (*s && *s != ',') s++;
+        if (*s && *s != ',' && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') break;
+        if (hi >= lo) {
+            for (unsigned c = lo; c <= hi && c < 64u; c++) mask |= 1ull << c;
+        }
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (*s == ',') s++;
+        else if (*s) break;
     }
     return mask;
 }
@@ -310,12 +315,13 @@ static inline uint64_t plat_cpu_topo_probe_effective_mask(uint64_t ui_mask, uint
     if ((ui_mask & online_mask) == online_mask && ui_mask != 0) return eff;
 
     uint64_t saved_self = 0;
-    bool have_saved = read_self(ctx, &saved_self);
+    if (!read_self(ctx, &saved_self) || !saved_self) return eff;
     uint64_t probed = 0;
-    if (write_self(ctx, online_mask) && read_self(ctx, &probed)) {
+    bool wrote = write_self(ctx, online_mask);
+    if (wrote && read_self(ctx, &probed)) {
         if (plat_cpu_popcnt64(probed) > plat_cpu_popcnt64(eff)) eff = probed;
     }
-    if (have_saved && saved_self && saved_self != probed) {
+    if (wrote && saved_self != probed) {
         write_self(ctx, saved_self);
     }
     return eff;

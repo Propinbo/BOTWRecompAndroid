@@ -54,8 +54,10 @@ static _Alignas(64) uint64_t frame_work, frame_cpu, frame_sleep, frame_block_wai
 static _Alignas(64) uint64_t last_frame_work, last_frame_cpu;                       // published atomics
 uint64_t vk_async_frame_work_ns(void) { return __atomic_load_n(&last_frame_work, __ATOMIC_RELAXED); }
 uint64_t vk_async_frame_cpu_ns(void) { return __atomic_load_n(&last_frame_cpu, __ATOMIC_RELAXED); }
-void vk_async_note_present_sleep_ns(uint64_t ns) { frame_sleep += ns; }
 bool vk_async_is_render_thread(void);
+void vk_async_note_present_sleep_ns(uint64_t ns) {
+    if (ns && vk_async_is_render_thread()) frame_sleep += ns;
+}
 void vk_async_note_block_wait_ns(uint64_t ns) {
     if (ns && vk_async_is_render_thread()) frame_block_wait += ns;
 }
@@ -103,10 +105,18 @@ static void *render_main(void *arg) {
     uint32_t aff_epoch = plat_cpu_affinity_epoch();
     plat_render_thread_pin();
 #endif
-    // Keep the established ADPF signal by default. CPU-only timing is an explicit experiment:
-    // excluding descheduling/waits can understate the work seen by Android's frequency governor.
+    // Keep the established ADPF signal by default on non-Mali GPUs. On Mali, strip blocking swapchain/fence
+    // waits from render_cpu so FIFO backpressure reports GPU load without falsely boosting big-cluster CPU clocks
+    // (LARECOMP_ADPF_STRIP_WAITS=0|1 overrides; LARECOMP_ADPF_CPU_TIME=1 uses CLOCK_THREAD_CPUTIME_ID).
     const char *timing = getenv("LARECOMP_ADPF_CPU_TIME");
     bool cpu_timing = timing && atoi(timing) != 0;
+#ifdef __ANDROID__
+    const char *strip_e = getenv("LARECOMP_ADPF_STRIP_WAITS");
+    extern bool vk_driver_is_mali(void);
+    bool strip_waits = (strip_e && *strip_e) ? (atoi(strip_e) != 0) : vk_driver_is_mali();
+#else
+    bool strip_waits = false;
+#endif
     pthread_mutex_lock(&q_lock);
     for (;;) {
         if (q_head == q_tail) vk_wd_set(WD_R_WAIT_GAME, 0);  // (freeze watchdog: where this thread is)
@@ -128,7 +138,7 @@ static void *render_main(void *arg) {
         uint64_t active_elapsed = elapsed - sleep_ns;
         uint64_t block_ns = frame_block_wait <= active_elapsed ? frame_block_wait : active_elapsed;
         frame_block_wait = 0;
-        uint64_t cpu_active = active_elapsed - block_ns;
+        uint64_t cpu_active = strip_waits ? (active_elapsed - block_ns) : active_elapsed;
         frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : cpu_active;
         frame_work += active_elapsed;
         if (r.type == REQ_PRESENT) {

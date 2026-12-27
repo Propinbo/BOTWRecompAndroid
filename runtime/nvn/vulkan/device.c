@@ -2025,7 +2025,6 @@ double vk_display_hz(void) {
 void vk_android_on_resume(void) {
     atomic_fetch_add_explicit(&s_resume_fr_gen, 1, memory_order_release);
     plat_cpu_reapply_affinity();
-    plat_adpf_on_resume();
 #ifdef __ELF__
     extern void audio_on_resume(void) __attribute__((weak));
     if (audio_on_resume) audio_on_resume();
@@ -2036,8 +2035,8 @@ void vk_android_on_resume(void) {
 static void android_update_auto_affinity(void) {
     if (!g_vk.phys) return;
     extern bool vk_adreno_8xx(const char *name);
-    int fm = fps_mode_now(), tgt = framepace_target();
-    bool mali_high_fps = vk_driver_is_mali() && (fm == 4 || tgt == 40 || fm == 2 || tgt == 60);
+    int fm = fps_mode_now(), env_fps = framepace_env_target_fps();
+    bool mali_high_fps = vk_driver_is_mali() && (fm == 4 || fm == 2 || env_fps == 40 || env_fps == 60);
     bool oryon_turnip = vk_driver_is_turnip() && plat_cpu_is_dual_6plus2() && vk_adreno_8xx(g_vk.props.deviceName);
     // Empirical SM-X730 (Dimensity 9400+ 4+3+1 shared-L3) A/B showed mode 1 (shared big cluster cpu4-7,
     // workers isolated on cpu0-3) beats mode 2 on both Kakariko (96.55% <=3V) and Zora (91.66% <=3V).
@@ -2049,6 +2048,7 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
     static float asked_pref_hz = -1;
+    static float cached_max_hz;
     static uint32_t last_fr_gen;
     uint32_t fr_gen = atomic_load_explicit(&s_resume_fr_gen, memory_order_acquire);
     if (fr_gen != last_fr_gen) {
@@ -2056,11 +2056,16 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         asked_aw = NULL;
         asked = -1;
         asked_pref_hz = -1;
+        cached_max_hz = 0.0f;
         reset_pacer_timing_state();
     }
     bool wants_120 = framepace_wants_120hz();
     bool fg = false;
-    bool lock_120_display = wants_120 || ((fps_mode_now() == 2 || framepace_target() == 60) && plat_max_refresh_hz() >= 115.0f);
+    bool mali_60_cfg = vk_driver_is_mali() && (fps_mode_now() == 2 || framepace_env_target_fps() == 60);
+    if (mali_60_cfg && cached_max_hz <= 0.0f) {
+        cached_max_hz = plat_max_refresh_hz();
+    }
+    bool lock_120_display = wants_120 || (mali_60_cfg && cached_max_hz >= 115.0f);
     float want = lock_120_display ? 120.0f
                : fps_mode_now() == 5 ? 120.0f
                : (fps_mode_now() == 4 && vk_between_target() != 30) ? (float)vk_between_target() : 0.0f;
@@ -2110,7 +2115,7 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     if (!aw) { surface_lost = true; return false; }
     android_frame_rate(aw);
     if (aw == surface_aw && !surface_lost && g_vk.swapchain && want_fifo120() != g_sc_fifo120) {
-        LOG("[vk] Frame rate 120 %s: the swapchain made again (%s)\n", want_fifo120() ? "on" : "off",
+        LOG("[vk] 120 Hz FIFO pacing %s: the swapchain made again (%s)\n", want_fifo120() ? "on" : "off",
             want_fifo120() ? "FIFO" : "the usual present mode");
         recreate_swapchain();
     }

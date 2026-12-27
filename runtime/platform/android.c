@@ -1233,8 +1233,9 @@ uint32_t plat_live_display_hz_gen(void) { return atomic_load_explicit(&g_live_di
 uint64_t plat_live_display_hz_ns(void) { return atomic_load_explicit(&g_live_disp_hz_ns, memory_order_acquire); }
 bool plat_set_preferred_display_hz(float hz) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) return false;
     jobject act = (jobject)SDL_GetAndroidActivity();
-    if (!env || !act) return false;
+    if (!act) return false;
     jclass cls = (*env)->GetObjectClass(env, act);
     jboolean ok = JNI_FALSE;
     if (cls) {
@@ -1431,9 +1432,11 @@ void plat_device_stats(PlatDeviceStats *out) {
         last_ticks = ticks, last_ns = ns;
         pthread_mutex_unlock(&g_cpu_tick_lock);
     }
-    // memory: this process's resident set, anonymous THP, and what the system has available
+    // memory: this process's resident set and what the system has available.
+    // Leave anon_huge_mb = 0 here so 1 Hz polling never triggers a /proc/self/smaps_rollup VMA walk;
+    // callers that need THP residency call plat_proc_anon_huge_mb() directly at window boundaries.
     out->rss_mb = out->avail_mb = 0;
-    out->anon_huge_mb = plat_proc_anon_huge_mb();
+    out->anon_huge_mb = 0;
     FILE *f = fopen("/proc/self/status", "re");
     if (f) {
         char line[256];
@@ -1603,8 +1606,10 @@ static _Atomic uint32_t g_aff_resume_gen;
 static void bump_cpu_affinity_epoch(bool clear_solo_fallback, const char *why);
 
 void plat_cpu_set_auto_affinity(int mode) {
+    pthread_once(&g_topo_once, plat_cpu_topo_init);
     if (mode < 0) mode = 0;
     if (mode > PLAT_CPU_AFFINITY_MAX) mode = PLAT_CPU_AFFINITY_MAX;
+    if (atomic_load_explicit(&g_cpu_auto_mode, memory_order_relaxed) == mode) return;
     int prev = atomic_exchange_explicit(&g_cpu_auto_mode, mode, memory_order_acq_rel);
     if (prev != mode && !g_cpu_aff_env_set) {
         bump_cpu_affinity_epoch(false, "auto-affinity");
@@ -2081,6 +2086,10 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     s_session_threads = ntids;
                     s_applied_guest_gen = s_guest_gen;
                     LOG("[android] performance hint session updated: %d threads (guests=%d)\n", ntids, s_guest_ntids);
+                    if (mode != 0 && g_cpu_topo.valid) {
+                        plat_thread_pin_role(0, PLAT_CPU_ROLE_PRESENT);
+                        bump_cpu_affinity_epoch(false, "adpf-session");
+                    }
                 } else {
                     s_errors++;
                     s_last_error = r;
@@ -2101,6 +2110,10 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     s_recreated++;
                     LOG("[android] performance hint session recreated with %d threads (guests=%d): on\n",
                         ntids, s_guest_ntids);
+                    if (mode != 0 && g_cpu_topo.valid) {
+                        plat_thread_pin_role(0, PLAT_CPU_ROLE_PRESENT);
+                        bump_cpu_affinity_epoch(false, "adpf-session");
+                    }
                 } else {  // (the old one closed: the branch above asks again, with its waits)
                     s_errors++;
                     s_last_error = errno;
