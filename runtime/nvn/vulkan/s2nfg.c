@@ -168,7 +168,7 @@ static struct {
 } S;
 
 bool vk_nfg_on(void) {
-    if (g_vk.hdr_active) return false;
+    if (g_vk.hdr_active || g_vk.wcg_sdr_active) return false;
     static int env = -2;
     if (env == -2) env = getenv("LARECOMP_S2NFG") ? atoi(getenv("LARECOMP_S2NFG")) != 0 : -1;
     return env >= 0 ? env : g_settings.lsfg && g_settings.fg_engine == FG_S2NFG;
@@ -757,8 +757,8 @@ int vk_nfg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t
 }
 
 int vk_nfg_status(const char **why) {
-    if (g_vk.hdr_active && g_settings.lsfg && g_settings.fg_engine == FG_S2NFG) {
-        if (why) *why = "disabled while HDR output is active";
+    if ((g_vk.hdr_active || g_vk.wcg_sdr_active) && g_settings.lsfg && g_settings.fg_engine == FG_S2NFG) {
+        if (why) *why = g_vk.hdr_active ? "disabled while HDR output is active" : "disabled while Display P3 wide gamut is active";
         return -1;
     }
     bool on = vk_nfg_on();

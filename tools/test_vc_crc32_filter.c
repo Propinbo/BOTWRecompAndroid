@@ -22,7 +22,7 @@ int main(void) {
     CHECK(vc_crc_init(&f, heap_3328mb), "init 3328 MiB filter");
     CHECK(f.npages == (heap_3328mb >> 12), "exact 851,968 pages allocated");
 
-    static uint8_t page_a[4096], page_b[4096];
+    static _Alignas(8) uint8_t page_a[4096], page_b[4096];
     for (int i = 0; i < 4096; i++) { page_a[i] = (uint8_t)(i * 7 + 3); page_b[i] = page_a[i]; }
     page_b[2048] ^= 0x01; // single-bit change
 
@@ -125,6 +125,26 @@ int main(void) {
         uint64_t now2 = p.last_now_ns + 3 * P;
         mali_pacer_next_present_ex(&p, now2, P, 40, true, 20, true);
         CHECK(p.next_vsync_ns >= now2 + 2 * P + P / 2, "GPU-bound re-anchor stays >= 2.5*P");
+
+        // NaN / Inf / negative GPU ms must never poison last_gpu_ms
+        float before_nan = p.last_gpu_ms;
+        mali_pacer_note_gpu_ms(&p, 0.0 / 0.0);
+        mali_pacer_note_gpu_ms(&p, 1.0 / 0.0);
+        mali_pacer_note_gpu_ms(&p, -5.0);
+        CHECK(p.last_gpu_ms == before_nan, "NaN/Inf/neg ignored by mali_pacer_note_gpu_ms");
+
+        // mali_pacer_recenter clears stale last_gpu_ms so light scenes re-anchor into [2.0*P, 3.0*P)
+        mali_pacer_recenter(&p);
+        CHECK(p.last_gpu_ms == 0.0f, "mali_pacer_recenter clears last_gpu_ms");
+
+        // 30 FPS (div=4, 33.33 ms budget) with 22.5 ms GPU is NOT GPU-bound (< 82% of 33.33 ms = 27.3 ms) -> pulls back
+        MaliFramePacer p30 = {0};
+        for (int i = 0; i < 8; i++) mali_pacer_note_gpu_ms(&p30, 22.5);
+        mali_pacer_next_present_ex(&p30, t, P, 30, true, 1, true);
+        p30.next_vsync_ns = t + 6 * P;
+        for (int f_i = 1; f_i <= 6; f_i++)
+            mali_pacer_next_present_ex(&p30, t + (uint64_t)f_i * 4 * P, P, 30, true, 1u + (uint32_t)f_i, true);
+        CHECK(p30.phase_pullback_count == 1u, "30 FPS @ 22.5 ms GPU is not misclassified as GPU-bound");
     }
 
     if (fails) {

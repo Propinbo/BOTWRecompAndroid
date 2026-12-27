@@ -74,6 +74,14 @@ typedef VkSpan CbwinSpan;
 #include "vc_crc32_filter.h"
 static VcPageCrcFilter g_vc_crc;
 static int vc_crc_on = -1;
+static inline void vc_crc_invalidate_guest_addr(uint64_t addr, uint64_t len) {
+    if (vc_crc_on <= 0 || !len) return;
+    uint64_t heap_end = HEAP_BASE + HEAP_MAX;
+    if (addr >= heap_end || addr + len <= HEAP_BASE) return;
+    uint64_t a0 = addr < HEAP_BASE ? HEAP_BASE : addr;
+    uint64_t a1 = (addr + len > heap_end || addr + len < addr) ? heap_end : addr + len;
+    vc_crc_invalidate_range(&g_vc_crc, (a0 - HEAP_BASE) >> 12, (a1 - HEAP_BASE + 4095ull) >> 12);
+}
 #define VK_BINDING_INFO_DEFINED
 #include "render_hotpath.h"
 #include "dyn_ubo_policy.h"
@@ -3275,6 +3283,7 @@ static void wb_apply(uint64_t done) {
             for (uint32_t y = 0; y < e->hb; y++)
                 memcpy((uint8_t *)(uintptr_t)(e->addr + y * e->pitch), wb_ptr + (size_t)e->off + (size_t)y * e->wb * e->bpb, (size_t)e->wb * e->bpb);
         else tegra_swizzle(wb_ptr + (size_t)e->off, (uint8_t *)(uintptr_t)e->addr, e->wb, e->hb, 1, e->bpb, e->bh, 0);
+        vc_crc_invalidate_guest_addr(e->addr, e->pitch ? (uint64_t)e->hb * e->pitch : (uint64_t)e->size);
         {   // LARECOMP_LOG_WB_NAN=1: the auto exposure's small targets - inf / NaN in them, and a black frame (the
             // 2x2 luminance of the previous image near 0) with the 12x1 parameters and the 1x1 average at that point
             static int on = -1;
@@ -5401,12 +5410,15 @@ static bool prog_inline_warm_ready(const Prog *p, uint32_t fs_tf, uint32_t *out_
 
 static pthread_once_t trans_env_once = PTHREAD_ONCE_INIT;
 static uint32_t trans_env_tf;
+static bool trans_early_zs_alpha;
 #ifdef __ANDROID__
 static bool trans_qcom_local;
 static unsigned trans_gmiss_stages = ~0u;
 #endif
 static void init_trans_env(void) {
     uint32_t tf = 0;
+    const char *ez = getenv("LARECOMP_EARLY_ZS_ALPHA");
+    trans_early_zs_alpha = ez && atoi(ez) != 0;
     if (getenv("LARECOMP_NO_VS_SNAP") != NULL) tf |= MW_TF_NO_VS_SNAP;
     if (getenv("LARECOMP_FS_SNAP") != NULL) tf |= MW_TF_FS_SNAP;
     if (getenv("LARECOMP_NO_GATHER_SNAP") != NULL) tf |= MW_TF_NO_GATHER_SNAP;
@@ -5463,6 +5475,11 @@ static bool finite_position_on(void) {
     return on != 0;
 }
 
+static inline bool early_zs_alpha_on(void) {
+    pthread_once(&trans_env_once, init_trans_env);
+    return trans_early_zs_alpha;
+}
+
 static uint32_t current_trans_flags(int stage) {
     pthread_once(&trans_env_once, init_trans_env);
     uint32_t tf = trans_env_tf;
@@ -5478,12 +5495,6 @@ static uint32_t current_trans_flags(int stage) {
     if (cbwin_wanted()) tf |= MW_TF_CB_WINDOW;
     if (cb1_opaque_on()) tf |= MW_TF_CB1_OPAQUE;
     if (finite_position_on()) tf |= MW_TF_FINITE_POS;
-    static int s_early_zs_alpha = -1;
-    if (s_early_zs_alpha < 0) {
-        const char *e = getenv("LARECOMP_EARLY_ZS_ALPHA");
-        s_early_zs_alpha = e && atoi(e) != 0;
-    }
-    if (stage == STAGE_FRAGMENT && s_early_zs_alpha) tf |= MW_TF_EARLY_ZS_ALPHA;
     uint32_t api = g_vk.api ? g_vk.api : VK_API_VERSION_1_3;
     if (api < VK_API_VERSION_1_2) tf |= MW_TF_API_11;
     else if (api < VK_API_VERSION_1_3) tf |= MW_TF_API_12;
@@ -5491,14 +5502,8 @@ static uint32_t current_trans_flags(int stage) {
 #else
     if (cb1_opaque_on()) tf |= MW_TF_CB1_OPAQUE;
     if (finite_position_on()) tf |= MW_TF_FINITE_POS;
-    static int s_early_zs_alpha = -1;
-    if (s_early_zs_alpha < 0) {
-        const char *e = getenv("LARECOMP_EARLY_ZS_ALPHA");
-        s_early_zs_alpha = e && atoi(e) != 0;
-    }
-    if (stage == STAGE_FRAGMENT && s_early_zs_alpha) tf |= MW_TF_EARLY_ZS_ALPHA;
-    (void)stage;
 #endif
+    if (stage == STAGE_FRAGMENT && trans_early_zs_alpha) tf |= MW_TF_EARLY_ZS_ALPHA;
     return tf;
 }
 
@@ -5977,9 +5982,7 @@ static Prog *get_program_fetch(Prog *base, const uint8_t slot[4], const uint8_t 
     for (int i = 0; i < 2; i++) { uint64_t a = base->code[i]; for (int k = 0; k < 8; k++) { h ^= (a >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; } }
     h = hash_words(h, &base->vkey, sizeof base->vkey);
     for (int i = 0; i < 8; i++) { h ^= base->fkey.rt_kind[i]; h *= 0x100000001B3ull; }
-#ifdef __ANDROID__
     if (base->fkey.no_ds_write) { h ^= 0xE1; h *= 0x100000001B3ull; }
-#endif
     h = (h ^ 0x1F3D5B79A4C6E8F1ull) * 0x100000001B3ull;  // (a variant's)
     for (int i = 0; i < n; i++) h = (h ^ ((uint64_t)slot[i] | (uint64_t)att[i] << 8 | (uint64_t)(i + 1) << 16)) * 0x100000001B3ull;
     if (!h) h = 1;
@@ -9520,6 +9523,7 @@ static void gcopy_retire(uint64_t done) {
                     gcopy_back_changed((uint8_t *)(uintptr_t)gc_back[i].addr, gc_back[i].src, gc_back[i].pre, gc_back[i].len);
                     free(gc_back[i].pre);
                 } else memcpy((void *)(uintptr_t)gc_back[i].addr, gc_back[i].src, gc_back[i].len);
+                vc_crc_invalidate_guest_addr(gc_back[i].addr, gc_back[i].len);
                 continue;
             }
             // (the arena: 256 bytes at a time, what the GPU changed since the last upload - the shadow - and the CPU
@@ -9528,6 +9532,7 @@ static void gcopy_retire(uint64_t done) {
             uint8_t *g = (uint8_t *)(uintptr_t)gc_back[i].addr, *sh = gc_back[i].shadow;
             const uint8_t *src = gc_back[i].src;
             ga_invalidate(src, gc_back[i].len);
+            bool any_wb = false;
             for (uint64_t b = 0; b < gc_back[i].len; b += 256) {
                 if (resident_lookup_cache_on() && !(b & 4095) && gc_back[i].len - b >= 4096) {
                     int kk = 0;
@@ -9547,7 +9552,9 @@ static void gcopy_retire(uint64_t done) {
                 if (!memcmp(now, sh + b, n) || memcmp(g + b, sh + b, n)) continue;  // (GPU unchanged / CPU wrote)
                 ga_back_block(g + b, now, sh + b, n);
                 memcpy(sh + b, now, n);
+                any_wb = true;
             }
+            if (any_wb) vc_crc_invalidate_guest_addr(gc_back[i].addr, gc_back[i].len);
         } else gc_back[k++] = gc_back[i];
     }
     gc_nback = k;
@@ -10707,9 +10714,9 @@ static bool vc_crc_filter_enabled(void) {
             if (!vc_crc_init(&g_vc_crc, HEAP_MAX)) {
                 vc_crc_on = 0;
             } else {
-                LOG("[vk] vc crc32c sub-page filter: on (%llu pages, %.2f MiB, hw=%d)\n",
+                LOG("[vk] vc crc32c sub-page filter: on (%llu pages, %.2f MiB, hw=%d, 64b)\n",
                     (unsigned long long)g_vc_crc.npages,
-                    (double)(g_vc_crc.npages * 4ull + ((g_vc_crc.npages + 7ull) >> 3)) / (1024.0 * 1024.0),
+                    (double)(g_vc_crc.npages * 8ull + ((g_vc_crc.npages + 7ull) >> 3)) / (1024.0 * 1024.0),
                     VC_CRC32C_HW);
             }
         }
@@ -10931,6 +10938,7 @@ void vc_flush(void) {
     static uint64_t pages[4096];
     uint64_t t0 = SDL_GetTicksNS();
     bool use_crc = vc_crc_filter_enabled();
+    bool any_bumped = false;
     for (int i = 0; i < vc_npend;) {
         uint64_t lo = vc_tab[vc_pend[i]].lo, hi = vc_tab[vc_pend[i]].hi;
         int j = i + 1;
@@ -10942,16 +10950,33 @@ void vc_flush(void) {
         if (n < 0 || n >= 4096) {
             for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;  // (all)
             if (use_crc) vc_crc_invalidate_range(&g_vc_crc, lo / VC_PAGE, hi / VC_PAGE);
+            any_bumped = true;
         } else {
             for (int k = 0; k < n; k++) {
-                uint64_t p = (pages[k] - HEAP_BASE) / VC_PAGE;
-                if (!use_crc || vc_crc_should_bump_gen(&g_vc_crc, p, (const void *)(uintptr_t)(HEAP_BASE + p * VC_PAGE)))
+                uint64_t off_b = pages[k] - HEAP_BASE;
+                uint64_t p = off_b / VC_PAGE;
+                bool in_vc = false;
+                if (use_crc) {
+                    for (int m = i; m < j; m++) {
+                        const VcEnt *em = &vc_tab[vc_pend[m]];
+                        if (off_b < em->lo) break;
+                        if (off_b < em->hi) { in_vc = true; break; }
+                    }
+                }
+                if (!use_crc || !in_vc) {
                     vc_page_gen[p] = g;
+                    if (use_crc) vc_crc_invalidate_page(&g_vc_crc, p);
+                    any_bumped = true;
+                } else if (vc_crc_should_bump_gen(&g_vc_crc, p, (const void *)(uintptr_t)(HEAP_BASE + p * VC_PAGE))) {
+                    vc_page_gen[p] = g;
+                    any_bumped = true;
+                }
             }
         }
         if (n > 0) prof_vc_scan_pages += (uint64_t)n;
         i = j;
     }
+    if (any_bumped) vc_last_dirty_gen = g;
     prof_vc_scan_ns += SDL_GetTicksNS() - t0;
     VkCommandBuffer cb = vk_upload_cmd();
     for (int i = 0; i < vc_npend; i++) {
@@ -11111,7 +11136,7 @@ void vk_exec_reset(void) {
     vc_free_dead(true);
     vc_bytes = 0;
     if (vc_page_gpu) memset(vc_page_gpu, 0, HEAP_MAX / VC_PAGE);
-    if (vc_crc_on > 0) vc_crc_invalidate_all(&g_vc_crc);
+    if (vc_crc_on > 0) { vc_crc_invalidate_all(&g_vc_crc); g_vc_crc.skips = g_vc_crc.dirty = 0; }
     vc_epoch++;
     dchain = false;
     dchain_after = false;
@@ -12642,7 +12667,7 @@ static uint32_t keep_lookahead_dispatch(void) {
             for (int i = 0; i < la_nattrib; i++) vk_l.attr_kind[i] = (uint8_t)attr_kind(la_attrib[i] & 0xFF);
             for (uint32_t i = 0; i < la_ncolor && i < 8; i++)
                 if (la_has_c[i]) fk_l.rt_kind[i] = (uint8_t)rt_kind_key(la_rt_fmt[i]);
-            if (miss_log)
+            if (miss_log || early_zs_alpha_on())
                 fk_l.no_ds_write = !la_rt.depth || !((la_ds[0] && la_ds[1]) || (la_ds[3] && ((la_smask[0] | la_smask[1]) & 0xFF)));
 
             uint64_t ph = prog_cache_key_hash(la_prog->stages[0].code_addr, la_prog->stages[1].code_addr, &vk_l, &fk_l);
@@ -13069,7 +13094,10 @@ static void draw_(CmdRec *r, bool indexed) {
     for (int i = 0; i < st.nattrib; i++) vkey.attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
     for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) fkey.rt_kind[i] = (uint8_t)rt_kind_key(rt_format(i));
 #ifdef __ANDROID__
-    if (gmem_miss_log_on())  // (copy mode: early depth tests for the shaders that log misses - ShaderKey)
+    if (gmem_miss_log_on() || early_zs_alpha_on())  // (copy mode / opt-in Early-ZS: early depth tests - ShaderKey)
+        fkey.no_ds_write = !st.rt.depth || !((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)));
+#else
+    if (early_zs_alpha_on())
         fkey.no_ds_write = !st.rt.depth || !((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)));
 #endif
     bool keep = false;  // (a target built once and kept: wait for the shader and pipeline - wait_built_job)
@@ -14903,8 +14931,8 @@ static VkDescriptorSetLayout present_set_layout;
 
 // fs: present.frag, present_a.frag (the texture's own alpha: debug pass dumps) or present_bicubic.frag (Scaling filter)
 static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
-    static struct { VkFormat f; const char *fs; VkPipeline p; } cache[8];
-    for (int i = 0; i < 8; i++) if (cache[i].p && cache[i].f == fmt && !strcmp(cache[i].fs, fs)) return cache[i].p;
+    static struct { VkFormat f; const char *fs; VkPipeline p; } cache[32];
+    for (int i = 0; i < 32; i++) if (cache[i].p && cache[i].f == fmt && !strcmp(cache[i].fs, fs)) return cache[i].p;
     if (!present_layout) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
@@ -14949,7 +14977,9 @@ static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
         LOG("[vk] present pipeline failed\n");
         return VK_NULL_HANDLE;
     }
-    for (int i = 0; i < 8; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].fs = fs; cache[i].p = p; break; }
+    int stored = 0;
+    for (int i = 0; i < 32; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].fs = fs; cache[i].p = p; stored = 1; break; }
+    if (!stored) LOG("[vk] present_pipeline_fs cache full (fmt=%d fs=%s)\n", (int)fmt, fs);
     return p;
 }
 
@@ -14978,9 +15008,9 @@ static bool vk_format_is_srgb(VkFormat f) {
 }
 
 static VkPipeline post_pipeline(const char *fs, VkFormat fmt, uint32_t write_mask) {
-    static struct { const char *fs; VkFormat f; uint32_t wm; VkPipeline p; } cache[32];
+    static struct { const char *fs; VkFormat f; uint32_t wm; VkPipeline p; } cache[96];
     uint32_t wm = write_mask & 0xFu;
-    for (int i = 0; i < 32; i++) if (cache[i].p && cache[i].fs == fs && cache[i].f == fmt && cache[i].wm == wm) return cache[i].p;
+    for (int i = 0; i < 96; i++) if (cache[i].p && !strcmp(cache[i].fs, fs) && cache[i].f == fmt && cache[i].wm == wm) return cache[i].p;
     if (!post_layout) {
         VkDescriptorSetLayoutBinding b[3];
         for (uint32_t i = 0; i < 3; i++)
@@ -15027,7 +15057,9 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt, uint32_t write_mas
         LOG("[vk] post pipeline failed\n");
         return VK_NULL_HANDLE;
     }
-    for (int i = 0; i < 32; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].wm = wm; cache[i].p = p; break; }
+    int stored = 0;
+    for (int i = 0; i < 96; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].wm = wm; cache[i].p = p; stored = 1; break; }
+    if (!stored) LOG("[vk] post_pipeline cache full (fs=%s fmt=%d wm=%u)\n", fs, (int)fmt, wm);
     return p;
 }
 
@@ -15192,8 +15224,12 @@ static bool vk_post_fp16_on(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v == -2) {
         const char *e = getenv("LARECOMP_POST_FP16");
+#ifdef __ANDROID__
         extern bool vk_gpu_is_mali_g1_ultra(void);
         bool def_on = vk_gpu_is_mali_g1_ultra() && g_vk.shader_float16;
+#else
+        bool def_on = false;
+#endif
         v = (e && *e) ? ((atoi(e) != 0 && g_vk.shader_float16) ? 1 : 0) : (def_on ? 1 : 0);
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
@@ -15264,7 +15300,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     if (color) {  // Video > Color: the last pass, at the size of the image it gets (b's, or the upscaled ow x oh)
         uint32_t cw = fsr ? ow : b->width, ch = fsr ? oh : b->height;
         TexBackend *o = post_image(7, cw, ch, post_fmt);
-        bool lin_hdr = b->hdr_fp16_rt && g_vk.hdr_active && (!b->promoted_linear_rt || b->linear_srgb);
+        bool lin_hdr = b->hdr_fp16_rt && (g_vk.hdr_active || g_vk.wcg_sdr_active) && (!b->promoted_linear_rt || b->linear_srgb);
         float pc[8] = {g_settings.color_saturation, g_settings.color_contrast, 1.0f / g_settings.color_brightness,
                        lin_hdr ? 1.0f : 0.0f};
         VkImageView ci_[3] = {v};
@@ -15524,7 +15560,8 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
         if (do_edge_aa) {
             float iw = (float)b->width, ih = (float)b->height;
             float pq_scale = (b->hdr_fp16_rt && g_vk.hdr_active)
-                           ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f) : 0.0f;
+                           ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f)
+                           : (b->hdr_fp16_rt && g_vk.wcg_sdr_active ? -1.0f : 0.0f);
             float pea[8] = {1.0f / iw, 1.0f / ih, iw, ih, pq_scale, 0.0f, 0.0f, 0.0f};
             bool direct_edge = !need_upscale && replace_fxaa && rt_b->width == b->width && rt_b->height == b->height &&
                                (rt_b->format == b->format || rt_b->hdr_fp16_rt);

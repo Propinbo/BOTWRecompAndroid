@@ -67,6 +67,13 @@ int main(void) {
         CHECK(vk_prerot_src_pixel_index(1, w, h, 0, 1) == 7, "ROTATE_270 readback (0,1)");
     }
 
+    // NaN / invalid extent scissor guards
+    {
+        int32_t ox, oy; uint32_t sw, sh;
+        CHECK(!vk_prerot_scissor(2, 2772, 1272, 0.0f / 0.0f, 0.0f, 100.0f, 100.0f, &ox, &oy, &sw, &sh), "NaN scissor rejected");
+        CHECK(!vk_prerot_scissor(1, 0, 1272, 0.0f, 0.0f, 100.0f, 100.0f, &ox, &oy, &sw, &sh), "zero-width scissor rejected");
+    }
+
     if (fails) {
         fprintf(stderr, "test_prerot_math: %d FAIL(s)\n", fails);
         return 1;

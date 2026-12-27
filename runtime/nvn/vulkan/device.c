@@ -1637,6 +1637,9 @@ static void swapchain_surface_lost(VkSwapchainKHR old) {
 
 static int s_sc_built_want_mode = -1;
 static int s_sc_built_want_gamut = -1;
+#ifdef __ANDROID__
+static VkSurfaceTransformFlagBitsKHR s_sc_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#endif
 
 #ifdef __ANDROID__
 static float vk_hdr_desired_headroom(float pw) {
@@ -1839,6 +1842,9 @@ static void create_swapchain(void) {
                                                         g_vk.ext_swapchain_colorspace, panel_hdr, &sf);
     s_sc_built_want_mode = want_hdr_mode;
     s_sc_built_want_gamut = want_gamut;
+#ifdef __ANDROID__
+    s_sc_transform = transform;
+#endif
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;  // (asked for: the driver may make more, up to VK_MAX_SWAP_IMAGES)
@@ -2229,7 +2235,7 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     {
         int want_hdr_mode = settings_eff_hdr_mode();
         int want_gamut = settings_eff_color_gamut();
-        bool gamut_sc_changed = (want_hdr_mode == HDR_OFF && s_sc_built_want_gamut >= 0 &&
+        bool gamut_sc_changed = (!g_vk.hdr_active && s_sc_built_want_gamut >= 0 &&
                                  ((want_gamut != 0) != (s_sc_built_want_gamut != 0)));
         if (g_vk.swapchain && ((s_sc_built_want_mode >= 0 && want_hdr_mode != s_sc_built_want_mode) || gamut_sc_changed)) {
             recreate_swapchain();
@@ -2363,6 +2369,10 @@ void vk_frame_resume(void) {
 }
 
 VkExtent2D vk_frame_extent(void) { return g_vk.sc_extent; }
+void vk_frame_size(uint32_t *w, uint32_t *h) {
+    if (w) *w = g_vk.sc_extent.width;
+    if (h) *h = g_vk.sc_extent.height;
+}
 void *vk_frame_cmd(void) { return (void *)vk_cmd(); }
 
 static float fp16_to_f32(uint16_t h) {
@@ -2726,8 +2736,15 @@ void vk_frame_end(const char *shot_path) {
         }
         uint64_t vp = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
         if (display_timing) poll_past_presents(vp);
-        extern double vk_frame_gpu_ms(void);
-        mali_pacer_note_gpu_ms(&g_mali_pacer, vk_frame_gpu_ms());
+        static int s_pacer_gpu_hyst = -1;
+        if (s_pacer_gpu_hyst < 0) {
+            const char *e = getenv("LARECOMP_MALI_PACER_GPU_HYST");
+            s_pacer_gpu_hyst = (e && *e) ? (atoi(e) != 0) : (vk_gpu_is_mali_g1_ultra() ? 1 : 0);
+        }
+        if (s_pacer_gpu_hyst) {
+            extern double vk_frame_gpu_ms(void);
+            mali_pacer_note_gpu_ms(&g_mali_pacer, vk_frame_gpu_ms());
+        }
         uint64_t desired = mali_pacer_next_present_ex(&g_mali_pacer, plat_now_ns(), vp, framepace_target(),
                                                       display_timing, when.presentID, framepace_wants_120hz());
         uint64_t step_ns = g_mali_pacer.vsync_period_ns && g_mali_pacer.last_divisor
@@ -2776,8 +2793,18 @@ void vk_frame_end(const char *shot_path) {
         bench_present_queue_stages(when.presentID, present_asked, s);
     if (display_timing && r >= 0) vsync_update(queued);
     if (trace_start) vk_timing_trace_wait(VK_TIMING_PRESENT, SDL_GetTicksNS() - trace_start);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();  // (SUBOPTIMAL: every frame of an unrotated swapchain)
-    else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost = true;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();
+    else if (r == VK_SUBOPTIMAL_KHR && prerot) {
+        // Live 180-degree landscape flip (ROTATE_90 <-> ROTATE_270) keeps logical WxH unchanged and reports
+        // SUBOPTIMAL; recreate when currentTransform actually changes so HWC direct scanout stays engaged.
+        static uint32_t s_subopt_check;
+        if ((++s_subopt_check & 15u) == 1u) {
+            VkSurfaceCapabilitiesKHR cur_caps;
+            if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &cur_caps) == VK_SUCCESS &&
+                cur_caps.currentTransform != s_sc_transform)
+                recreate_swapchain();
+        }
+    } else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost = true;
 #else
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
 #endif

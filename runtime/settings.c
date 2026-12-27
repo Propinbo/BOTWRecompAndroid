@@ -378,10 +378,11 @@ void settings_load(void) {
         else if (!strcmp(key, "color_saturation")) g_settings.color_saturation = (float)atof(val);
         else if (!strcmp(key, "color_contrast")) g_settings.color_contrast = (float)atof(val);
         else if (!strcmp(key, "color_brightness")) g_settings.color_brightness = (float)atof(val);
-        else if (!strcmp(key, "color_gamut"))
-            g_settings.color_gamut = (!strcmp(val, "p3_natural") || !strcmp(val, "natural") || !strcmp(val, "1")) ? GAMUT_P3_NATURAL
-                                   : (!strcmp(val, "p3_vivid") || !strcmp(val, "vivid") || !strcmp(val, "2")) ? GAMUT_P3_VIVID
-                                   : GAMUT_REC709;
+        else if (!strcmp(key, "color_gamut")) {
+            extern int settings_parse_gamut_str(const char *v);
+            int g = settings_parse_gamut_str(val);
+            g_settings.color_gamut = g >= 0 ? g : GAMUT_REC709;
+        }
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
         else if (!strcmp(key, "music_volume")) g_settings.music_volume = atoi(val);
         else if (!strcmp(key, "effects_volume")) g_settings.effects_volume = atoi(val);
@@ -802,7 +803,7 @@ static int normalize_aniso(int n) {
     return ANISO_16X;
 }
 
-static int parse_gamut_env(const char *v) {
+int settings_parse_gamut_str(const char *v) {
     if (!v || !*v) return -1;
     if (!strcmp(v, "0") || ascii_ieq(v, "off") || ascii_ieq(v, "rec709") || ascii_ieq(v, "srgb")) return GAMUT_REC709;
     if (!strcmp(v, "1") || ascii_ieq(v, "p3") || ascii_ieq(v, "natural") || ascii_ieq(v, "p3_natural")) return GAMUT_P3_NATURAL;
@@ -816,7 +817,7 @@ int settings_eff_color_gamut(void) {
     static _Atomic int c = -2;
     env = atomic_load_explicit(&c, memory_order_relaxed);
     if (env == -2) {
-        env = parse_gamut_env(getenv("LARECOMP_COLOR_GAMUT"));
+        env = settings_parse_gamut_str(getenv("LARECOMP_COLOR_GAMUT"));
         atomic_store_explicit(&c, env, memory_order_relaxed);
     }
 #else

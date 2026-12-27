@@ -40,9 +40,9 @@ typedef struct {
 } MaliFramePacer;
 
 static inline void mali_pacer_note_gpu_ms(MaliFramePacer *p, double gpu_ms) {
-    if (!p || gpu_ms <= 0.5 || gpu_ms > 60.0) return;
+    if (!p || !(gpu_ms > 0.5 && gpu_ms <= 60.0)) return;
     float g = (float)gpu_ms;
-    if (p->last_gpu_ms <= 0.0f) p->last_gpu_ms = g;
+    if (!(p->last_gpu_ms > 0.0f)) p->last_gpu_ms = g;
     else if (g > p->last_gpu_ms) p->last_gpu_ms += (g - p->last_gpu_ms) * 0.50f;
     else p->last_gpu_ms += (g - p->last_gpu_ms) * 0.05f;
 }
@@ -71,6 +71,7 @@ static inline void mali_pacer_recenter(MaliFramePacer *p) {
     if (!p) return;
     mali_pacer_flush_ring(p);
     p->next_vsync_ns = 0;
+    p->last_gpu_ms = 0.0f;
 }
 
 static inline void mali_pacer_reset(MaliFramePacer *p) {
@@ -245,14 +246,17 @@ static inline uint64_t mali_pacer_next_present_ex(MaliFramePacer *p, uint64_t no
     uint64_t step_ns = (uint64_t)div * P;
     if (p->last_now_ns > 0 && (now_ns < p->last_now_ns || now_ns - p->last_now_ns > 100000000ull)) {
         mali_pacer_flush_ring(p);
-        if (now_ns < p->last_now_ns || (p->next_vsync_ns && now_ns > p->next_vsync_ns + 4ull * step_ns))
+        if (now_ns < p->last_now_ns || (p->next_vsync_ns && now_ns > p->next_vsync_ns + 4ull * step_ns)) {
             p->next_vsync_ns = 0;
+            p->last_gpu_ms = 0.0f;
+        }
     }
     p->last_now_ns = now_ns;
     if (p->phase_shift_cooldown > 0) p->phase_shift_cooldown--;
 
     uint64_t min_vsync = now_ns + P / 2;
-    bool gpu_bound = (div >= 3u && p->last_gpu_ms >= 20.5f);
+    float budget_ms = (float)step_ns / 1e6f;
+    bool gpu_bound = (div >= 3u && p->last_gpu_ms >= 0.82f * budget_ms);
     if (!p->next_vsync_ns) {
         uint64_t anchor = 0;
         if (p->last_actual_ns > 0 && p->last_actual_ns <= min_vsync) {

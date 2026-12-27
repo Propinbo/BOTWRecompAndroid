@@ -1879,21 +1879,24 @@ static pthread_mutex_t adpf_lock = PTHREAD_MUTEX_INITIALIZER;
 // Optional Proxy-TID ADPF (LARECOMP_ADPF_PROXY=0|1|2, default 0 until A/B locked on ColorOS 17 / MT6993):
 // 1 = single cpu4-6 proxy TID so PowerHAL boosts GPU+big cluster without resetting unregistered vk-render's Cpus_allowed;
 // 2 = dual-cluster proxy ([cpu4-6 proxy, cpu7 self-repinning heartbeat]) boosting both C1-Premium and C1-Ultra DVFS domains.
-static int s_adpf_proxy_mode = -1;
+static _Atomic int s_adpf_proxy_mode = -1;
 static pthread_once_t s_adpf_proxy_once = PTHREAD_ONCE_INIT;
 static _Atomic int32_t s_adpf_proxy_mid_tid;
 static _Atomic int32_t s_adpf_proxy_prime_tid;
 static pthread_mutex_t s_adpf_proxy_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_adpf_proxy_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t s_adpf_proxy_pulse;
+static uint64_t s_adpf_proxy_last_kick_ns;
 
 static int adpf_proxy_mode(void) {
-    if (s_adpf_proxy_mode < 0) {
+    int m = atomic_load_explicit(&s_adpf_proxy_mode, memory_order_acquire);
+    if (m < 0) {
         const char *e = getenv("LARECOMP_ADPF_PROXY");
         int v = e ? atoi(e) : 0;
-        s_adpf_proxy_mode = (v == 1 || v == 2) ? v : 0;
+        m = (v == 1 || v == 2) ? v : 0;
+        atomic_store_explicit(&s_adpf_proxy_mode, m, memory_order_release);
     }
-    return s_adpf_proxy_mode;
+    return m;
 }
 
 static void *adpf_proxy_thread_fn(void *arg) {
@@ -1918,27 +1921,37 @@ static void *adpf_proxy_thread_fn(void *arg) {
         // so MediaTek PowerHAL tracks this proxy TID on the intended DVFS domain without stealing real CPU time.
         if (want_mask) apply_cpu_mask(0, want_mask);
         uint64_t t0 = plat_now_ns();
-        while (plat_now_ns() - t0 < 2000ull) { __asm__ volatile("yield" ::: "memory"); }
+        while (plat_now_ns() - t0 < 2000ull) {
+#if defined(__aarch64__) || defined(__arm__)
+            __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+            __asm__ volatile("pause" ::: "memory");
+#else
+            __asm__ volatile("" ::: "memory");
+#endif
+        }
     }
     return NULL;
 }
 
+// Invoked OUTSIDE adpf_lock so thread startup never stalls plat_render_work().
 static void adpf_proxy_spawn_once(void) {
     pthread_once(&g_topo_once, plat_cpu_topo_init);
     int pm = adpf_proxy_mode();
     if (pm <= 0) return;
-    pthread_t th1;
-    if (pthread_create(&th1, NULL, adpf_proxy_thread_fn, (void *)(intptr_t)0) == 0) pthread_detach(th1);
+    pthread_t th1, th2;
+    bool th1_ok = (pthread_create(&th1, NULL, adpf_proxy_thread_fn, (void *)(intptr_t)0) == 0);
+    if (th1_ok) pthread_detach(th1);
+    bool th2_ok = false;
     if (pm == 2 && g_cpu_topo.valid && g_cpu_topo.prime_mask) {
-        pthread_t th2;
-        if (pthread_create(&th2, NULL, adpf_proxy_thread_fn, (void *)(intptr_t)1) == 0) pthread_detach(th2);
+        th2_ok = (pthread_create(&th2, NULL, adpf_proxy_thread_fn, (void *)(intptr_t)1) == 0);
+        if (th2_ok) pthread_detach(th2);
     }
-    // Brief bounded spin so TIDs are ready before first session create
     uint64_t dl = plat_now_ns() + 20000000ull;
-    while (plat_now_ns() < dl) {
-        if (atomic_load_explicit(&s_adpf_proxy_mid_tid, memory_order_acquire) > 0 &&
-            (pm < 2 || !g_cpu_topo.prime_mask || atomic_load_explicit(&s_adpf_proxy_prime_tid, memory_order_acquire) > 0))
-            break;
+    while ((th1_ok || th2_ok) && plat_now_ns() < dl) {
+        bool mid_ready = !th1_ok || atomic_load_explicit(&s_adpf_proxy_mid_tid, memory_order_acquire) > 0;
+        bool pri_ready = !th2_ok || atomic_load_explicit(&s_adpf_proxy_prime_tid, memory_order_acquire) > 0;
+        if (mid_ready && pri_ready) break;
         struct timespec ts = {0, 200000};
         nanosleep(&ts, NULL);
     }
@@ -1949,10 +1962,9 @@ static void adpf_proxy_spawn_once(void) {
 
 static void adpf_proxy_kick_periodic(void) {
     if (adpf_proxy_mode() <= 0) return;
-    static uint64_t s_last_kick_ns;
     uint64_t now = plat_now_ns();
-    if (now - s_last_kick_ns < 50000000ull) return;  // 20 Hz heartbeat (~2 us on proxy thread)
-    s_last_kick_ns = now;
+    if (s_adpf_proxy_last_kick_ns && now - s_adpf_proxy_last_kick_ns < 50000000ull) return;
+    s_adpf_proxy_last_kick_ns = now;
     pthread_mutex_lock(&s_adpf_proxy_mu);
     s_adpf_proxy_pulse++;
     pthread_cond_broadcast(&s_adpf_proxy_cv);
@@ -1962,7 +1974,6 @@ static void adpf_proxy_kick_periodic(void) {
 static int adpf_collect_tids(int32_t out[5]) {
     int pm = adpf_proxy_mode();
     if (pm > 0) {
-        pthread_once(&s_adpf_proxy_once, adpf_proxy_spawn_once);
         int n = 0;
         int32_t mid = atomic_load_explicit(&s_adpf_proxy_mid_tid, memory_order_acquire);
         int32_t pri = atomic_load_explicit(&s_adpf_proxy_prime_tid, memory_order_acquire);
@@ -2144,8 +2155,12 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             }
         }
         // --- Single session mode (presenting + render + up to 3 hot guest threads in session[0]) ---
+        static int32_t s_applied_tids[5];
         int32_t tids[5];
         int ntids = adpf_collect_tids(tids);
+        bool tids_changed = (s_session_threads != ntids) ||
+                            (ntids > 0 && memcmp(s_applied_tids, tids, (size_t)ntids * sizeof(int32_t)) != 0) ||
+                            (adpf_proxy_mode() == 0 && s_applied_guest_gen != s_guest_gen);
         if (!session[0]) {
             if (create_fails >= 3 || plat_now_ns() < create_retry_ns) return;
             if (slot == 0 && !(mode != 0 && g_cpu_topo.valid)) pin_to_fastest_cores();
@@ -2153,7 +2168,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                 session[0] = create(m, tids, (size_t)ntids, (int64_t)target_ns);
                 if (session[0]) {
                     s_session_threads = ntids;
+                    memcpy(s_applied_tids, tids, (size_t)ntids * sizeof(int32_t));
                     s_applied_guest_gen = s_guest_gen;
+                    s_adpf_proxy_last_kick_ns = 0;
                     target[0] = target_ns;
                     state[0] = 1;
                     create_fails = 0;
@@ -2170,14 +2187,16 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                         ++create_fails >= 3 ? ": not asked for again" : ": again in 10 s");
                 }
             }
-        } else if (ntids > 0 && (s_session_threads != ntids || s_applied_guest_gen != s_guest_gen)) {
+        } else if (ntids > 0 && tids_changed) {
             int ok = 0;
             if (set_threads) {
                 int r = set_threads(session[0], tids, (size_t)ntids);
                 if (r == 0) {
                     ok = 1;
                     s_session_threads = ntids;
+                    memcpy(s_applied_tids, tids, (size_t)ntids * sizeof(int32_t));
                     s_applied_guest_gen = s_guest_gen;
+                    s_adpf_proxy_last_kick_ns = 0;
                     LOG("[android] performance hint session updated: %d threads (guests=%d)\n", ntids, s_guest_ntids);
                     if (mode != 0 && g_cpu_topo.valid) {
                         plat_thread_pin_role(0, PLAT_CPU_ROLE_PRESENT);
@@ -2191,7 +2210,7 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (!ok) {
                 if (close_session) close_session(session[0]);
                 session[0] = create(m, tids, (size_t)ntids, (int64_t)target_ns);
-                if (!session[0] && s_guest_ntids > 0) {
+                if (!session[0] && s_guest_ntids > 0 && adpf_proxy_mode() == 0) {
                     s_guest_ntids = 0;
                     memset(s_guest_tids, 0, sizeof s_guest_tids);
                     ntids = adpf_collect_tids(tids);
@@ -2199,7 +2218,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                 }
                 if (session[0]) {
                     s_session_threads = ntids;
+                    memcpy(s_applied_tids, tids, (size_t)ntids * sizeof(int32_t));
                     s_applied_guest_gen = s_guest_gen;
+                    s_adpf_proxy_last_kick_ns = 0;
                     s_recreated++;
                     LOG("[android] performance hint session recreated with %d threads (guests=%d): on\n",
                         ntids, s_guest_ntids);
@@ -2292,6 +2313,8 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
 }
 
 static void adpf_work(int slot, uint64_t work_ns, uint64_t target_ns, uint64_t gpu_ns, uint64_t game_ns) {
+    if (slot == 0 && adpf_proxy_mode() > 0)
+        pthread_once(&s_adpf_proxy_once, adpf_proxy_spawn_once);
     pthread_mutex_lock(&adpf_lock);
     adpf_work_locked(slot, work_ns, target_ns, gpu_ns, game_ns);
     pthread_mutex_unlock(&adpf_lock);

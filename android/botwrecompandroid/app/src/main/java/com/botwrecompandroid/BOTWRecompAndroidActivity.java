@@ -782,13 +782,16 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                     if (cur == null) return;
                     Display.Mode best = null;
                     float bestDiff = 2.0f;
-                    for (Display.Mode m : d.getSupportedModes()) {
-                        if (m.getPhysicalWidth() != cur.getPhysicalWidth() ||
-                            m.getPhysicalHeight() != cur.getPhysicalHeight()) continue;
-                        float diff = Math.abs(m.getRefreshRate() - targetHz);
-                        if (diff < bestDiff) { bestDiff = diff; best = m; }
+                    Display.Mode[] modes = d.getSupportedModes();
+                    if (modes != null) {
+                        for (Display.Mode m : modes) {
+                            if (m.getPhysicalWidth() != cur.getPhysicalWidth() ||
+                                m.getPhysicalHeight() != cur.getPhysicalHeight()) continue;
+                            float diff = Math.abs(m.getRefreshRate() - targetHz);
+                            if (diff < bestDiff) { bestDiff = diff; best = m; }
+                        }
                     }
-                    if (best != null) lp.preferredDisplayModeId = best.getModeId();
+                    lp.preferredDisplayModeId = best != null ? best.getModeId() : 0;
                     lp.preferredRefreshRate = targetHz;
                 }
                 w.setAttributes(lp);

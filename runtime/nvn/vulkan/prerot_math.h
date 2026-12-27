@@ -36,11 +36,12 @@ static inline void vk_prerot_rect_f(int rot_mode, float W, float H,
 static inline bool vk_prerot_scissor(int rot_mode, int32_t W, int32_t H,
                                      float x0, float y0, float x1, float y1,
                                      int32_t *ox, int32_t *oy, uint32_t *sw, uint32_t *sh) {
+    if (W <= 0 || H <= 0 || !(x1 > x0 && y1 > y0)) return false;
     if (x0 < 0.0f) x0 = 0.0f;
     if (y0 < 0.0f) y0 = 0.0f;
     if (x1 > (float)W) x1 = (float)W;
     if (y1 > (float)H) y1 = (float)H;
-    if (x1 <= x0 || y1 <= y0) return false;
+    if (!(x1 > x0 && y1 > y0)) return false;
 
     float px0, py0, px1, py1;
     int32_t phys_w, phys_h;
