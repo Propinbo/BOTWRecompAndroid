@@ -1460,6 +1460,7 @@ static int g_cpu_aff_mode;
 static bool g_cpu_aff_env_set;
 static atomic_int g_cpu_auto_mode;
 static atomic_bool g_x925_solo_fallen_back;
+static atomic_bool g_ui_mask_was_subset;
 
 static bool read_cpu_mask(pid_t tid, uint64_t *mask_out) {
     cpu_set_t set;
@@ -1483,6 +1484,26 @@ static bool apply_cpu_mask(pid_t tid, uint64_t mask) {
     return sched_setaffinity(tid, sizeof set, &set) == 0;
 }
 
+static bool topo_read_self_cpu_mask(void *ctx, uint64_t *out_mask) {
+    (void)ctx;
+    return read_cpu_mask(0, out_mask);
+}
+
+static bool topo_write_self_cpu_mask(void *ctx, uint64_t mask) {
+    (void)ctx;
+    return apply_cpu_mask(0, mask);
+}
+
+static uint64_t read_online_cpu_mask(void) {
+    FILE *f = fopen("/sys/devices/system/cpu/online", "re");
+    if (!f) return 0;
+    char buf[128] = "";
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return plat_cpu_topo_parse_cpulist(buf);
+}
+
 static void plat_cpu_topo_init(void) {
     // LARECOMP_CPU_AFFINITY=0..4: override automatic heterogeneous cluster/worker pinning (0=off, 1=cluster,
     // 2=split, 3=render+workers only, 4=opt-in X925 solo).
@@ -1496,15 +1517,22 @@ static void plat_cpu_topo_init(void) {
     const char *solo_e = getenv("LARECOMP_MALI_X925_SOLO");
     bool want_solo = (solo_e && atoi(solo_e) != 0);
 
-    cpu_set_t proc_set;
-    CPU_ZERO(&proc_set);
-    uint64_t allowed = 0;
-    if (sched_getaffinity(getpid(), sizeof proc_set, &proc_set) == 0) {
-        g_all_cores = proc_set;
-        g_all_cores_valid = true;
+    uint64_t ui_allowed = 0;
+    read_cpu_mask(getpid(), &ui_allowed);
+    uint64_t online_mask = read_online_cpu_mask();
+    uint64_t allowed = plat_cpu_topo_probe_effective_mask(
+        ui_allowed, online_mask, topo_read_self_cpu_mask, topo_write_self_cpu_mask, NULL);
+    if (allowed != 0) {
+        CPU_ZERO(&g_all_cores);
         for (int c = 0; c < 64 && c < CPU_SETSIZE; c++) {
-            if (CPU_ISSET(c, &proc_set)) allowed |= 1ull << c;
+            if (allowed & (1ull << c)) CPU_SET(c, &g_all_cores);
         }
+        g_all_cores_valid = true;
+    }
+    if (allowed != ui_allowed && allowed != 0) {
+        atomic_store_explicit(&g_ui_mask_was_subset, true, memory_order_release);
+        LOG("[android] cpu topology: expanded allowed mask 0x%llx -> 0x%llx (online=0x%llx; UI thread subset-pinned)\n",
+            (unsigned long long)ui_allowed, (unsigned long long)allowed, (unsigned long long)online_mask);
     }
 
     uint32_t cap[64] = {0};
@@ -1767,7 +1795,9 @@ void plat_thread_unpin(void) {
         uclamp_min_thread();
         return;
     }
-    if ((atomic_load_explicit(&g_pinned, memory_order_acquire) || mode != 0) && g_all_cores_valid)
+    if ((atomic_load_explicit(&g_pinned, memory_order_acquire) || mode != 0 ||
+         atomic_load_explicit(&g_ui_mask_was_subset, memory_order_acquire)) &&
+        g_all_cores_valid)
         sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);
     uclamp_min_thread();
 }

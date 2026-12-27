@@ -366,12 +366,49 @@ static void test_x925_solo_fallback_and_resume_recovery(void) {
     }
 }
 
+static void test_cpulist_and_coloros_subset_probe(void) {
+    assert(plat_cpu_topo_parse_cpulist("0-7\n") == 0xFFull);
+    assert(plat_cpu_topo_parse_cpulist("0-3,4-7") == 0xFFull);
+    assert(plat_cpu_topo_parse_cpulist("0,2-3,7") == ((1ull << 0) | (1ull << 2) | (1ull << 3) | (1ull << 7)));
+    assert(plat_cpu_topo_parse_cpulist("4-7") == 0xF0ull);
+    assert(plat_cpu_topo_parse_cpulist("") == 0);
+    assert(plat_cpu_topo_parse_cpulist(NULL) == 0);
+
+    // Case 1 (ColorOS 17 MT6993): Java UI thread subset-pinned to 0xF0 (cpu4-7), but cgroup allows 0xFF.
+    // Effective probe must expand to 0xFF, restore caller's prior mask, and classify MT6993 as valid=true mode 1.
+    MockSoloMaskCtx coloros = {.allowed_mask = 0xFFull, .cur_mask = 0xF0ull};
+    uint64_t eff = plat_cpu_topo_probe_effective_mask(0xF0ull, 0xFFull, mock_read_mask, mock_write_mask, &coloros);
+    assert(eff == 0xFFull);
+    assert(coloros.cur_mask == 0xF0ull);  // caller mask restored cleanly
+
+    const uint32_t cap_mt6993[8] = {460, 460, 477, 460, 871, 871, 871, 1024};
+    const long khz_mt6993[8] = {2700000, 2700000, 2700000, 2700000, 3500000, 3500000, 3500000, 4210000};
+    PlatCpuTopo t;
+    plat_cpu_topo_classify_cache(cap_mt6993, khz_mt6993, 1, 8, eff, &t);
+    assert(t.valid && t.allowed_mask == 0xFFull && t.little_mask == 0x0Full && t.big_mask == 0xF0ull);
+    assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_RENDER) == 0xF0ull);
+    assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_WORKER) == 0x0Full);
+
+    // Case 2 (Genuine cgroup cpuset restriction): cgroup itself allows only 0xF0 -> must remain 0xF0 and fail closed.
+    MockSoloMaskCtx cgroup_restricted = {.allowed_mask = 0xF0ull, .cur_mask = 0xF0ull};
+    uint64_t eff_r = plat_cpu_topo_probe_effective_mask(0xF0ull, 0xFFull, mock_read_mask, mock_write_mask, &cgroup_restricted);
+    assert(eff_r == 0xF0ull);
+    plat_cpu_topo_classify_cache(cap_mt6993, khz_mt6993, 1, 8, eff_r, &t);
+    assert(!t.valid);
+
+    // Case 3 (Already full mask 0xFF): zero unnecessary write_self calls.
+    MockSoloMaskCtx already_full = {.allowed_mask = 0xFFull, .cur_mask = 0xFFull};
+    assert(plat_cpu_topo_probe_effective_mask(0xFFull, 0xFFull, mock_read_mask, mock_write_mask, &already_full) == 0xFFull);
+    assert(already_full.write_calls == 0);
+}
+
 int main(void) {
     test_dimensity_9400_plus_capacity();
     test_dimensity_9500_mt6993_capacity();
     test_max_freq_fallback();
     test_sd8_gen3_and_invalid_topologies();
     test_x925_solo_fallback_and_resume_recovery();
+    test_cpulist_and_coloros_subset_probe();
 #ifdef __ANDROID__
     test_live_android_sysfs_and_child_isolation();
 #endif
