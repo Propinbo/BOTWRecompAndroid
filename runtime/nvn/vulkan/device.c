@@ -21,6 +21,7 @@
 #include "../../paths.h"
 #include "../../framepace.h"
 #include "../../platform/thread_name.h"
+#include "../../platform/pgo_hook.h"
 #include "mali_frame_pacer.h"
 #include "../../settings.h"
 #include "../../ui/menu.h"
@@ -1357,6 +1358,17 @@ bool vk_pipeline_cache_save_checked(size_t *out_written) {
         return false;
     }
     size_t limit = vk_backend_pipeline_cache_limit();
+#ifdef __ANDROID__
+    {
+        extern bool vk_low_ram(void) __attribute__((weak));
+        extern bool vk_low_ram_auto(long *total_mb) __attribute__((weak));
+        long total_mb = 0;
+        if (vk_low_ram_auto) vk_low_ram_auto(&total_mb);
+        limit = vk_backend_cache_save_limit(getenv("LARECOMP_PCACHE_MAX_MB"),
+                                            getenv("LARECOMP_PIPELINE_CACHE_MAX_MB"),
+                                            vk_low_ram ? vk_low_ram() : false, total_mb);
+    }
+#endif
     // Avoid a huge allocation under memory pressure or an uncapped cache blob.
     if (sz > limit) {
         static _Atomic bool told;
@@ -1367,15 +1379,21 @@ bool vk_pipeline_cache_save_checked(size_t *out_written) {
 #endif
         return false;
     }
-    void *data = malloc(sz);
+    // Leave headroom for pipelines compiled between the size query and the data copy so the driver does not
+    // return VK_INCOMPLETE and silently drop the save (aligned with upstream fix/pipeline-cache-limit 05b491f).
+    size_t headroom = sz >> 4;
+    if (headroom < 4u * 1024u * 1024u) headroom = 4u * 1024u * 1024u;
+    size_t alloc_sz = (sz <= limit - headroom) ? (sz + headroom) : limit;
+    void *data = malloc(alloc_sz);
     if (!data) {
-        LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", sz);
+        LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", alloc_sz);
 #ifndef _WIN32
         pthread_mutex_unlock(&s_save_lock);
 #endif
         return false;
     }
     bool saved_ok = false;
+    sz = alloc_sz;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS && sz > 0 && sz <= limit) {
         mkdir("cache", 0755);
         const char *dst = PCACHE_FILE;
@@ -3205,6 +3223,7 @@ static void quick_exit_handler(void) {
 #endif
     fflush(stdout);
     fflush(stderr);
+    pgo_hook_flush_on_exit();
 #if defined(_WIN32) || defined(__linux__)
     plat_terminate();
 #endif
@@ -3607,6 +3626,19 @@ bool vk_driver_is_mali(void) {
         atomic_store_explicit(&m, cur, memory_order_relaxed);
     }
     return cur >= 0 ? cur > 0 : g_vk.props.vendorID == 0x13B5;
+}
+
+// Explicit Mali-G1-Ultra (MT6993 / deviceID 0xe8800010) predicate so G1-Ultra r54p1+ driver guardrails never
+// alter validated Mali-G925 (r49p1) or Adreno/Turnip behavior.
+bool vk_gpu_is_mali_g1_ultra(void) {
+    static _Atomic int g1 = -1;
+    int cur = atomic_load_explicit(&g1, memory_order_relaxed);
+    if (cur < 0 && g_vk.phys) {
+        cur = (vk_driver_is_mali() &&
+               (g_vk.props.deviceID == 0xe8800010u || strstr(g_vk.props.deviceName, "Mali-G1") != NULL)) ? 1 : 0;
+        atomic_store_explicit(&g1, cur, memory_order_relaxed);
+    }
+    return cur > 0;
 }
 
 // Texture slots queued for the render thread (objects.c SlotReg): every device, low-RAM and Mali first, then the rest.

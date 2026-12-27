@@ -867,11 +867,15 @@ void benchmark_frame(double period, double busy, double game, double render, dou
         stop_run("out_of_memory", "cannot grow the measurement window");
 }
 
+#define PGO_HOOK_IMPLEMENTATION
+#include "../platform/pgo_hook.h"
+
 static void next_or_exit(void) {
     if (++cur_scene == cfg.nscenes) cur_scene = 0, cur_repeat++;
     if (cur_repeat < cfg.repeats) return;
     cur_scene = 0;
     write_report("done");
+    pgo_hook_flush_on_exit();
     LOG("[benchmark] done: %s/report.json\n", out_dir);
     exit(0);  // (the pipeline cache is kept: device.c quick_exit_handler)
 }
@@ -1156,6 +1160,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             skipped_t0 = vk_skipped_total(), compiles_t0 = vk_compiles_total();
             building_t0 = vk_skipped_building_total();
             render_cpu_start = render_cpu_ns();
+            pgo_hook_window_start(s->name, cur_repeat, cur_scene);
             atomic_store_explicit(&win_arm, true, memory_order_release);
             phase_t = plat_now_ns();
             state = S_WINDOW;
@@ -1177,6 +1182,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         else if (since >= cfg.window_s) {
             atomic_store_explicit(&win_arm, false, memory_order_release);
             atomic_store_explicit(&win_on, false, memory_order_release);
+            pgo_hook_window_end(s->name, cur_repeat);
             win_end_angles = angles;
             win_end_yaw = yaw;
             win_end_pitch = pitch;

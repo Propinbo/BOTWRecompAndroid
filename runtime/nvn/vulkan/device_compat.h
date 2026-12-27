@@ -27,6 +27,17 @@ static inline size_t vk_backend_pipeline_cache_limit_from_env(const char *e) {
     return (size_t)VK_BACKEND_PIPELINE_CACHE_MAX;
 }
 
+// RAM-aware pipeline cache save limit (aligned with upstream fix/pipeline-cache-limit 05b491f):
+// 192 MiB default, 128 MiB on <=6 GB devices, 64 MiB under low-RAM mode; env overrides both.
+static inline size_t vk_backend_cache_save_limit(const char *env_max, const char *env_legacy, bool low_ram,
+                                                 long total_mb) {
+    if (env_max && *env_max) return vk_backend_pipeline_cache_limit_from_env(env_max);
+    if (env_legacy && *env_legacy) return vk_backend_pipeline_cache_limit_from_env(env_legacy);
+    unsigned mb = low_ram ? 64u : (total_mb > 0 && total_mb < 6500) ? 128u : 192u;
+    size_t limit = (size_t)mb * 1024u * 1024u;
+    return limit < VK_BACKEND_PIPELINE_CACHE_MAX ? limit : VK_BACKEND_PIPELINE_CACHE_MAX;
+}
+
 #if !defined(__wasm__) && defined(__STDC_HOSTED__) && __STDC_HOSTED__
 #include <stdlib.h>
 static inline size_t vk_backend_pipeline_cache_limit(void) {
