@@ -1453,8 +1453,11 @@ bool vk_pipeline_cache_save_checked(size_t *out_written) {
 // ================================================================== swapchain
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
 #ifdef __ANDROID__
-static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120: made again when that changes)
-static bool want_fifo120(void) { return !getenv("LARECOMP_VK_PRESENT") && g_settings.present_fifo < 0 && fps_mode_now() == 5; }
+static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120 or Mali 120 Hz pacer: made again when that changes)
+static bool want_fifo120(void) {
+    if (getenv("LARECOMP_VK_PRESENT") || g_settings.present_fifo >= 0) return false;
+    return fps_mode_now() == 5 || (vk_mali_40fps_pacer_env_on() && framepace_wants_120hz());
+}
 static MaliFramePacer g_mali_pacer;
 static _Atomic uint32_t g_mali_pacer_recenter_gen;
 static uint32_t g_mali_pacer_applied_recenter_gen;

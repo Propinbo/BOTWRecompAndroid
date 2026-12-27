@@ -1596,10 +1596,17 @@ static void plat_cpu_topo_init(void) {
         (unsigned long long)g_cpu_topo.guest_hot_mask, g_cpu_topo.n_guest_hot);
 }
 
+static _Atomic uint32_t g_aff_resume_gen;
+
+static void bump_cpu_affinity_epoch(bool clear_solo_fallback, const char *why);
+
 void plat_cpu_set_auto_affinity(int mode) {
     if (mode < 0) mode = 0;
     if (mode > PLAT_CPU_AFFINITY_MAX) mode = PLAT_CPU_AFFINITY_MAX;
-    atomic_store_explicit(&g_cpu_auto_mode, mode, memory_order_release);
+    int prev = atomic_exchange_explicit(&g_cpu_auto_mode, mode, memory_order_acq_rel);
+    if (prev != mode && !g_cpu_aff_env_set) {
+        bump_cpu_affinity_epoch(false, "auto-affinity");
+    }
 }
 
 bool plat_cpu_is_dual_6plus2(void) {
@@ -1627,8 +1634,6 @@ bool plat_adpf_guests_enabled(void) {
     }
     return cur != 0;
 }
-
-static _Atomic uint32_t g_aff_resume_gen;
 
 uint32_t plat_cpu_affinity_epoch(void) {
     return atomic_load_explicit(&g_aff_resume_gen, memory_order_acquire);
@@ -1767,6 +1772,7 @@ void plat_render_thread_pin(void) {
         if (!ok && mode == PLAT_CPU_AFFINITY_X925_SOLO) x925_solo_fallback_to_big(0);
         return;
     }
+    if (g_cpu_topo.valid) plat_thread_pin_role(0, PLAT_CPU_ROLE_ALL);
     const char *e = getenv("LARECOMP_RENDER_BIG");
     extern bool vk_low_ram(void);
     if (e ? !atoi(e) : !vk_low_ram()) return;

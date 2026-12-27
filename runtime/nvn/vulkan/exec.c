@@ -2133,6 +2133,15 @@ static void *worker(void *a) {
     for (;;) {
         Job *j = mw_job_pop_active(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, &jobs_active);
 #ifdef __ANDROID__
+        {
+            int cur_mode = plat_cpu_affinity_mode();
+            uint32_t cur_epoch = plat_cpu_affinity_epoch();
+            if (cur_mode != aff_mode || cur_epoch != aff_epoch) {
+                aff_mode = cur_mode;
+                aff_epoch = cur_epoch;
+                plat_worker_thread_pin();
+            }
+        }
         vk_wd_job_begin(wd_slot, (void *)j->fn);
 #endif
         j->fn(j->arg);
@@ -2165,13 +2174,26 @@ static int tjobs_active;
 static void *translator(void *a) {
     (void)a;
 #ifdef __ANDROID__
+    plat_set_thread_name("vk-translate");
     vk_fp_thread("vk-translate");  // (made from a game thread: its FPCR - device.c vk_fp_host)
     int wd_slot = vk_wd_job_slot("vk-translate");  // (watchdog.c: a job over 10 s is logged)
     t_wd_slot = wd_slot;
+    int aff_mode = plat_cpu_affinity_mode();
+    uint32_t aff_epoch = plat_cpu_affinity_epoch();
+    plat_worker_thread_pin();
 #endif
     for (;;) {
         Job *j = mw_job_pop_active(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, &tjobs_active);
 #ifdef __ANDROID__
+        {
+            int cur_mode = plat_cpu_affinity_mode();
+            uint32_t cur_epoch = plat_cpu_affinity_epoch();
+            if (cur_mode != aff_mode || cur_epoch != aff_epoch) {
+                aff_mode = cur_mode;
+                aff_epoch = cur_epoch;
+                plat_worker_thread_pin();
+            }
+        }
         vk_wd_job_begin(wd_slot, (void *)j->fn);
 #endif
         j->fn(j->arg);
@@ -2203,9 +2225,23 @@ static void *warm_lane(void *a) {
 #endif
     pthread_setname_np(pthread_self(), "vk-warm");
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+#ifdef __ANDROID__
+    int aff_mode = plat_cpu_affinity_mode();
+    uint32_t aff_epoch = plat_cpu_affinity_epoch();
+    plat_worker_thread_pin();
+#endif
     for (;;) {
         Job *j = mw_job_pop_active(&wjobs_lock, &wjobs_cond, &wjobs_head, &wjobs_tail, &wjobs_active);
 #ifdef __ANDROID__
+        {
+            int cur_mode = plat_cpu_affinity_mode();
+            uint32_t cur_epoch = plat_cpu_affinity_epoch();
+            if (cur_mode != aff_mode || cur_epoch != aff_epoch) {
+                aff_mode = cur_mode;
+                aff_epoch = cur_epoch;
+                plat_worker_thread_pin();
+            }
+        }
         vk_wd_job_begin(wd_slot, (void *)j->fn);
 #endif
         j->fn(j->arg);

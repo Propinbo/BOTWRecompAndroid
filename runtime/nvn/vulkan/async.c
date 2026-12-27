@@ -96,7 +96,11 @@ static void *render_main(void *arg) {
     extern void plat_thread_unpin(void);
     plat_thread_unpin();
 #ifdef __ANDROID__
+    extern int plat_cpu_affinity_mode(void);
+    extern uint32_t plat_cpu_affinity_epoch(void);
     extern void plat_render_thread_pin(void);
+    int aff_mode = plat_cpu_affinity_mode();
+    uint32_t aff_epoch = plat_cpu_affinity_epoch();
     plat_render_thread_pin();
 #endif
     // Keep the established ADPF signal by default. CPU-only timing is an explicit experiment:
@@ -138,6 +142,17 @@ static void *render_main(void *arg) {
                 s_reapplied_name++;
                 plat_set_thread_name("vk-render");
             }
+#ifdef __ANDROID__
+            {
+                int cur_mode = plat_cpu_affinity_mode();
+                uint32_t cur_epoch = plat_cpu_affinity_epoch();
+                if (cur_mode != aff_mode || cur_epoch != aff_epoch) {
+                    aff_mode = cur_mode;
+                    aff_epoch = cur_epoch;
+                    plat_render_thread_pin();
+                }
+            }
+#endif
             frame_work = frame_cpu = 0;
         }
         pthread_mutex_lock(&q_lock);

@@ -422,6 +422,11 @@ static inline void vk_bc_pool_run(VkBcPool *p, VkBcTaskFn fn, void *ctx, uint32_
             if (p->wtid[i] > 0 && p->wrest_mask[i] != p->fast_mask)
                 vk_bc_set_affinity_tid(p->wtid[i], p->fast_mask);
         }
+    } else if (epoch_changed) {
+        for (int i = 0; i < active_threads - 1; i++) {
+            if (p->wtid[i] > 0 && p->wrest_mask[i])
+                vk_bc_set_affinity_tid(p->wtid[i], p->wrest_mask[i]);
+        }
     }
 #endif
     p->fn = fn;

@@ -602,7 +602,9 @@ static void *apk_writer_main(void *arg) {
 #if defined(__ANDROID__) && !defined(LARECOMP_STANDALONE_TEST)
     pthread_setname_np(pthread_self(), "astc-pack-wr");
     setpriority(PRIO_PROCESS, 0, 10);
+    uint32_t aff_epoch = 0;
 #if defined(__ANDROID__) && defined(__ELF__)
+    { extern uint32_t plat_cpu_affinity_epoch(void) __attribute__((weak)); if (plat_cpu_affinity_epoch) aff_epoch = plat_cpu_affinity_epoch(); }
     { extern bool plat_worker_thread_pin(void) __attribute__((weak)); if (plat_worker_thread_pin) plat_worker_thread_pin(); }
 #endif
 #endif
@@ -613,6 +615,18 @@ static void *apk_writer_main(void *arg) {
             pthread_mutex_unlock(&p->q_lock);
             break;
         }
+#if defined(__ANDROID__) && !defined(LARECOMP_STANDALONE_TEST) && defined(__ELF__)
+        {
+            uint32_t cur_epoch = 0;
+            extern uint32_t plat_cpu_affinity_epoch(void) __attribute__((weak));
+            if (plat_cpu_affinity_epoch) cur_epoch = plat_cpu_affinity_epoch();
+            if (cur_epoch != aff_epoch) {
+                aff_epoch = cur_epoch;
+                extern bool plat_worker_thread_pin(void) __attribute__((weak));
+                if (plat_worker_thread_pin) plat_worker_thread_pin();
+            }
+        }
+#endif
         AstcWriteJob *j = p->q_head;
         p->q_head = j->next;
         if (!p->q_head) p->q_tail = NULL;
