@@ -28,6 +28,7 @@
 #include "vk.h"
 #include "hdr_tonemap.h"
 #include "wide_gamut.h"
+#include "prerot_math.h"
 #include "s2nsr.h"
 #include "s2nfg.h"
 #include "dyn_vi.h"
@@ -1901,23 +1902,39 @@ static void create_swapchain(void) {
         FATAL("Driver created %u swapchain images; renderer supports at most %d.\n", g_vk.sc_count, VK_MAX_SWAP_IMAGES);
     VK_CHECK(vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, g_vk.sc_images));
     if (prerot) {
-        for (uint32_t i = 0; i < g_vk.sc_count; i++) {
-            prerot_img[i] = g_vk.sc_images[i];
-            VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = prerot_img[i],
-                                        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
-                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-            VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &prerot_view[i]));
-            VkImageCreateInfo ci2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = sf.format,
-                                     .extent = {ext.width, ext.height, 1}, .mipLevels = 1, .arrayLayers = 1,
-                                     .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
-            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-            VK_CHECK(vmaCreateImage(g_vk.vma, &ci2, &ai, &g_vk.sc_images[i], &prerot_mem[i], NULL));
+        static int direct_e = -2;
+        if (direct_e == -2) {
+            const char *de = getenv("LARECOMP_DIRECT_PREROT");
+            direct_e = (de && *de) ? (atoi(de) != 0 ? 1 : 0) : (vk_gpu_is_mali_g1_ultra() ? 1 : 0);
         }
-        prerot_n = g_vk.sc_count;
-        LOG("[vk] pre-rotation: window images %ux%u (transform %#x, turn %d), drawn at %ux%u\n", real_ext.width,
-            real_ext.height, transform, prerot_mode, ext.width, ext.height);
+        bool use_direct = direct_e != 0;
+        if (use_direct) {
+            g_vk.direct_prerot_mode = prerot_mode;
+            prerot_n = 0;
+            LOG("[vk] direct pre-rotation: window images %ux%u (transform %#x, turn %d), logical %ux%u (0 offscreen blit)\n",
+                real_ext.width, real_ext.height, transform, prerot_mode, ext.width, ext.height);
+        } else {
+            g_vk.direct_prerot_mode = 0;
+            for (uint32_t i = 0; i < g_vk.sc_count; i++) {
+                prerot_img[i] = g_vk.sc_images[i];
+                VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = prerot_img[i],
+                                            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
+                                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &prerot_view[i]));
+                VkImageCreateInfo ci2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = sf.format,
+                                         .extent = {ext.width, ext.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+                VK_CHECK(vmaCreateImage(g_vk.vma, &ci2, &ai, &g_vk.sc_images[i], &prerot_mem[i], NULL));
+            }
+            prerot_n = g_vk.sc_count;
+            LOG("[vk] pre-rotation: window images %ux%u (transform %#x, turn %d), drawn at %ux%u\n", real_ext.width,
+                real_ext.height, transform, prerot_mode, ext.width, ext.height);
+        }
+    } else {
+        g_vk.direct_prerot_mode = 0;
     }
 #else
     g_vk.sc_count = VK_MAX_SWAP_IMAGES;
@@ -2301,7 +2318,8 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                     .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                                     .clearValue.color.float32 = {clear[0], clear[1], clear[2], clear[3]}};
-    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
+    VkExtent2D draw_ext = g_vk.direct_prerot_mode ? (VkExtent2D){g_vk.sc_extent.height, g_vk.sc_extent.width} : g_vk.sc_extent;
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, draw_ext}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) {
 #ifdef __ANDROID__
@@ -2311,8 +2329,8 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
         vk_frame_end(NULL);
         return false;
     }
-    VkViewport vp = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
-    VkRect2D sc = {{0, 0}, g_vk.sc_extent};
+    VkViewport vp = {0, 0, (float)draw_ext.width, (float)draw_ext.height, 0, 1};
+    VkRect2D sc = {{0, 0}, draw_ext};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
     cur_frame.ok = true;
@@ -2334,11 +2352,12 @@ void vk_frame_resume(void) {
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                     .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
+    VkExtent2D draw_ext = g_vk.direct_prerot_mode ? (VkExtent2D){g_vk.sc_extent.height, g_vk.sc_extent.width} : g_vk.sc_extent;
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, draw_ext}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
-    VkViewport vp = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
-    VkRect2D sc = {{0, 0}, g_vk.sc_extent};
+    VkViewport vp = {0, 0, (float)draw_ext.width, (float)draw_ext.height, 0, 1};
+    VkRect2D sc = {{0, 0}, draw_ext};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
 }
@@ -2370,7 +2389,8 @@ static float fp16_to_f32(uint16_t h) {
 }
 
 static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
-    uint32_t w = g_vk.sc_extent.width, h = g_vk.sc_extent.height;
+    uint32_t w = g_vk.direct_prerot_mode ? g_vk.sc_extent.height : g_vk.sc_extent.width;
+    uint32_t h = g_vk.direct_prerot_mode ? g_vk.sc_extent.width : g_vk.sc_extent.height;
     uint64_t bpp = g_vk.sc_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
     *out = vk_readback((uint64_t)w * h * bpp);
     image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2637,6 +2657,7 @@ void vk_frame_end(const char *shot_path) {
     VkFormat shot_fmt = VK_FORMAT_UNDEFINED;
     VkColorSpaceKHR shot_cs = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     uint8_t shot_hdr_kind = VK_HDR_SC_NONE;
+    int shot_rot = 0;
     float shot_pw = 140.0f;
     if (shot_path) {
         shot_w = g_vk.sc_extent.width;
@@ -2644,12 +2665,13 @@ void vk_frame_end(const char *shot_path) {
         shot_fmt = g_vk.sc_format;
         shot_cs = g_vk.sc_colorspace;
         shot_hdr_kind = g_vk.hdr_swapchain_kind;
+        shot_rot = g_vk.direct_prerot_mode;
         shot_pw = g_vk.hdr_applied_paper_white > 1.0f ? g_vk.hdr_applied_paper_white : 140.0f;
         save_window_image(cb, &shot);
     }
     uint32_t img = cur_frame.image;
 #ifdef __ANDROID__
-    if (prerot && img < prerot_n) {
+    if (prerot && !g_vk.direct_prerot_mode && img < prerot_n) {
         image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         image_barrier(cb, prerot_img[img], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = prerot_view[img],
@@ -2771,15 +2793,16 @@ void vk_frame_end(const char *shot_path) {
                 bool bgr = (shot_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || shot_fmt == VK_FORMAT_B8G8R8A8_UNORM || shot_fmt == VK_FORMAT_B8G8R8A8_SRGB);
                 uint64_t outside_709 = 0;
                 for (uint64_t i = 0; i < npix; i++) {
+                    uint64_t si = shot_rot ? vk_prerot_src_pixel_index(shot_rot, w, h, (uint32_t)(i % w), (uint32_t)(i / w)) : i;
                     float pr, pg, pb;
                     if (is_10bit) {
-                        uint32_t v = ((const uint32_t *)shot.ptr)[i];
+                        uint32_t v = ((const uint32_t *)shot.ptr)[si];
                         uint32_t c0 = v & 0x3FFu, c1 = (v >> 10) & 0x3FFu, c2 = (v >> 20) & 0x3FFu;
                         pr = vk_hdr_srgb_to_linear((float)(bgr ? c2 : c0) / 1023.0f);
                         pg = vk_hdr_srgb_to_linear((float)c1 / 1023.0f);
                         pb = vk_hdr_srgb_to_linear((float)(bgr ? c0 : c2) / 1023.0f);
                     } else {
-                        const uint8_t *p = (const uint8_t *)shot.ptr + i * 4;
+                        const uint8_t *p = (const uint8_t *)shot.ptr + si * 4;
                         pr = vk_hdr_srgb_to_linear((float)p[bgr ? 2 : 0] / 255.0f);
                         pg = vk_hdr_srgb_to_linear((float)p[1] / 255.0f);
                         pb = vk_hdr_srgb_to_linear((float)p[bgr ? 0 : 2] / 255.0f);
@@ -2808,9 +2831,10 @@ void vk_frame_end(const char *shot_path) {
                 uint32_t hist[2001] = {0};
                 bool bgr10 = shot_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
                 for (uint64_t i = 0; i < npix; i++) {
+                    uint64_t si = shot_rot ? vk_prerot_src_pixel_index(shot_rot, w, h, (uint32_t)(i % w), (uint32_t)(i / w)) : i;
                     float r709 = 0.0f, g709 = 0.0f, b709 = 0.0f, l_nits = 0.0f;
                     if (shot_fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
-                        const uint16_t *p = (const uint16_t *)shot.ptr + i * 4;
+                        const uint16_t *p = (const uint16_t *)shot.ptr + si * 4;
 #ifdef __ANDROID__
                         float sc_nits = pw;
 #else
@@ -2825,7 +2849,7 @@ void vk_frame_end(const char *shot_path) {
                         if (m_nits > l_nits) l_nits = 0.5f * (l_nits + m_nits);
                         r709 = rr / pw; g709 = gg / pw; b709 = bb / pw;
                     } else {
-                        uint32_t v = ((const uint32_t *)shot.ptr)[i];
+                        uint32_t v = ((const uint32_t *)shot.ptr)[si];
                         uint32_t c0 = v & 0x3FFu, c1 = (v >> 10) & 0x3FFu, c2 = (v >> 20) & 0x3FFu;
                         float r20 = vk_hdr_pq_eotf((float)(bgr10 ? c2 : c0) / 1023.0f) * 10000.0f;
                         float g20 = vk_hdr_pq_eotf((float)c1 / 1023.0f) * 10000.0f;
@@ -2868,9 +2892,24 @@ void vk_frame_end(const char *shot_path) {
         } else {
             uint8_t *px = shot.ptr;
             bool bgr = shot_fmt == VK_FORMAT_B8G8R8A8_UNORM || shot_fmt == VK_FORMAT_B8G8R8A8_SRGB;
-            for (uint64_t i = 0; bgr && i < npix; i++) { uint8_t t = px[i * 4]; px[i * 4] = px[i * 4 + 2]; px[i * 4 + 2] = t; }
-            for (uint64_t i = 0; i < npix; i++) px[i * 4 + 3] = 255;
-            vk_save_png(shot_path, px, w, h);
+            if (shot_rot) {
+                uint8_t *rot_out = malloc(npix * 4);
+                if (rot_out) {
+                    for (uint64_t i = 0; i < npix; i++) {
+                        uint64_t si = vk_prerot_src_pixel_index(shot_rot, w, h, (uint32_t)(i % w), (uint32_t)(i / w));
+                        rot_out[i * 4 + 0] = px[si * 4 + (bgr ? 2 : 0)];
+                        rot_out[i * 4 + 1] = px[si * 4 + 1];
+                        rot_out[i * 4 + 2] = px[si * 4 + (bgr ? 0 : 2)];
+                        rot_out[i * 4 + 3] = 255;
+                    }
+                    vk_save_png(shot_path, rot_out, w, h);
+                    free(rot_out);
+                }
+            } else {
+                for (uint64_t i = 0; bgr && i < npix; i++) { uint8_t t = px[i * 4]; px[i * 4] = px[i * 4 + 2]; px[i * 4 + 2] = t; }
+                for (uint64_t i = 0; i < npix; i++) px[i * 4 + 3] = 255;
+                vk_save_png(shot_path, px, w, h);
+            }
         }
     }
 }

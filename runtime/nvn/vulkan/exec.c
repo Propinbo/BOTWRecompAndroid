@@ -97,6 +97,7 @@ static inline void k1_slab_reset(void) {}
 #include "../renderer.h"
 #include "hdr_tonemap.h"
 #include "edge_aa.h"
+#include "prerot_math.h"
 #include "sampler_cache.h"
 #include "../../settings.h"
 #include "../../paths.h"
@@ -15117,7 +15118,20 @@ static int scale_filter_now(void) { return AB("sfilter") == 1 ? SCALE_FILTER_BIL
 
 // The view the present samples: the game image, or its anti-aliased / upscaled / color-graded version. ow x oh: the
 // whole image's size in the window (its crop is drawn into the viewport). *iw x *ih: the returned view's image size.
-static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d, uint32_t *iw_out, uint32_t *ih_out) {
+static bool vk_post_fp16_on(void) {
+    static _Atomic int cached = -2;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v == -2) {
+        const char *e = getenv("LARECOMP_POST_FP16");
+        extern bool vk_gpu_is_mali_g1_ultra(void);
+        bool def_on = vk_gpu_is_mali_g1_ultra() && g_vk.shader_float16;
+        v = (e && *e) ? ((atoi(e) != 0 && g_vk.shader_float16) ? 1 : 0) : (def_on ? 1 : 0);
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d, uint32_t *iw_out, uint32_t *ih_out, bool fuse_color) {
     VkImageView v = raw_view(b);
     *iw_out = b->width, *ih_out = b->height;
     bool aa_done = scene_aa_done_frame == renderer_present_count();
@@ -15143,14 +15157,14 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     bool fsr = upscale && (up == UPSCALE_FSR1 || up == UPSCALE_SGSR1) &&
                (pmode == 98 || g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1);
     if (fsr) *iw_out = ow, *ih_out = oh;  // (Video > Color after it keeps that size)
-    bool color = g_settings.color_saturation != 1.0f || g_settings.color_contrast != 1.0f || g_settings.color_brightness != 1.0f;
+    bool color = !fuse_color && (g_settings.color_saturation != 1.0f || g_settings.color_contrast != 1.0f || g_settings.color_brightness != 1.0f);
     if (!smaa && !fxaa && !fsr && !color) return v;
     gp_mark(cb, "present: %s%s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "", !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : "easu+rcas", color ? " color" : "",
             b->width, b->height, ow, oh);
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
     vk_frame_suspend();
-    VkFormat post_fmt = (b->hdr_fp16_rt && g_vk.hdr_active) ? b->format : VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat post_fmt = (b->hdr_fp16_rt && (g_vk.hdr_active || g_vk.wcg_sdr_active)) ? b->format : VK_FORMAT_R8G8B8A8_UNORM;
     if (smaa || fxaa) {
         TexBackend *out = post_image(2, b->width, b->height, post_fmt);
         v = run_aa_pass(cb, smaa ? AA_SMAA : AA_FXAA, v, b->width, b->height, out, out->format, 0xFu, false);
@@ -15161,10 +15175,11 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         TexBackend *o = post_image(3, ow, oh, post_fmt);
         float sharp = settings_eff_sgsr_sharpness();
         bool lin_hdr = b->hdr_fp16_rt && g_vk.hdr_active && (!b->promoted_linear_rt || b->linear_srgb);
-        float pq_scale = lin_hdr ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f) : 0.0f;
+        bool lin_p3 = b->hdr_fp16_rt && g_vk.wcg_sdr_active && (!b->promoted_linear_rt || b->linear_srgb);
+        float pq_scale = lin_hdr ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f) : (lin_p3 ? -1.0f : 0.0f);
         float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, sharp, pq_scale};
         VkImageView si[3] = {v};
-        post_pass(cb, "sgsr1.frag", si, 1, o, ps, false);
+        post_pass(cb, vk_post_fp16_on() ? "sgsr1_fp16.frag" : "sgsr1.frag", si, 1, o, ps, false);
         v = post_view(o);
     } else if (fsr) {
         float iw = (float)b->width, ih = (float)b->height;
@@ -15301,7 +15316,7 @@ static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
         (float)gamut_mode, 0.0f, 0.0f, 0.0f,
     };
     gp_mark(cb, "hdr tonemap %ux%u (peak=%.2fx gamut=%d)", rt_b->width, rt_b->height, peak, gamut_mode);
-    post_pass_ex_smp(cb, "hdr_tonemap.frag", views, samplers, 2, rt_b, rt_b->format, pc, 80, false, false, rt_wmask);
+    post_pass_ex_smp(cb, vk_post_fp16_on() ? "hdr_tonemap_fp16.frag" : "hdr_tonemap.frag", views, samplers, 2, rt_b, rt_b->format, pc, 80, false, false, rt_wmask);
     if (g_vk.props.vendorID == 0x13B5) {
         VkMemoryBarrier2 mb = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -15444,18 +15459,19 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
             float pea[8] = {1.0f / iw, 1.0f / ih, iw, ih, pq_scale, 0.0f, 0.0f, 0.0f};
             bool direct_edge = !need_upscale && replace_fxaa && rt_b->width == b->width && rt_b->height == b->height &&
                                (rt_b->format == b->format || rt_b->hdr_fp16_rt);
+            const char *ea_sh = vk_post_fp16_on() ? "edge_aa_fp16.frag" : "edge_aa.frag";
             if (direct_edge) {
                 prepare_direct_rt_write(rt, "scene edge_aa direct");
                 cb = vk_cmd();
                 gp_mark(cb, "scene edge_aa %ux%u direct", b->width, b->height);
-                post_pass_ex_smp_bar(cb, "edge_aa.frag", &cur_view, NULL, 1, rt_b, dst_vfmt, pea, 32,
+                post_pass_ex_smp_bar(cb, ea_sh, &cur_view, NULL, 1, rt_b, dst_vfmt, pea, 32,
                                      false, rt_wmask != 0xFu, rt_wmask, !true);
                 dst_written = true;
                 cur = rt_b;
             } else {
                 TexBackend *ea = post_image(8, b->width, b->height, b->format);
                 gp_mark(cb, "scene edge_aa %ux%u", b->width, b->height);
-                post_pass_ex_smp_bar(cb, "edge_aa.frag", &cur_view, NULL, 1, ea, ea->format, pea, 32,
+                post_pass_ex_smp_bar(cb, ea_sh, &cur_view, NULL, 1, ea, ea->format, pea, 32,
                                      false, false, 0xFu, !true);
                 cur = ea;
                 cur_view = post_view(ea);
@@ -15490,12 +15506,13 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
                                    : (b->hdr_fp16_rt && g_vk.wcg_sdr_active) ? -1.0f : 0.0f;
                     float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, sharp, pq_scale};
                     bool narrow_sgsr = false;
+                    const char *sg_sh = vk_post_fp16_on() ? "sgsr1_fp16.frag" : "sgsr1.frag";
                     if (direct_sgsr) {
-                        post_pass_ex_smp_bar(cb, "sgsr1.frag", in, NULL, 1, o, dst_vfmt, ps, 32,
+                        post_pass_ex_smp_bar(cb, sg_sh, in, NULL, 1, o, dst_vfmt, ps, 32,
                                              false, rt_wmask != 0xFu, rt_wmask, narrow_sgsr);
                         dst_written = true;
                     } else {
-                        post_pass_ex_smp_bar(cb, "sgsr1.frag", in, NULL, 1, o, o->format, ps, 32,
+                        post_pass_ex_smp_bar(cb, sg_sh, in, NULL, 1, o, o->format, ps, 32,
                                              false, false, 0xFu, narrow_sgsr);
                     }
                 } else if (mode == UPSCALE_BICUBIC) {
@@ -15593,14 +15610,18 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
     double ow = pv[6] > 0 ? vw / pv[6] : vw, oh = pv[7] > 0 ? vh / pv[7] : vh;  // (the whole image's size in the window)
     uint32_t iw, ih;
-    VkImageView src = post_process(cb, b, ow, oh, &iw, &ih);
+    bool color_on = g_settings.color_saturation != 1.0f || g_settings.color_contrast != 1.0f || g_settings.color_brightness != 1.0f;
+    bool want_bicubic = (ow > b->width + 1 || oh > b->height + 1) && scale_filter_now() == SCALE_FILTER_BICUBIC;
+    bool fuse_color = color_on && !want_bicubic;
+    VkImageView src = post_process(cb, b, ow, oh, &iw, &ih, fuse_color);
     g_present_scaled = ow > b->width + 1 || oh > b->height + 1;
     int filter = ow > iw + 1 || oh > ih + 1 ? scale_filter_now() : SCALE_FILTER_BILINEAR;
     if (filter == SCALE_FILTER_FSR1) filter = SCALE_FILTER_BILINEAR;  // (LARECOMP_PRESENT_UPSCALE=none: not run)
+    const char *pres_fs = vk_post_fp16_on() ? "present_fp16.frag" : "present.frag";
     VkPipeline p = filter == SCALE_FILTER_BICUBIC ? present_pipeline_fs(g_vk.sc_format, "present_bicubic.frag") : VK_NULL_HANDLE;
     if (!p) {  // (the bicubic pipeline failed: bilinear)
         if (filter == SCALE_FILTER_BICUBIC) filter = SCALE_FILTER_BILINEAR;
-        p = present_pipeline_fs(g_vk.sc_format, "present.frag");
+        p = present_pipeline_fs(g_vk.sc_format, pres_fs);
     }
     {
         static int last = -1;
@@ -15618,7 +15639,10 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
-    VkViewport vp = {vx, vy, vw, vh, 0, 1};
+    float rvx, rvy, rvw, rvh;
+    vk_prerot_rect_f(g_vk.direct_prerot_mode, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height,
+                     vx, vy, vw, vh, &rvx, &rvy, &rvw, &rvh);
+    VkViewport vp = {rvx, rvy, rvw, rvh, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
     float pw = g_vk.hdr_applied_paper_white > 1.0f ? g_vk.hdr_applied_paper_white : settings_eff_hdr_paper_white();
     float peak = g_vk.hdr_applied_peak > pw ? g_vk.hdr_applied_peak : settings_eff_hdr_peak_nits();
@@ -15628,12 +15652,21 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
 #else
     float scrgb_scale = pw / 80.0f;
 #endif
+    float pv_rot[8];
+    memcpy(pv_rot, pv, sizeof pv_rot);
+    if (g_vk.direct_prerot_mode) pv_rot[1] = (float)g_vk.direct_prerot_mode;
     float pc[16];
-    vk_present_fill_pc(pc, pv, g_vk.hdr_swapchain_kind, src_lin, pw, peak, scrgb_scale);
+    vk_present_fill_pc(pc, pv_rot, g_vk.hdr_swapchain_kind, src_lin, pw, peak, scrgb_scale);
+    if (fuse_color && filter != SCALE_FILTER_BICUBIC) {
+        pc[13] = g_settings.color_saturation;
+        pc[14] = g_settings.color_contrast;
+        pc[15] = 1.0f / g_settings.color_brightness;
+    }
     vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, VK_PRESENT_PC_BYTES, pc);
     ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
     vkCmdDraw(cb, 3, 1, 0, 0);
-    VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
+    VkExtent2D full_ext = g_vk.direct_prerot_mode ? (VkExtent2D){g_vk.sc_extent.height, g_vk.sc_extent.width} : g_vk.sc_extent;
+    VkViewport full = {0, 0, (float)full_ext.width, (float)full_ext.height, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &full);
 }
 

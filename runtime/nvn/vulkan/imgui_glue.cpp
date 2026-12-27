@@ -13,7 +13,7 @@ extern "C" {
 }
 
 static uint64_t g_imgui_vk_gen;
-static struct { ImGuiContext *ctx; uint64_t gen; VkFormat fmt; uint8_t hdr_kind; float paper_white; } g_ctx_state[4];
+static struct { ImGuiContext *ctx; uint64_t gen; VkFormat fmt; uint8_t hdr_kind; float paper_white; int prerot_mode; } g_ctx_state[4];
 
 static int find_ctx_slot(ImGuiContext *ctx) {
     int empty = -1;
@@ -26,6 +26,12 @@ static int find_ctx_slot(ImGuiContext *ctx) {
 
 extern "C" void vk_imgui_backend_refresh(void) {
     g_imgui_vk_gen++;
+}
+
+static VkShaderModule select_imgui_vert_shader(void) {
+    if (g_vk.direct_prerot_mode == 2) return vk_builtin_shader("imgui_rot90.vert");
+    if (g_vk.direct_prerot_mode == 1) return vk_builtin_shader("imgui_rot270.vert");
+    return VK_NULL_HANDLE;
 }
 
 static VkShaderModule select_imgui_frag_shader(void) {
@@ -54,11 +60,14 @@ extern "C" bool vk_imgui_backend_init(void) {
             return false;
         }
     }
+    VkShaderModule vert_mod = select_imgui_vert_shader();
     VkShaderModule frag_mod = select_imgui_frag_shader();
+    int prerot_mode = g_vk.direct_prerot_mode;
     if (ImGui::GetIO().BackendRendererUserData) {
         int slot = find_ctx_slot(ctx);
         if (slot >= 0 && g_ctx_state[slot].fmt == g_vk.sc_format &&
             g_ctx_state[slot].hdr_kind == g_vk.hdr_swapchain_kind &&
+            g_ctx_state[slot].prerot_mode == prerot_mode &&
             ((g_vk.hdr_swapchain_kind == VK_HDR_SC_NONE || g_vk.hdr_swapchain_kind == VK_HDR_SC_SDR_P3) ||
              fabsf(g_ctx_state[slot].paper_white - pw) < 0.5f)) {
             return true;
@@ -68,7 +77,7 @@ extern "C" bool vk_imgui_backend_init(void) {
         bool was_rendering = vk_rendering_active();
         if (was_rendering) vk_frame_suspend();
         vk_device_wait_idle_safe();
-        ImGui_ImplVulkan_RebuildPipeline(rp, g_vk.sc_format, frag_mod, pw);
+        ImGui_ImplVulkan_RebuildPipeline(rp, g_vk.sc_format, frag_mod, pw, vert_mod, prerot_mode);
         if (was_rendering) vk_frame_resume();
         if (slot >= 0) {
             g_ctx_state[slot].ctx = ctx;
@@ -76,6 +85,7 @@ extern "C" bool vk_imgui_backend_init(void) {
             g_ctx_state[slot].fmt = g_vk.sc_format;
             g_ctx_state[slot].hdr_kind = g_vk.hdr_swapchain_kind;
             g_ctx_state[slot].paper_white = pw;
+            g_ctx_state[slot].prerot_mode = prerot_mode;
         }
         return true;
     }
@@ -102,6 +112,8 @@ extern "C" bool vk_imgui_backend_init(void) {
     ii.PipelineRenderingCreateInfo.pColorAttachmentFormats = &g_vk.sc_format;
     if (!g_vk.dyn_render)
         ii.RenderPass = rp;
+    if (vert_mod != VK_NULL_HANDLE) ii.CustomShaderModuleVert = vert_mod;
+    ii.PreRotateMode = prerot_mode;
     if (frag_mod != VK_NULL_HANDLE) {
         ii.CustomShaderModuleFrag = frag_mod;
         ii.HdrPaperWhiteNits = pw;
@@ -116,6 +128,7 @@ extern "C" bool vk_imgui_backend_init(void) {
             g_ctx_state[slot].fmt = g_vk.sc_format;
             g_ctx_state[slot].hdr_kind = g_vk.hdr_swapchain_kind;
             g_ctx_state[slot].paper_white = pw;
+            g_ctx_state[slot].prerot_mode = prerot_mode;
         }
     }
     return ok;
