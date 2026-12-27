@@ -408,12 +408,15 @@ static inline void vk_bc_pool_run(VkBcPool *p, VkBcTaskFn fn, void *ctx, uint32_
     }
     if (epoch_changed) {
         uint64_t role_rest = plat_cpu_role_mask ? plat_cpu_role_mask(4 /* PLAT_CPU_ROLE_WORKER */) : 0;
-        for (int i = 0; i < active_threads - 1; i++) {
+        for (int i = 0; i < p->nworkers; i++) {
+            if (!p->wready[i]) continue;
             if (role_rest) p->wrest_mask[i] = role_rest;
             else if (p->wtid[i] > 0) {
                 uint64_t cur = 0;
                 if (vk_bc_read_affinity_mask(p->wtid[i], &cur)) p->wrest_mask[i] = cur;
             }
+            if (p->wtid[i] > 0 && p->wrest_mask[i] && i >= active_threads - 1)
+                vk_bc_set_affinity_tid(p->wtid[i], p->wrest_mask[i]);
         }
     }
     bool boosted = vk_bc_fast_pin_enabled() && p->fast_mask != 0;

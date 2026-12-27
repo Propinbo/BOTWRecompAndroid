@@ -1201,7 +1201,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             phase_t = t;
             set_step("drain");
         } else {
-            if (t >= win_power_poll_ns) {
+            if (power_start.plugged == 0 && t >= win_power_poll_ns) {
                 Power p;
                 read_power(&p);
                 bench_power_accum_sample(&win_power, p.plugged, p.watts);

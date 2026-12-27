@@ -2058,6 +2058,10 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     state[0] = 1;
                     create_fails = 0;
                     LOG("[android] performance hint single session (%d thread%s): on\n", ntids, ntids > 1 ? "s" : "");
+                    if (mode != 0 && g_cpu_topo.valid) {
+                        plat_thread_pin_role(0, PLAT_CPU_ROLE_PRESENT);
+                        bump_cpu_affinity_epoch(false, "adpf-session");
+                    }
                 } else {
                     s_errors++;
                     s_last_error = errno;
