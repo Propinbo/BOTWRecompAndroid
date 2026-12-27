@@ -5,7 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#ifndef GAMUT_REC709
+#ifndef GAMUT_MODES_DEFINED
+#define GAMUT_MODES_DEFINED 1
 enum {
     GAMUT_REC709 = 0,     // Original Rec.709 / sRGB (identity, default)
     GAMUT_P3_NATURAL = 1, // Natural Wide (Display P3): Oklab chroma expansion w/ neutral & skin [25..65 deg] protection

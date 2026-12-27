@@ -31,7 +31,10 @@ enum { SCALE_FILTER_BILINEAR = 0, SCALE_FILTER_NEAREST = 1, SCALE_FILTER_BICUBIC
 enum { FG_LSFG = 0, FG_S2NFG = 1 };  // Settings.fg_engine: who makes the frames (vulkan/lsfg; vulkan/s2nfg.c)
 enum { AA_OFF = 0, AA_SMAA = 1, AA_FXAA = 2 };
 enum { HDR_OFF = 0, HDR_AUTO = 1, HDR_PQ10 = 2, HDR_SCRGB = 3 };
+#ifndef GAMUT_MODES_DEFINED
+#define GAMUT_MODES_DEFINED 1
 enum { GAMUT_REC709 = 0, GAMUT_P3_NATURAL = 1, GAMUT_P3_VIVID = 2 };
+#endif
 enum { ANISO_DEFAULT = 0, ANISO_4X = 4, ANISO_8X = 8, ANISO_16X = 16 };
 enum { AUDIO_CH_STEREO = 0, AUDIO_CH_51 = 1 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):

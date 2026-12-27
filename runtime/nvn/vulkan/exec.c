@@ -72,6 +72,8 @@ typedef VkSpan CbwinSpan;
 #include "gres_wt_policy.h"
 #include "tex_hash_policy.h"
 #include "vc_crc32_filter.h"
+static VcPageCrcFilter g_vc_crc;
+static int vc_crc_on = -1;
 #define VK_BINDING_INFO_DEFINED
 #include "render_hotpath.h"
 #include "dyn_ubo_policy.h"
@@ -10684,8 +10686,6 @@ static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (
 static int vc_npend;
 static uint32_t *vc_page_gen;  // per heap page: the generation of its last CPU write seen (vc_gen when observed)
 static uint8_t *vc_page_gpu;   // per heap page: written by the GPU
-static VcPageCrcFilter g_vc_crc;
-static int vc_crc_on = -1;
 static uint32_t vc_gen = 1, vc_epoch = 1;  // (epoch: bumped when pages turn GPU-written: entries check again)
 static uint64_t vc_bytes;
 #define VC_DEAD 1024
