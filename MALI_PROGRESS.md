@@ -4,6 +4,7 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-27). Query sele
 
 ## Table of Contents
 
+- [2026-12-27] oppo-plg110-stage-s14-findx9pro-g1 — OPPO Find X9 Pro (`PLG110`, `MT6993` / `Mali-G1-Ultra MC12` `r54p1-707b555`) Stage S14 Daily Driver & `ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-27] workspace-cleanup-and-dual-mali-pivot — Workspace Cleanup, Odin 3 / OP13 Retirement, `main` Sync (`285c09c`) & Unrooted Dual-Mali Pivot (DONE)
 - [2026-12-26] pr-bulk-092-upstream-wave — 5-PR Conflict-Free Upstream Bulk Wave (`#852`–`#856`) atop `285c09c` & `S13.1` Restore (DONE)
 - [2026-12-26] sm-x730-stage-s13-pack-precompile — SM-X730 Stage S13 & S13.1 Indexed Packs (`SHPKIDX1`/`APKIDX1`), Startup Precompiler & Loose `spirv` Cleanup (DONE)
@@ -16,6 +17,22 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-27). Query sele
 - [2026-12-13] sm-x730-stage-s6-v071-lecture-visuals — SM-X730 Stage S6 (`v0.7.1-beta`), Visual Pack, Lecture Auto-Suspend & Fresh `ThinLTO+PGO` Deploy (COMPLETE)
 - [2026-12-10] sm-x730-s5-main-hdrfix — SM-X730 Upstream Main Rebase (`v0.6.4-beta`), HDR10/PQ-SGSR1 Visual Fixes, SFU Opt & Eco PGO Redeploy (COMPLETE)
 - Historical Archive Digest (2026-10-30 to 2026-12-08)
+
+---
+
+## [2026-12-27] oppo-plg110-stage-s14-findx9pro-g1 — OPPO Find X9 Pro (`PLG110`, `MT6993` / `Mali-G1-Ultra MC12` `r54p1-707b555`) Stage S14 Daily Driver & `ThinLTO+IRPGO` Deploy (DONE)
+
+- **Gate S14.0 Worktree, ColorOS 17 Fixes & `52/52` Bionic Verification (`0bf5ce6`..`09b7e33` in `.mali/worktrees/s14-findx9pro-g1`, `feat/s14-findx9pro-g1`, [REPORT.md](.mali/silicon-9500/s14_findx9pro_g1/REPORT.md)):**
+  - Constructed atop canonical 5-PR union `dccf6d4b` (`285c09c` + `#852`–`#856`) + surgical D9500 silicon/PGO flags & `pgo_hook.h` (`dfb395c`) + `05b491f` `VK_INCOMPLETE` headroom & RAM-aware pipeline cache limit + `vk_gpu_is_mali_g1_ultra()` (`0xe8800010`).
+  - Fixed 6 live-hardware defects on unrooted `PLG110` (Android 17 / ColorOS `17.0.2.301`): (1) `cpu_topo.h`/`android.c` ColorOS UI `allowed=0xf0 -> 0xff` cgroup probe; (2) `plat_set_preferred_display_hz()` JNI `FindClass` `SIGABRT`; (3) `want_fifo120()` infinite swapchain recreate loop (`5,896` recreates/run); (4) restored dropped `#854` call sites (`mali_pacer_next_present_ex`, `vk_async_note_block_wait_ns`, `vk_adpf_adapt_target_ns` + `LARECOMP_ADPF_GPU=1` + `kernel_affinity_tick`) and auto-affinity re-pinning; (5) skipped USB-confounded 1 Hz `read_power()` Binder stall (`35–44 ms` every 40f in `S_WINDOW`); (6) fixed `VK_EXT_hdr_metadata` use-after-free (`has_ext(ep, ...)` after `free(ep)` -> `metadata=0` dark ProXDR HDR10). Verified `4/4` host Python + `workspace_check.py docs` + **`52/52` ARM64 Bionic PASS** + `0` SIGILL across all 3 `MT6993` clusters (`taskset 01/10/80`).
+- **Gate S14.1 Pack Precompile & Single-Variable `Mali-G1-Ultra` Isolation:**
+  - Non-destructively imported `5,417` `.spv` (`2,042` stale skipped) and precompiled **`12,608/12,608`** romfs pairs in `33.83 s` (`shader_cache.pack` `951.29 MiB` opens in `3.2–3.9 ms`, `astc_cache.pack` `173.50 MiB` in `0.3–1.8 ms`, `precompile` fast-skips in `0.17–1.25 ms`).
+  - **A/B 1 (`#626` & Mod Audit):** Direct `screencap -p` inspection of Eldin Canyon, translucent Inventory, and Scope across `inplace_reads=1` (`M09=1`/`M09=0`), `inplace_reads=0`, and live `v190/mods/01007EF00011E000` (`197` files) proved `#626` does **not** reproduce on `r54p1-707b555` and the user mod is artifact-free.
+  - **A/B 2 & 3 (`eldin-road` + `zora-plaza`):** Kept `EXT ROAA` (`inplace_reads=auto`), `BC4 GPU`, and `Edge AA` ON; proved `hdr_mode=off` (SDR) accounts for the entire Probe B VSync lift (`eldin-road 100.0% <=3V, 1% 39.45`, `-5.5 °C` SoC); proved `WT_FAULT_RUN_KB=256` lifts Zora `1% low` `+5.23 FPS` (`32.64 -> 37.87`, `RT -2.23 ms`, `0` upload bloat) and gated it strictly on `vk_gpu_is_mali_g1_ultra()`. Confirmed live ColorOS affinity: non-ADPF workers (`astc-pack-wr`, `vk-translate`, `vk-bc`) stay pinned `0-3` while ADPF-session threads (`vk-render`, `hos-c1-t82`) are reset to `0-7` by PowerHAL.
+- **Gate S14.2 Fresh 7-Scene `MT6993` `IRPGO`, Cooled Matrix & Play-Ready Deploy:**
+  - Collected `7` `.profraw` traces (`kakariko-day`, `zora-plaza`, `korok-clearing`, `hateno-dye-interior`, `kakariko-pan`, `eldin-road`, `death-mountain-view`) -> `findx9pro_s14.profdata` (`1,571,160` B, `5,931` funcs, `20.5B` counts); built strict `ThinLTO + IRPGO` Release APK `.mali/apk/s14-findx9pro-g1/BOTWRecompAndroid-s14-092-findx9pro.apk` (`99,478,599` B, `SHA-256: 95e0f5506bb4...`, cert `60fa2a5f...`, **`0` PGO warnings**).
+  - Cooled matrix (`2772x1272`, `120–121 Hz`, `TS=0`, `0` skip, `0` `>50ms`): **`40 FPS` `85% SDR`** hit **`40.34 / 40.33 / 40.29 / 40.33 FPS`** (`1% 37.34 / 39.28 / 35.00 / 37.87`, **`<=3V 100.0% / 100.0% / 99.2% / 100.0%`**, `SKIN 40.0 °C`); **`40 FPS` `85% HDR10 (md=1)`** hit `40.05 / 40.15 / 40.24 / 40.34` (`kakariko-pan 1% 33.38` vs `14.26` S9, `eldin 1% 38.48` vs `29.15` S9); **`40 FPS` `100%` native `HDR10`** hit **`40.21 / 40.30 / 39.91 / 40.33`** (`1% 32.31 / 36.37 / 30.98 / 39.15`); **`60 FPS` `75% / 85%`** hit `47.1/50.9/60.0` and `45.5/46.0/58.1 FPS` (`SoC 88.2 °C`).
+  - Verified `crc_err=0 / lz4_err=0` across all 5 runs -> reclaimed **`7,459`** loose `spirv/` files (`~382 MB`, `0` left) via `LARECOMP_SHADER_PACK_CLEANUP=1`, ran `--ez bench_clean true` (`0` `_bench_*`), backed up `v190/botwrecompandroid.ini` -> `.bak` and set `inplace_reads = auto`, verified plain launcher boot (`13` exts, `ProXDR 177 nits`, `metadata=1`, `3.3 ms` pack open, `120 Hz`, `pidof` empty), and asserted **`72/72` saves + root INI `0` SHA-256 diffs** vs `.mali/user-backup/2026-12-27/findx9pro/`.
 
 ---
 
