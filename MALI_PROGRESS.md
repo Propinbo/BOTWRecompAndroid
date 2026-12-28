@@ -4,6 +4,7 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-28). Query sele
 
 ## Table of Contents
 
+- [2026-12-28] pr-wave-2a-plain-bugfixes — Phase 2 Wave 2A Single-Concern Plain Bugfix PRs (`#866`, `#867`, `#868`), 9-Lens Review Hardening, `PLG110` Verification & Clean Closure of `#853`–`#856` (DONE)
 - [2026-12-28] pr-852-merged-and-upstream-sync — PR `#852` Merge Audit, `#861` v2 Shader Pack Review, `#853`–`#856` Split Assessment, `pr-bulk-1` Cleanup & `main` Sync (`45c203c`) (DONE)
 - [2026-12-27] oppo-plg110-stage-s15-wcg-and-opt — Stage S15 Wide Color Gamut (`HDR10` + `10-bit SDR Display P3`), Bidirectional Direct Pre-Rotate, `FP16` Post-Shaders, 64-bit `CRC32C` WT & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-27] oppo-plg110-stage-s14-4-hdr10-fix-and-pr855 — Stage S14.4 HDR10 Brightness/Colorimetry/Readback/PQ-Shader Fix, PR `#855` 3-Lens Hardening & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
@@ -21,6 +22,23 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-28). Query sele
 - [2026-12-13] sm-x730-stage-s6-v071-lecture-visuals — SM-X730 Stage S6 (`v0.7.1-beta`), Visual Pack, Lecture Auto-Suspend & Fresh `ThinLTO+PGO` Deploy (COMPLETE)
 - [2026-12-10] sm-x730-s5-main-hdrfix — SM-X730 Upstream Main Rebase (`v0.6.4-beta`), HDR10/PQ-SGSR1 Visual Fixes, SFU Opt & Eco PGO Redeploy (COMPLETE)
 - Historical Archive Digest (2026-10-30 to 2026-12-08)
+
+---
+
+## [2026-12-28] pr-wave-2a-plain-bugfixes — Phase 2 Wave 2A Single-Concern Plain Bugfix PRs (`#866`, `#867`, `#868`), 9-Lens Review Hardening, `PLG110` Verification & Clean Closure of `#853`–`#856` (DONE)
+
+- **Archive & Isolated Worktree Setup (`upstream/main` `45c203c`):**
+  - Created and pushed annotated pre-split tags `archive/20261228/pr-853-pre-split` (`d1477c1`), `archive/20261228/pr-854-pre-split` (`8dac006`), `archive/20261228/pr-855-pre-split` (`5f9e807`), and `archive/20261228/pr-856-pre-split` (`68a138a`); kept `feat/bulk-{2..5}-*` read-only for Wave 2B/2C extraction.
+  - Created 3 disjoint worktrees atop `45c203c` with Windows NTFS junctions (`android/deps/out`) and initialized submodules (`pr-2a-1-bc-copy`, `pr-2a-2-audio-recovery`, `pr-2a-3-battery-voltage`), with zero overlapping files (`3/3` pairwise + `1/1` 3-way `git merge-tree` CLEAN `558fca5f`) and zero UI/`i18n`/`tools/patches.py`/`GAMELIB_ID` edits.
+- **Wave 2A PRs Opened (`MERGEABLE / CLEAN`) & 9-Lens Adversarial Review Hardening ([CODE_REVIEW.md](.mali/wave-2a/CODE_REVIEW.md)):**
+  - **`#866` (`fix/bc-buffer-to-texture-copy`, `bee20ad`, `4` files `+318/-24`):** Isolated `#741` `vk_bc_decode_copy()` fix (`vk.h`, `textures.c`, `exec.c`, `tools/test_bc_copy.c`; deferred `PanVK` format-list & `vk_format_filters_linear` LUT to next micro-PR). 3-lens review resolved stale `b->bc_astc_mode` skip in `exec.c`, missing `vk_bc_shadows_resolve()`, zero/overflow guards, per-slice zero-copy/1x scratch, direct `b->format`/`b->bc_astc_mode` trust, and expanded `test_bc_copy.c` to `21/21` Bionic cases (incl. 512-block parallel `g_bc_pool` BC7, non-flat 4x4 BC4/SNORM, EAC, ASTC, and `0xEE` sentinels).
+  - **`#867` (`fix/sdl3-audio-stream-recovery`, `2621759`, `4` files `+822/-33`):** Isolated `#742` Android SDL3 audio disconnect/stall/resume recovery (`audio_recovery.h`, `audio.c`, `device.c`, `tools/test_audio_recovery.c`; zero `vk.h`/5.1/UI edits). 3-lens review caught & resolved **2 CRITICAL** SDL3 Android issues (zombie default physical device requiring `SDL_GetAudioPlaybackDevices <= 0` -> `SDL_QuitSubSystem`/`SDL_InitSubSystem(SDL_INIT_AUDIO)` cycling, and coordinated `audio_close_all_streams_locked` across `audren`+`audout` under `g_track_lock -> g_audio_sdl_lock` with sibling `reopen_needed`), moved foreground signal to `SDL_EVENT_DID_ENTER_FOREGROUND` (after `Android_ResumeAudio()`), filtered `!e->adevice.recording`, removed `audio_recovery_signals_reset` from `audio_stop()`, fixed brief bg/fg bounce stale `stall_since_ns` + deferred disconnect cooldown + steady-state `clock_gettime` skip, and removed dead `audio_on_resume()`.
+  - **`#868` (`fix/android-battery-voltage-units`, `18abd1b`, `3` files `+342/-3`):** Isolated Android battery voltage HAL Volts-vs-mV normalization & current-unit latching (`BatteryPowerEstimator.java`, `BOTWRecompAndroidActivity.java`, `tools/TestBatteryPowerEstimator.java`). 3-lens review caught & resolved **CRITICAL** dead `SecurityException` catch (`FileNotFoundException`/`IOException` on Android SELinux `EACCES` now latches `SYSFS_DENIED` on tick 1), `curAvg == 0` blocking legacy `mA` latching, non-consecutive `maVotes` + `mA -> uA` self-correction at `>= 25000`, `isUnitLatched()` gating of 1 Hz `CURRENT_AVERAGE` Binder IPC, and aligned `2500..15000 mV` / `uV`-in-intent bounds.
+- **Verification, `PLG110` Evidence & Clean Queue Transition:**
+  - `workspace_check.py pr` `3/3 PASS`; `assembleStandardRelease` `3/3 PASS` (`0` new warnings: `#866` `48823defadf3`, `#867` `2be48ade05cf`, `#868` `be1f71504235`); JDK 17 `TestBatteryPowerEstimator` PASS (`-Xlint:all -Werror`); Bionic arm64 `test_bc_copy` (`21/21`) & `test_audio_recovery` PASS on `PLG110`.
+  - Sequential unrooted `PLG110` (`Mali-G1-Ultra MC12` `0xe8800010` `r54p1-707b555`, Android 17, `LARECOMP_NATIVE=1`) verification in isolated `_bench_wave2a_*` scratch (protecting live v1 `shader_cache.pack` & `astc_cache.pack`): `#866` rendered `413+` frames (`30.0 fps`, `452 textures`, `0` skipped/errors); `#867` rendered `586+` frames across live Android background -> foreground pause/resume (`[audren] the audio device takes samples again`, `0` errors); `#868` logged `[power] battery voltage source: sysfs=-1 intent=4 -> 4000 mV` once on tick 1 with `0` repeated SELinux denials across 14 ticks.
+  - Restored Stage `S15` daily driver (`BOTWRecompAndroid-s15-092-findx9pro.apk`, `base.apk` SHA-256 `b48d2557e8dc`), ran `--ez bench_clean true` (`0` `_bench_*` remaining), confirmed live `v190/cache/` untouched and `73/73` (`71/71` saves + `2/2` live INIs) `0` SHA-256 diffs.
+  - Posted concise transition note on `#853` and closed `#853`–`#856` cleanly.
 
 ---
 

@@ -26,15 +26,19 @@ Full 83-row historical release-check polling log (2026-10-31 to 2026-11-16): `.m
 
 ## 3. Active & Parked Engineering Initiatives
 
-### A. Upstream PR Wave (`#852` Merged -> Single-Concern Split for `#853`–`#856`)
+### A. Upstream PR Wave (`#852` Merged -> Phase 2 Single-Concern Split: Wave 2A `#866`–`#868` Open)
 - **Merged Upstream (`v0.4.5-beta`–`v0.9.3` prep `45c203c`):** `#183`, `#210`, `#245`, `#255`, `#278`, `#315`, `#436`, `#461`, `#475`, `#480`–`#485`, `#504`, `#506`–`#508`, `#529`, `#531`, `#534`, `#537`, `#543`, `#545`, `#579`, `#739`, `#740`, **`#852`** (`ce7a545`, followed by `mamcjr`'s `#861` v2 compressed `shader_cache.pack` overhaul `0c56b20`).
-- **Closed / Superseded:** `#518` (classic RP ROAA chosen), `#582` (zero runtime win), `#586`, `#741`, `#742`, `#743` (folded into `#852`–`#855` with cross-links).
-- **Remaining Open Bulk PRs (`#853`–`#856`) — Maintainer Split Roadmap (`2026-12-28`):**
-  - On `#853`, `mamcjr` requested splitting `#853`–`#856` into smaller **single-concern PRs, plain bug fixes first** (easier to test/bisect/toggle individually), noting `#854`/`#855` conflict with `45c203c` and `#854`'s `tools/patches.py` edits change `GAMELIB_ID` for Recompiled-mode users.
-  - **`#853` (`d1477c1`, `MERGEABLE / CLEAN` vs `45c203c`):** Split starting with `#741` `vk_bc_decode_copy` fix, then separate PRs for `LZ4 astc_cache.pack` (`APKIDX1`), BC4 GPU compute, `O(1)` WT, staggered async tex-hash, and `CRC32C`/hotpaths.
-  - **`#854` (`8dac006`, `CONFLICTING` in `device.c` vs `#860`):** Split starting with ColorOS 17 `allowed=0xf0->0xff` cgroup probe + `setPreferredDisplayHz` JNI crash + `want_fifo120` loop fix; separate `40 FPS` pacer, thermal GPU ADPF, affinity/THP/Yaz0, and isolate `tools/patches.py` (`1.9.0` physics) in its own PR documenting `GAMELIB_ID` re-prep.
-  - **`#855` (`5f9e807`, `CONFLICTING` in `device.c`/`settings.c` vs `#858`/`#860`; missing `i18n_id.inc`):** Split starting with `#742` SDL3 audio recovery and `vk_present_rotate` 64 B fix; follow with `SamplerCache`/Visual Pack, AFBC Edge AA, `5.1` AAudio, and `HDR10`/ProXDR (updating all **12** `i18n_*.inc` locales incl. Indonesian `i18n_id.inc`).
-  - **`#856` (`68a138a`, `MERGEABLE / CLEAN` vs `45c203c`):** Keep untouched during Phase 1 cleanup; split/re-scope Stage B1 benchmark hardening & USB power guard into focused PR(s) per `mamcjr` guidance.
+- **Closed / Superseded:** `#518`, `#582`, `#586`, `#741`–`#743`, and bulk PRs **`#853`–`#856`** (closed `2026-12-28` after archiving `archive/20261228/pr-853..856-pre-split` to keep `mamcjr`'s PR queue clean per his split request).
+- **Phase 2 Single-Concern Queue (Batches of `2–3` Open PRs at a Time, Zero Unintended `tools/patches.py` / `GAMELIB_ID` Churn):**
+  - **Wave 2A — Plain Bug Fixes (`OPEN / MERGEABLE` atop `45c203c`, `0` UI/`GAMELIB_ID`):**
+    - **`#866`** (`fix/bc-buffer-to-texture-copy`, `bee20ad`): `#741` CPU-emulated BC buffer-to-texture copy decode + `test_bc_copy.c` (`21/21` Bionic PASS).
+    - **`#867`** (`fix/sdl3-audio-stream-recovery`, `2621759`): `#742` Android SDL3 audio disconnect & pause/resume recovery with zombie-device `SDL_INIT_AUDIO` cycling + `test_audio_recovery.c`.
+    - **`#868`** (`fix/android-battery-voltage-units`, `18abd1b`): Android battery voltage HAL Volts-vs-mV normalization, SELinux `FileNotFoundException` denial latch, and `uA`/`mA` current latching + `TestBatteryPowerEstimator.java`.
+  - **Wave 2B — Focused Zero-UI Perf & Cache PRs (Queued After Wave 2A Review):**
+    - Micro-bugfix follow-up (`PanVK` format-list exclusion + thread-safe `vk_format_filters_linear()` LUT); `SamplerCache`; `O(1)` WT + staggered async tex-hash; `CRC32C fast_hash` & render-thread hotpaths; `BC4` GPU compute decode; **`PR-2B.5` `astc_cache.pack`** (*approved gate: benchmark system `zlib -1` vs vendored `third_party/lz4` before opening, aligning with `#861` compact/cleanup conventions*); signed `40 FPS / 120 Hz` Mali pacer (rebased cleanly over `#860`); dynamic CPU topology (ColorOS `0xf0 -> 0xff` probe) & affinity; thermal ADPF wait-stripping + async align + THP; Native-mode `NEON Yaz0` (`runtime/native.c` only, `0` `GAMELIB_ID` impact); `kernel.c`/`cmdbuf.c` fastpaths; Stage B1 benchmark hardening & janitor.
+  - **Wave 2C — Opt-In UI Features (All 12 `i18n_*.inc` incl. `i18n_id.inc`) & Native-First Physics:**
+    - `No Game FXAA` + AFBC `Edge AA` + `SGSR1` sharpness; Visual Pack (`Aniso`/`2x Shadow`/`SSAO`/`LOD`) + `16px` scales (`65/68/70/85%`); `HDR10 PQ/scRGB` + Auto PW + unified 64B `vk_present_rotate` (with S14.4 fixes); discrete `5.1 AAudio`; **`PR-2C.5` `physics_190`** (*approved scope: Native-mode only via `runtime/native.c` with zero `tools/patches.py` / `GAMELIB_ID` impact; park `tools/patches.py` Recompiled parity for a future intentional `GAMELIB_ID` release window*).
+  - **Wave 3 — Deferred Stage `S15` (`PLG110` / `Mali-G1-Ultra`):** Wide Color Gamut (`Display P3` / `10-bit SDR P3`), Direct `90°/270°` Pre-Rotation + `FP16` post-shaders, and 64-bit `CRC32C` WT filter + G1 pacer hysteresis.
 
 ### B. Active Dual-Mali Engineering Roadmap
 
