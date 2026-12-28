@@ -151,8 +151,9 @@ bool pipe_manifest_open(PipeManifest *m, const char *path, const PipeManifestEnv
             bool want_fp16 = (env->reserved_flags & 4u) != 0;
             bool want_roaa = (env->vk_flags & 32u) != 0;
             bool want_eds3_dc = (env->vk_flags & 128u) != 0;
-            /* Compatible across EDS3/HDR/ROAA toggles as long as dyn_vi (bit 16) & eds (bit 2) & eds2 (bit 4) match. */
-            bool core_compat = ((hdr.vk_flags & (1u | 2u | 4u | 8u | 16u)) == (env->vk_flags & (1u | 2u | 4u | 8u | 16u)));
+            /* Compatible across HDR/ROAA/EDS3-depth-clamp toggles as long as dyn_vi/eds/eds2/eds3_blend/eds3_poly_a2c match. */
+            bool core_compat = ((hdr.vk_flags & (1u | 2u | 4u | 8u | 16u | 256u | 512u)) ==
+                                (env->vk_flags & (1u | 2u | 4u | 8u | 16u | 256u | 512u)));
             size_t rec_disk_sz = offsetof(PipeManifestRec, baked) + env->baked_size;
             size_t pay_sz = (size_t)hdr.count * rec_disk_sz;
             uint8_t *buf = core_compat ? (uint8_t *)malloc(pay_sz) : NULL;
@@ -375,6 +376,61 @@ void pipe_manifest_mark_compiled(PipeManifest *m, const uint32_t *indices, uint3
             m->dirty_gen++;
         }
     }
+    pthread_mutex_unlock(&m->lock);
+}
+
+void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env) {
+    if (!m || !env || !atomic_load_explicit(&m->open_ok, memory_order_acquire)) return;
+    uint32_t want = pipe_manifest_compute_epoch(env);
+    pthread_mutex_lock(&m->lock);
+    if (m->cur_epoch == want && m->env.hdr_mode == env->hdr_mode &&
+        m->env.reserved_flags == env->reserved_flags && m->env.vk_flags == env->vk_flags) {
+        pthread_mutex_unlock(&m->lock);
+        return;
+    }
+    bool want_fp16 = (env->reserved_flags & 4u) != 0;
+    bool want_roaa = (env->vk_flags & 32u) != 0;
+    bool want_eds3_dc = (env->vk_flags & 128u) != 0;
+    m->env = *env;
+    m->cur_epoch = want;
+    /* Rebuild hash index after re-hydrating records in-place so dedup stays consistent. */
+    if (m->idx_hash && m->idx_slot && m->idx_cap) {
+        memset(m->idx_hash, 0, m->idx_cap * sizeof *m->idx_hash);
+        memset(m->idx_slot, 0, m->idx_cap * sizeof *m->idx_slot);
+    }
+    uint32_t out_n = 0;
+    size_t mask = m->idx_cap ? (m->idx_cap - 1u) : 0u;
+    for (uint32_t i = 0; i < m->count; i++) {
+        PipeManifestRec r = m->recs[i];
+        pso_synth_rehydrate_record(&r, want_fp16, want_roaa, want_eds3_dc, env->baked_size);
+        r.compiled_epoch = 0;
+        uint64_t h = pm_rec_hash(r.vs_spv_hash, r.fs_spv_hash, r.baked, env->baked_size);
+        bool dup = false;
+        if (m->idx_cap) {
+            size_t pos = (size_t)(h & mask);
+            while (m->idx_slot[pos]) {
+                uint32_t si = m->idx_slot[pos] - 1u;
+                if (m->idx_hash[pos] == h && m->recs[si].vs_spv_hash == r.vs_spv_hash &&
+                    m->recs[si].fs_spv_hash == r.fs_spv_hash &&
+                    memcmp(m->recs[si].baked, r.baked, env->baked_size) == 0) {
+                    dup = true;
+                    break;
+                }
+                pos = (pos + 1u) & mask;
+            }
+            if (!dup) {
+                m->recs[out_n] = r;
+                m->idx_hash[pos] = h;
+                m->idx_slot[pos] = out_n + 1u;
+                out_n++;
+            }
+        } else {
+            m->recs[out_n++] = r;
+        }
+    }
+    m->count = out_n;
+    m->dirty = true;
+    m->dirty_gen++;
     pthread_mutex_unlock(&m->lock);
 }
 

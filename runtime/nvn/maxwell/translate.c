@@ -4229,7 +4229,7 @@ static bool mw_op_is_int_consumer(uint64_t w) {
     if ((w & 0xf800000000000000ull) == 0x3000000000000000ull &&
         (hi16 >= 0x3400u && hi16 <= 0x37ffu)) return true; /* XMAD imm */
     if ((w & 0xfe00000000000000ull) == 0x4e00000000000000ull ||
-        (w & 0xff00000000000000ull) == 0x5b00000000000000ull) return true; /* XMAD cbuf/reg */
+        (w & 0xffc0000000000000ull) == 0x5b00000000000000ull) return true; /* XMAD cbuf/reg (0x5b00..0x5b3f only, not FSET/FSETP/ISETP) */
     if ((w & 0xffc0000000000000ull) == 0x3800000000000000ull ||
         (w & 0xffc0000000000000ull) == 0x5c00000000000000ull) {
         uint32_t sub = (uint32_t)((w >> 48) & 0x3ffu);
@@ -4345,6 +4345,11 @@ uint8_t maxwell_infer_int_out_mask(const uint8_t *blob, size_t max_size) {
         saw = true;
         int d = (int)bits(w, 0, 8);
         if (d >= 255) continue;
+        /* Exclude predicate-writing compare/logic ops (FSETP/ISETP/PSETP/DSETP/HSET2P) whose bits[0..7] hold predicates, not GPR d. */
+        uint32_t hi16 = (uint32_t)(w >> 48);
+        if ((hi16 >= 0x5b50u && hi16 <= 0x5bdcu) || (hi16 >= 0x3660u && hi16 <= 0x36ffu) ||
+            (hi16 >= 0x5088u && hi16 <= 0x509fu))
+            continue;
         if (opm64(w, 0x5c98000000000000ull, 0xffff000000000000ull)) {
             int rb = (int)bits(w, 20, 8);
             reg_kind[d] = (rb < 255) ? reg_kind[rb] : 0;

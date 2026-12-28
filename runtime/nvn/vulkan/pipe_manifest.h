@@ -109,6 +109,9 @@ uint32_t pipe_manifest_snapshot_uncompiled(PipeManifest *m, bool pcache_empty, P
 /* Marks compiled indices with cur_epoch after vkCreateGraphicsPipelines succeeds. */
 void pipe_manifest_mark_compiled(PipeManifest *m, const uint32_t *indices, uint32_t n);
 
+/* Synchronize manifest epoch & re-hydrate records in-place after a live Settings toggle (SDR <-> P3/HDR10). */
+void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env);
+
 /* Global Vulkan runtime singleton helpers. */
 bool vk_pipe_manifest_init(const PipeManifestEnv *env);
 PipeManifest *vk_pipe_manifest_global(void);

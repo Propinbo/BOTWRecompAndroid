@@ -106,6 +106,8 @@ bool pso_synth_validate_rec(const PipeManifestRec *rec, const PsoSynthProfile *p
     if (prof->eds && bk.fx.on) return false;
     if (prof->eds2 && bk.prim_restart) return false;
     if (prof->eds3_depth_clamp && bk.depth_clamp) return false;
+    if (prof->eds3_blend && bk.blend_on) return false;
+    if (prof->eds3_poly_a2c && (bk.a2c || bk.poly_fill)) return false;
     if (prof->dyn_vi && (bk.attr_mask != 0 || bk.used_streams != 0)) return false;
     if (!vk_rp_key_valid(bk.rp_roaa_mode, bk.rp_subpass)) return false;
     if (!prof->classic_roaa && (bk.rp_roaa_mode != VK_RP_ROAA_NONE || bk.rp_subpass != 0)) return false;
@@ -118,6 +120,7 @@ bool pso_synth_validate_rec(const PipeManifestRec *rec, const PsoSynthProfile *p
     for (uint32_t i = 0; i < bk.ncolor; i++) {
         VkFormat cf = bk.color[i];
         bool blend_i = ((bk.blend_on >> i) & 1u) != 0;
+        if (prof->eds3_blend && bk.write_mask[i] != 0) return false;
         if (cf == VK_FORMAT_UNDEFINED) {
             if (blend_i || bk.write_mask[i] != 0) return false;
             continue;
@@ -139,11 +142,12 @@ bool pso_synth_rehydrate_record(PipeManifestRec *rec, bool fp16_scene, bool clas
 
     bool changed = false;
     uint32_t hdr_mask = (rec->flags & PM_FLAG_HDR_RT_MASK) >> PM_FLAG_HDR_RT_SHIFT;
+    bool is_hdr_out = (rec->flags & PM_FLAG_HDR_OUT_BIT) != 0;
     for (uint32_t i = 0; i < bk.ncolor && i < 8u; i++) {
         if (!((hdr_mask >> i) & 1u)) continue;
         VkFormat want = fp16_scene ? VK_FORMAT_R16G16B16A16_SFLOAT
-                                   : ((bk.depth == VK_FORMAT_UNDEFINED) ? VK_FORMAT_R8G8B8A8_UNORM
-                                                                        : VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+                                   : ((i == 0 && is_hdr_out) ? VK_FORMAT_R8G8B8A8_UNORM
+                                                             : VK_FORMAT_B10G11R11_UFLOAT_PACK32);
         if (bk.color[i] != VK_FORMAT_UNDEFINED && bk.color[i] != want) {
             bk.color[i] = want;
             changed = true;
@@ -166,11 +170,19 @@ bool pso_synth_rehydrate_record(PipeManifestRec *rec, bool fp16_scene, bool clas
 }
 
 uint32_t pso_synth_budget_from_pcache_limit(size_t pcache_limit_bytes) {
-    /* Empirical Mali r54p1 footprint is ~3.3 KiB/PSO; cap conservatively with wide headroom under #858. */
+    /* Empirical Mali r54p1 mixed uber-shader + VFX average is ~11 KiB/PSO; scale linearly below 64 MiB
+     * so low LARECOMP_PCACHE_MAX_MB values never overshoot pcache_save_limit(), capping at 6500 (~72 MiB) on 192 MiB. */
     size_t mb = pcache_limit_bytes >> 20;
-    if (mb <= 64u) return 3200u;
-    if (mb <= 128u) return 6400u;
-    return 12000u;
+    if (mb == 0) return 0u;
+    if (mb < 64u) {
+        size_t cap = mb * 35u;
+        if (cap < 64u) cap = 64u;
+        if (cap > 2200u) cap = 2200u;
+        return (uint32_t)cap;
+    }
+    if (mb <= 64u) return 2200u;
+    if (mb <= 128u) return 4200u;
+    return 6500u;
 }
 
 static bool emit_candidate(const PsoShaderMeta *m, const PsoSynthProfile *prof,
@@ -188,7 +200,7 @@ static bool emit_candidate(const PsoShaderMeta *m, const PsoSynthProfile *prof,
     bk.stencil = stencil;
     for (uint32_t i = 0; i < ncolor && i < 8u; i++) {
         bk.color[i] = color[i];
-        if (color[i] != VK_FORMAT_UNDEFINED) {
+        if (!prof->eds3_blend && color[i] != VK_FORMAT_UNDEFINED) {
             uint32_t wm = (m->fs_out_mask >> (i * 4u)) & 0xFu;
             bk.write_mask[i] = wm ? wm : 0xFu;
         }
@@ -212,6 +224,7 @@ static bool emit_candidate(const PsoShaderMeta *m, const PsoSynthProfile *prof,
     rec.compiled_epoch = 0;
     rec.flags = PM_FLAG_TIER_SYNTH |
                 (((uint32_t)hdr_rt_mask << PM_FLAG_HDR_RT_SHIFT) & PM_FLAG_HDR_RT_MASK) |
+                ((m->archive_role == PSO_ROLE_LAYOUT_UI) ? PM_FLAG_HDR_OUT_BIT : 0u) |
                 ((bk.rp_roaa_mode != VK_RP_ROAA_NONE) ? PM_FLAG_ROAA : 0u);
     memcpy(rec.baked, &bk, sizeof bk);
 

@@ -78,6 +78,7 @@ void vk_pipe_manifest_record_live(uint64_t vs_spv_hash, uint64_t fs_spv_hash, ui
 size_t vk_pipeline_cache_save_limit(void) { return 192u * 1024u * 1024u; }
 size_t vk_pipeline_cache_current_bytes(void) { return 0; }
 void vk_driver_banner_str(char *out, size_t cap) { if (out && cap) out[0] = 0; }
+void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env) { (void)m; (void)env; }
 void vk_pipe_manifest_flush(void) {}
 uint32_t pipe_manifest_count(PipeManifest *m) { (void)m; return 0; }
 uint32_t pipe_manifest_count_uncompiled(PipeManifest *m, bool pcache_empty) { (void)m; (void)pcache_empty; return 0; }

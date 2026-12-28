@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host structural verification for S13 shader_cache.pack, PipeManifest, romfs precompiler, and 11-locale i18n."""
+"""Host structural verification for S13/S16 shader_cache.pack, PipeManifest, romfs precompiler, and 12-locale i18n."""
 import os
 import re
 

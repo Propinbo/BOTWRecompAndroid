@@ -40,12 +40,16 @@ static PsoSynthProfile make_mali_g1_profile(bool fp16_scene) {
 }
 
 static void test_budget_scaling(void) {
-    uint32_t low = pso_synth_budget_from_pcache_limit(64u * 1024u * 1024u);
-    uint32_t mid = pso_synth_budget_from_pcache_limit(128u * 1024u * 1024u);
+    uint32_t zero = pso_synth_budget_from_pcache_limit(0u);
+    uint32_t tiny = pso_synth_budget_from_pcache_limit(16u * 1024u * 1024u);
+    uint32_t low  = pso_synth_budget_from_pcache_limit(64u * 1024u * 1024u);
+    uint32_t mid  = pso_synth_budget_from_pcache_limit(128u * 1024u * 1024u);
     uint32_t high = pso_synth_budget_from_pcache_limit(192u * 1024u * 1024u);
+    assert(zero == 0u);
+    assert(tiny >= 64u && tiny < low);
     assert(low >= 1200u && low < mid);
-    assert(mid < high && high <= 16000u);
-    printf("  [OK] budget scaling: low=%u mid=%u high=%u\n", low, mid, high);
+    assert(mid < high && high <= 8000u);
+    printf("  [OK] budget scaling: tiny=%u low=%u mid=%u high=%u\n", tiny, low, mid, high);
 }
 
 static void test_zero_failure_and_roaa_synthesis(void) {

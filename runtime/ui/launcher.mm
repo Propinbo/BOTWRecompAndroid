@@ -2487,7 +2487,6 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
     ImGui::Dummy(ImVec2(0, 0));
 }
 
-#ifdef __ANDROID__
 static PrecompileStatus g_pc_status;
 static bool g_pc_status_dirty = true;
 static bool g_manual_precompile_req = false;
@@ -2503,6 +2502,9 @@ static void launcher_run_precompile_modal(ImGuiIO &io, bool manual_from_home) {
     bool shot_taken = false;
     const char *modal_shot = getenv("LARECOMP_PRECOMPILE_SHOT_PATH");
     while (!detached) {
+        PrecompileProgress pr;
+        vk_precompile_get_progress(&pr);
+        if (pr.done) break;
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             ImGui_ImplSDL3_ProcessEvent(&ev);
@@ -2510,16 +2512,16 @@ static void launcher_run_precompile_modal(ImGuiIO &io, bool manual_from_home) {
                 vk_precompile_stop_and_drain();
                 exit(0);
             }
-            if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
-                (ev.gbutton.button == SDL_GAMEPAD_BUTTON_EAST || ev.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH)) {
+            bool cancel_btn = (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && ev.gbutton.button == SDL_GAMEPAD_BUTTON_EAST) ||
+                              (ev.type == SDL_EVENT_KEY_DOWN &&
+                               (ev.key.key == SDLK_AC_BACK || ev.key.key == SDLK_ESCAPE));
+            if (cancel_btn && pr.elapsed_ms >= 250u) {
                 if (manual_from_home) vk_precompile_stop_and_drain();
                 else vk_precompile_detach_to_background();
                 detached = true;
             }
         }
-        PrecompileProgress pr;
-        vk_precompile_get_progress(&pr);
-        if (pr.done || detached) break;
+        if (detached) break;
         const char *skip_e = getenv("LARECOMP_PRECOMPILE_SKIP_MS");
         uint32_t skip_ms = (!manual_from_home && skip_e && *skip_e) ? (uint32_t)strtoul(skip_e, NULL, 10) : 0u;
         if (skip_ms && pr.elapsed_ms >= skip_ms) {
@@ -2553,7 +2555,7 @@ static void launcher_run_precompile_modal(ImGuiIO &io, bool manual_from_home) {
         }
         bg->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(8, 12, 18, 205));
 
-        ImVec2 card(640 * s, 326 * s);
+        ImVec2 card(fminf(640 * s, ds.x - 32 * s), 344 * s);
         ImGui::SetNextWindowPos(ImVec2((ds.x - card.x) * 0.5f, (ds.y - card.y) * 0.5f));
         ImGui::SetNextWindowSize(card);
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.11f, 0.13f, 0.95f));
@@ -2601,27 +2603,23 @@ static void launcher_run_precompile_modal(ImGuiIO &io, bool manual_from_home) {
         ImGui::PopStyleColor();
         ImGui::Spacing();
         if (pr.stage == PRECOMPILE_STAGE_PIPELINES) {
+            ImGui::Text("%s %u / %u   ·   %s %u",
+                        tr("Compiled:"), pr.pipes_done, pr.pipes_total,
+                        tr("Failed:"), pr.pipes_failed);
             if (pr.eta_sec > 0)
-                ImGui::Text("%s %u / %u   ·   %s %u   ·   %s %.1f MB   ·   %s ~%us",
-                            tr("Compiled:"), pr.pipes_done, pr.pipes_total,
-                            tr("Failed:"), pr.pipes_failed,
-                            tr("Cache:"), pr.cache_mb_x10 / 10.0f,
-                            tr("ETA:"), pr.eta_sec);
+                ImGui::TextColored(ImVec4(0.72f, 0.80f, 0.77f, 1.0f), "%s %.1f MB   ·   %s ~%us",
+                                   tr("Cache:"), pr.cache_mb_x10 / 10.0f, tr("ETA:"), pr.eta_sec);
             else
-                ImGui::Text("%s %u / %u   ·   %s %u   ·   %s %.1f MB",
-                            tr("Compiled:"), pr.pipes_done, pr.pipes_total,
-                            tr("Failed:"), pr.pipes_failed,
-                            tr("Cache:"), pr.cache_mb_x10 / 10.0f);
+                ImGui::TextColored(ImVec4(0.72f, 0.80f, 0.77f, 1.0f), "%s %.1f MB",
+                                   tr("Cache:"), pr.cache_mb_x10 / 10.0f);
         } else {
+            ImGui::Text("%s %u / %u", tr("Shaders:"), pr.shaders_done, pr.shaders_total);
             if (pr.eta_sec > 0)
-                ImGui::Text("%s %u / %u   ·   %s %.1f MB   ·   %s ~%us",
-                            tr("Shaders:"), pr.shaders_done, pr.shaders_total,
-                            tr("Cache:"), pr.cache_mb_x10 / 10.0f,
-                            tr("ETA:"), pr.eta_sec);
+                ImGui::TextColored(ImVec4(0.72f, 0.80f, 0.77f, 1.0f), "%s %.1f MB   ·   %s ~%us",
+                                   tr("Cache:"), pr.cache_mb_x10 / 10.0f, tr("ETA:"), pr.eta_sec);
             else
-                ImGui::Text("%s %u / %u   ·   %s %.1f MB",
-                            tr("Shaders:"), pr.shaders_done, pr.shaders_total,
-                            tr("Cache:"), pr.cache_mb_x10 / 10.0f);
+                ImGui::TextColored(ImVec4(0.72f, 0.80f, 0.77f, 1.0f), "%s %.1f MB",
+                                   tr("Cache:"), pr.cache_mb_x10 / 10.0f);
         }
         ImGui::Spacing();
         ImGui::Spacing();
@@ -2655,7 +2653,6 @@ static void launcher_run_precompile_modal(ImGuiIO &io, bool manual_from_home) {
     }
     g_pc_status_dirty = true;
 }
-#endif
 
 static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *page, bool *play, float s) {
     using namespace ui;
@@ -2977,7 +2974,7 @@ extern "C" void launcher_run(const char *root) {
     const char *fonts[] = {getenv("LARECOMP_LAUNCHER_FONT") ? getenv("LARECOMP_LAUNCHER_FONT") : "",  // (test)
                            own.c_str(), "fonts/nintendo_udsgr_std_003.ttf", "/System/Library/Fonts/Avenir Next.ttc",
                            "/System/Library/Fonts/Helvetica.ttc", "C:/Windows/Fonts/segoeui.ttf"};
-    static const ImWchar ranges[] = {0x20, 0xFF, 0x2039, 0x203A, 0x2192, 0x2192, 0x2713, 0x2713, 0x25B8, 0x25B8, 0};  // + ‹ › → ✓ ▸
+    static const ImWchar ranges[] = {0x20, 0xFF, 0x2013, 0x2014, 0x2039, 0x203A, 0x2192, 0x2192, 0x2713, 0x2713, 0x25B8, 0x25B8, 0};  // + – — ‹ › → ✓ ▸
     for (const char *p : fonts) {
         if (g_font_menu || !*p || !file_exists(p)) continue;
         bool b2 = p == own.c_str() || getenv("LARECOMP_LAUNCHER_FONT");

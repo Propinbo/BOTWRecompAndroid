@@ -38,6 +38,7 @@ enum {
     PM_FLAG_HDR_RT_SHIFT  = 2u,        /* bits[2..9]: bitmask of color slots promoted to RGBA16F in HDR10/SDR-P3 */
     PM_FLAG_HDR_RT_MASK   = 0xFFu << 2,
     PM_FLAG_ROAA          = 1u << 10,  /* record targets a classic ROAA subpass */
+    PM_FLAG_HDR_OUT_BIT   = 1u << 11,  /* promoted RT slot 0 is RS_OUT (RGBA8 in SDR) rather than RS_SCENE (B10G11R11) */
 };
 
 /* Callback checking whether the live GPU supports `fmt` as color/depth (and blendable if need_blend). */
@@ -53,7 +54,7 @@ typedef struct {
     bool eds3_blend;         /* true when EDS3 ColorBlendEnable/Equation/WriteMask are enabled (Turnip) */
     bool eds3_poly_a2c;      /* true when EDS3 PolygonMode + AlphaToCoverageEnable are enabled (Turnip) */
     uint32_t baked_size;     /* exact sizeof(PipeKey) - offsetof(PipeKey, color) */
-    uint32_t max_synth_psos; /* RAM-tiered PSO count cap (e.g. 4200 high-RAM, 2800 mid, 1600 low) */
+    uint32_t max_synth_psos; /* RAM-tiered PSO count cap (e.g. 6500 high-RAM, 4200 mid, 2200 low) */
     PsoFormatCheckFn format_ok;
 } PsoSynthProfile;
 
@@ -122,7 +123,7 @@ bool pso_synth_validate_rec(const PipeManifestRec *rec, const PsoSynthProfile *p
 bool pso_synth_rehydrate_record(PipeManifestRec *rec, bool fp16_scene, bool classic_roaa,
                                 bool eds3_depth_clamp, uint32_t baked_size);
 
-/* Compute RAM-tiered max Tier-2 PSO cap from pcache_save_limit() bytes (assuming ~20 KiB/PSO with headroom). */
+/* Compute RAM-tiered max Tier-2 PSO cap from pcache_save_limit() bytes (linear below 64 MiB). */
 uint32_t pso_synth_budget_from_pcache_limit(size_t pcache_limit_bytes);
 
 /* Synthesize canonical Tier-2 PipeManifestRec entries for one shader pair into out_recs[0..max_out).

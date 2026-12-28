@@ -1228,16 +1228,16 @@ static void create_device(void) {
         f13.pipelineCreationCacheControl = pcc_enable_v13;
     LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
 
-    /* VK_EXT_extended_dynamic_state3 (VUID-07449): enable DepthClampEnable only when BOTH
-     * extendedDynamicState3DepthClampEnable and core depthClamp are supported; gate Turnip-only
-     * blend/polygon/a2c bits strictly per individual feature bit. */
+    /* VK_EXT_extended_dynamic_state3 (VUID-07449): enable DepthClampEnable by default strictly on
+     * validated Mali-G1-Ultra (0xe8800010, r54p1+), with LARECOMP_EDS3=1 opt-in on other GPUs;
+     * Turnip blend/polygon/a2c remain opt-in (LARECOMP_EDS3_BLEND=1) gated per feature bit + fillModeNonSolid. */
     const char *eds3_env = getenv("LARECOMP_EDS3");
     bool no_eds3 = env_on("LARECOMP_NO_EDS3") || (eds3_env && *eds3_env && atoi(eds3_env) == 0);
+    bool is_g1_ultra = (g_vk.props.vendorID == 0x13B5u && g_vk.props.deviceID == 0xe8800010u &&
+                        driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY && vk_arm_driver_major(driver.driverInfo) >= 54);
     bool want_eds3_dc = !no_eds3 && g_vk.eds && have_eds3_ext &&
                         eds3_have.extendedDynamicState3DepthClampEnable && have.features.depthClamp &&
-                        (driver.driverID == VK_DRIVER_ID_MESA_TURNIP ||
-                         (driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY && vk_arm_driver_major(driver.driverInfo) >= 49) ||
-                         (eds3_env && *eds3_env && atoi(eds3_env) != 0));
+                        (is_g1_ultra || (eds3_env && *eds3_env && atoi(eds3_env) != 0));
     bool want_eds3_blend = !no_eds3 && g_vk.eds && have_eds3_ext &&
                            driver.driverID == VK_DRIVER_ID_MESA_TURNIP &&
                            env_on("LARECOMP_EDS3_BLEND") &&
@@ -1247,6 +1247,7 @@ static void create_device(void) {
     bool want_eds3_pa = !no_eds3 && g_vk.eds && have_eds3_ext &&
                         driver.driverID == VK_DRIVER_ID_MESA_TURNIP &&
                         env_on("LARECOMP_EDS3_BLEND") &&
+                        have.features.fillModeNonSolid &&
                         eds3_have.extendedDynamicState3PolygonMode &&
                         eds3_have.extendedDynamicState3AlphaToCoverageEnable;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_f = {
@@ -1258,17 +1259,17 @@ static void create_device(void) {
         .extendedDynamicState3ColorBlendEquation = want_eds3_blend ? VK_TRUE : VK_FALSE,
         .extendedDynamicState3ColorWriteMask = want_eds3_blend ? VK_TRUE : VK_FALSE,
     };
-    g_vk.eds3_depth_clamp = want_eds3_dc;
-    g_vk.eds3_blend = want_eds3_blend;
-    g_vk.eds3_poly_a2c = want_eds3_pa;
+    g_vk.eds3_depth_clamp = false;
+    g_vk.eds3_blend = false;
+    g_vk.eds3_poly_a2c = false;
     if ((want_eds3_dc || want_eds3_blend || want_eds3_pa) && n_ext < sizeof ext / sizeof ext[0]) {
         ext[n_ext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
         eds3_f.pNext = f.pNext;
         f.pNext = &eds3_f;
+        g_vk.eds3_depth_clamp = want_eds3_dc;
+        g_vk.eds3_blend = want_eds3_blend;
+        g_vk.eds3_poly_a2c = want_eds3_pa;
     }
-    static char s_driver_banner[160];
-    snprintf(s_driver_banner, sizeof s_driver_banner, "%s (%s)",
-             g_vk.props.deviceName, driver.driverInfo[0] ? driver.driverInfo : driver.driverName);
 #endif
     if (have_hdr_metadata && n_ext < sizeof ext / sizeof ext[0]) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     float prio = 1.0f;
@@ -1489,12 +1490,12 @@ static size_t pcache_save(void) {
     return wrote;
 }
 
-// (one save at a time: the autosave's thread and quick_exit_handler write the same .tmp)
+// (one save/merge/query at a time: autosave thread, quick_exit_handler, and AOT worker merges share g_vk.pcache)
+static pthread_mutex_t pcache_op_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t pcache_save_locked(void) {
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&pcache_op_lock);
     size_t wrote = pcache_save();
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&pcache_op_lock);
     return wrote;
 }
 void vk_pipeline_cache_save(void) { pcache_save_locked(); }
@@ -1506,11 +1507,21 @@ bool vk_pipeline_cache_save_checked(size_t *out_written) {
 size_t vk_pipeline_cache_save_limit(void) { return pcache_save_limit(); }
 size_t vk_pipeline_cache_current_bytes(void) {
     if (!g_vk.dev || !g_vk.pcache) return 0;
+    pthread_mutex_lock(&pcache_op_lock);
     size_t sz = 0;
-    return (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS) ? sz : 0;
+    VkResult r = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL);
+    pthread_mutex_unlock(&pcache_op_lock);
+    return (r == VK_SUCCESS) ? sz : 0;
 }
 
 // ================================================================== swapchain
+bool vk_pipeline_cache_merge_from(VkPipelineCache src) {
+    if (!g_vk.dev || !g_vk.pcache || !src) return false;
+    pthread_mutex_lock(&pcache_op_lock);
+    VkResult r = vkMergePipelineCaches(g_vk.dev, g_vk.pcache, 1, &src);
+    pthread_mutex_unlock(&pcache_op_lock);
+    return r == VK_SUCCESS;
+}
 void vk_driver_banner_str(char *out, size_t cap) {
     if (!out || !cap) return;
     if (!g_vk.phys) { snprintf(out, cap, "Vulkan"); return; }

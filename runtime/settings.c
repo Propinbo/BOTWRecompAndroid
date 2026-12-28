@@ -823,7 +823,7 @@ int settings_eff_color_gamut(void) {
         atomic_store_explicit(&c, env, memory_order_relaxed);
     }
 #else
-    env = parse_gamut_env(getenv("LARECOMP_COLOR_GAMUT"));
+    env = settings_parse_gamut_str(getenv("LARECOMP_COLOR_GAMUT"));
 #endif
     int v = env >= 0 ? env : __atomic_load_n(&g_settings.color_gamut, __ATOMIC_RELAXED);
     return (v >= GAMUT_REC709 && v <= GAMUT_P3_VIVID) ? v : GAMUT_REC709;

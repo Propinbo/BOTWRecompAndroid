@@ -980,6 +980,7 @@ static struct {
     char profile_label[48];
     _Atomic int low_space;
     _Atomic int stale;  /* the shader settings aren't env's any more */
+    _Atomic int save_failed;
     _Atomic uint64_t start_ns;
 
     _Atomic int stage;
@@ -997,12 +998,23 @@ static struct {
     _Atomic int abort_flag;
     _Atomic int done_flag;
 
+    pthread_mutex_t meta_lock;
+    pthread_mutex_t fg_lock;
+    pthread_cond_t fg_cond;
+    int fg_merge_workers;
+
     pthread_mutex_t synth_lock;
     PsoShaderMeta *synth_metas;
     uint32_t synth_count;
     uint32_t synth_cap;
     PsoMaterialHints mat_hints;
-} g_pc = {.lock = PTHREAD_MUTEX_INITIALIZER, .synth_lock = PTHREAD_MUTEX_INITIALIZER};
+} g_pc = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .meta_lock = PTHREAD_MUTEX_INITIALIZER,
+    .fg_lock = PTHREAD_MUTEX_INITIALIZER,
+    .fg_cond = PTHREAD_COND_INITIALIZER,
+    .synth_lock = PTHREAD_MUTEX_INITIALIZER,
+};
 
 static bool pc_synth_enabled(void) {
     const char *e = getenv("LARECOMP_AOT_PSO_SYNTH");
@@ -1013,7 +1025,7 @@ static bool pc_synth_enabled(void) {
 static void pc_format_profile_label(const VkPrecompileEnv *env, char *out, size_t cap) {
     if (!out || !cap) return;
     bool p3 = (g_settings.color_gamut != 0);
-    if (g_vk.hdr_active || (env && env->hdr_mode == 1u)) {
+    if (g_vk.hdr_active) {
         snprintf(out, cap, p3 ? "HDR10 · Display P3" : "HDR10");
     } else if (g_vk.wcg_sdr_active || (env && env->fp16_scene)) {
         snprintf(out, cap, "10-bit SDR · Display P3");
@@ -1058,10 +1070,7 @@ static void pc_update_rss(void) {
                                                                memory_order_relaxed, memory_order_relaxed)) {}
 }
 
-static void pc_update_eta_and_cache_mb(uint64_t stage_t0_ns, uint32_t done, uint32_t total) {
-    size_t cbytes = vk_pipeline_cache_current_bytes();
-    uint32_t mb_x10 = (uint32_t)((cbytes * 10ull + (1ull << 19)) >> 20);
-    atomic_store_explicit(&g_pc.cache_mb_x10, mb_x10, memory_order_relaxed);
+static void pc_update_eta(uint64_t stage_t0_ns, uint32_t done, uint32_t total) {
     if (done >= 8u && total > done && stage_t0_ns) {
         uint64_t el_ns = pc_now_ns() - stage_t0_ns;
         double rate = (double)done / (el_ns > 1000000ull ? (double)el_ns / 1e9 : 0.001);
@@ -1182,7 +1191,7 @@ static bool pc_process_pair_variant(void *sc_comp, void *sc_opts, ShaderPack *pk
                              g_pc.env.meta_build_id, &fh1, &fh2) &&
                 shader_pack_peek_smeta(pk, fh1, fh2, STAGE_FRAGMENT, NULL, &cached_fs_spv) &&
                 vk_spirv_has_cached(cached_fs_spv)) {
-                if (record_meta && g_pc.need_synth) {
+                if (record_meta && g_pc.need_synth && fs_int_mask == 0) {
                     size_t vsz = 0, fsz = 0;
                     uint8_t *vmb = shader_pack_load(pk, SHADER_PACK_KIND_SMETA_V6, pair_h1, pair_h2, &vsz, NULL, NULL);
                     uint8_t *fmb = shader_pack_load(pk, SHADER_PACK_KIND_SMETA_V6, fh1, fh2, &fsz, NULL, NULL);
@@ -1293,7 +1302,7 @@ static bool pc_process_pair_variant(void *sc_comp, void *sc_opts, ShaderPack *pk
                 pc_store_smeta_pack(pk, fh1, fh2, STAGE_FRAGMENT, nds && fi_nds ? fi_nds : fi, nds ? nds_spv_h : fs_spv_h,
                                     false, fs_gather);
         }
-        if (record_meta && g_pc.need_synth) {
+        if (record_meta && g_pc.need_synth && fs_int_mask == 0) {
             PsoShaderMeta sm = {0};
             sm.vs_spv_hash = vs_spv_h;
             sm.fs_spv_hash = fs_spv_h;
@@ -1392,8 +1401,8 @@ static void *shader_worker_fn(void *arg_p) {
         uint32_t done = atomic_fetch_add_explicit(&g_pc.shaders_done, 1u, memory_order_relaxed) + 1u;
         if ((i & 63u) == 0u) {
             pc_update_rss();
-            pc_update_eta_and_cache_mb(ctx->stage_t0_ns, done,
-                                       atomic_load_explicit(&g_pc.shaders_total, memory_order_relaxed));
+            pc_update_eta(ctx->stage_t0_ns, done,
+                          atomic_load_explicit(&g_pc.shaders_total, memory_order_relaxed));
         }
     }
 
@@ -1444,6 +1453,7 @@ typedef struct {
     uint32_t *indices;
     uint32_t total;
     uint32_t batch_sz;
+    uint32_t merge_every;
     uint64_t stage_t0_ns;
     size_t pcache_soft_cap;
     _Atomic uint32_t next_off;
@@ -1461,15 +1471,19 @@ typedef struct {
 } PipeWorkerArg;
 
 static bool pc_merge_and_maybe_checkpoint(PipeWorkerCtx *ctx, VkPipelineCache *worker_pcache,
-                                          bool recreate_after, uint32_t local_built) {
+                                          bool recreate_after, uint32_t local_built,
+                                          PipeManifest *pm, const uint32_t *pending_ok, uint32_t pending_n) {
     if (!worker_pcache || *worker_pcache == VK_NULL_HANDLE) return false;
     pthread_mutex_lock(&ctx->merge_lock);
-    VkResult mr = vkMergePipelineCaches(g_vk.dev, g_vk.pcache, 1, worker_pcache);
+    bool merged = vk_pipeline_cache_merge_from(*worker_pcache);
     vkDestroyPipelineCache(g_vk.dev, *worker_pcache, NULL);
     *worker_pcache = VK_NULL_HANDLE;
 
-    if (mr != VK_SUCCESS)
-        PC_LOG("[precompile] vkMergePipelineCaches returned %d\n", (int)mr);
+    if (!merged) {
+        PC_LOG("[precompile] vkMergePipelineCaches failed\n");
+    } else if (pm && pending_ok && pending_n > 0) {
+        pipe_manifest_mark_compiled(pm, pending_ok, pending_n);
+    }
 
     size_t cur_bytes = vk_pipeline_cache_current_bytes();
     uint32_t mb_x10 = (uint32_t)((cur_bytes * 10ull + (1ull << 19)) >> 20);
@@ -1485,7 +1499,7 @@ static bool pc_merge_and_maybe_checkpoint(PipeWorkerCtx *ctx, VkPipelineCache *w
     uint32_t since = atomic_fetch_add_explicit(&ctx->compiled_since_save, local_built, memory_order_relaxed) + local_built;
     uint64_t now_ns = pc_now_ns();
     uint64_t last_ns = atomic_load_explicit(&ctx->last_save_ns, memory_order_relaxed);
-    if (since >= 1500u && (now_ns - last_ns) >= 15000000000ull) {
+    if (merged && since >= 1500u && (now_ns - last_ns) >= 15000000000ull) {
         atomic_store_explicit(&ctx->compiled_since_save, 0u, memory_order_relaxed);
         atomic_store_explicit(&ctx->last_save_ns, now_ns, memory_order_relaxed);
         size_t wrote = 0;
@@ -1502,14 +1516,24 @@ static bool pc_merge_and_maybe_checkpoint(PipeWorkerCtx *ctx, VkPipelineCache *w
     }
 
     bool can_continue = recreate_after && !atomic_load_explicit(&ctx->budget_hit, memory_order_acquire) &&
-                        !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire);
+                        !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) &&
+                        !atomic_load_explicit(&g_pc.bg_mode, memory_order_acquire);
     if (can_continue) {
         VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         if (vkCreatePipelineCache(g_vk.dev, &ci, NULL, worker_pcache) != VK_SUCCESS)
             *worker_pcache = VK_NULL_HANDLE;
     }
     pthread_mutex_unlock(&ctx->merge_lock);
-    return mr == VK_SUCCESS;
+    return merged;
+}
+
+static void pc_fg_worker_release(bool *has_fg_slot) {
+    if (!has_fg_slot || !*has_fg_slot) return;
+    *has_fg_slot = false;
+    pthread_mutex_lock(&g_pc.fg_lock);
+    if (g_pc.fg_merge_workers > 0) g_pc.fg_merge_workers--;
+    if (g_pc.fg_merge_workers == 0) pthread_cond_broadcast(&g_pc.fg_cond);
+    pthread_mutex_unlock(&g_pc.fg_lock);
 }
 
 static void *pipe_worker_fn(void *arg_p) {
@@ -1522,60 +1546,95 @@ static void *pipe_worker_fn(void *arg_p) {
     snprintf(tname, sizeof tname, "pc-pipe-%u", wid);
     pthread_setname_np(pthread_self(), tname);
 
-    /* Lock-free per-worker temporary VkPipelineCache (merged into g_vk.pcache every 512 PSOs & on exit). */
+    /* Foreground workers compile into private VkPipelineCaches (strictly zero gameplay concurrency on g_vk.pcache);
+     * on detach to background, all foreground workers merge & release before gameplay starts, and wid==0 switches
+     * to direct g_vk.pcache compilation (never calling vkMergePipelineCaches concurrently with live gameplay). */
     VkPipelineCache worker_pcache = VK_NULL_HANDLE;
-    VkPipelineCacheCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    if (vkCreatePipelineCache(g_vk.dev, &pci, NULL, &worker_pcache) != VK_SUCCESS)
-        worker_pcache = VK_NULL_HANDLE;
+    bool has_fg_slot = false;
+    if (!atomic_load_explicit(&g_pc.bg_mode, memory_order_acquire)) {
+        VkPipelineCacheCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        if (vkCreatePipelineCache(g_vk.dev, &pci, NULL, &worker_pcache) == VK_SUCCESS &&
+            worker_pcache != VK_NULL_HANDLE) {
+            pthread_mutex_lock(&g_pc.fg_lock);
+            g_pc.fg_merge_workers++;
+            has_fg_slot = true;
+            pthread_mutex_unlock(&g_pc.fg_lock);
+        } else {
+            return NULL; /* Do not mix direct g_vk.pcache writes while sibling workers merge */
+        }
+    }
 
     bool bg_pinned = false;
     PipeManifest *pm = vk_pipe_manifest_global();
-    uint32_t tried[128];
+    uint32_t pending_ok[512];
+    uint32_t pending_n = 0;
     uint32_t local_since_merge = 0;
 
     while (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) &&
            !atomic_load_explicit(&ctx->budget_hit, memory_order_acquire)) {
         uint32_t step = ctx->batch_sz;
         if (atomic_load_explicit(&g_pc.bg_mode, memory_order_acquire)) {
+            if (worker_pcache != VK_NULL_HANDLE) {
+                pc_merge_and_maybe_checkpoint(ctx, &worker_pcache, false, local_since_merge, pm, pending_ok, pending_n);
+                pending_n = 0;
+                local_since_merge = 0;
+                pc_fg_worker_release(&has_fg_slot);
+            }
             if (wid > 0) break;
             if (!bg_pinned) { pc_bg_configure_thread(); bg_pinned = true; }
             pc_bg_throttle_step();
             if (atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) break;
             if (step > 8u) step = 8u;
+        } else if (worker_pcache == VK_NULL_HANDLE) {
+            break;
         }
         uint32_t start = atomic_fetch_add_explicit(&ctx->next_off, step, memory_order_relaxed);
         if (start >= ctx->total) break;
         uint32_t n = ctx->total - start;
         if (n > step) n = step;
 
+        uint32_t ok_mask[4] = {0, 0, 0, 0};
         uint32_t failed = 0;
         VkPipelineCache target = worker_pcache ? worker_pcache : g_vk.pcache;
-        uint32_t built = vk_exec_precompile_pipe_batch_cache(target, &ctx->recs[start], n, NULL, &failed);
+        uint32_t built = vk_exec_precompile_pipe_batch_cache(target, &ctx->recs[start], n, ok_mask, &failed);
 
-        for (uint32_t j = 0; j < n; j++) tried[j] = ctx->indices[start + j];
-        if (pm) pipe_manifest_mark_compiled(pm, tried, n);
+        if (worker_pcache) {
+            for (uint32_t j = 0; j < n; j++) {
+                if ((ok_mask[j >> 5] & (1u << (j & 31u))) && pending_n < 512u)
+                    pending_ok[pending_n++] = ctx->indices[start + j];
+            }
+        } else if (pm) {
+            uint32_t ok_idx[128];
+            uint32_t ok_cnt = 0;
+            for (uint32_t j = 0; j < n; j++) {
+                if (ok_mask[j >> 5] & (1u << (j & 31u))) ok_idx[ok_cnt++] = ctx->indices[start + j];
+            }
+            if (ok_cnt > 0) pipe_manifest_mark_compiled(pm, ok_idx, ok_cnt);
+        }
 
         atomic_fetch_add_explicit(&ctx->total_ok, built, memory_order_relaxed);
         atomic_fetch_add_explicit(&ctx->total_fail, failed, memory_order_relaxed);
         if (failed) atomic_fetch_add_explicit(&g_pc.pipes_failed, failed, memory_order_relaxed);
         uint32_t done = atomic_fetch_add_explicit(&g_pc.pipes_done, n, memory_order_relaxed) + n;
         pc_update_rss();
-        pc_update_eta_and_cache_mb(ctx->stage_t0_ns, done, ctx->total);
+        pc_update_eta(ctx->stage_t0_ns, done, ctx->total);
 
         local_since_merge += built;
-        if (worker_pcache && local_since_merge >= 512u) {
-            pc_merge_and_maybe_checkpoint(ctx, &worker_pcache, true, local_since_merge);
+        if (worker_pcache && (local_since_merge >= ctx->merge_every || pending_n >= 448u)) {
+            pc_merge_and_maybe_checkpoint(ctx, &worker_pcache, true, local_since_merge, pm, pending_ok, pending_n);
+            pending_n = 0;
             local_since_merge = 0;
         }
     }
 
-    if (worker_pcache) {
-        pc_merge_and_maybe_checkpoint(ctx, &worker_pcache, false, local_since_merge);
+    if (worker_pcache != VK_NULL_HANDLE) {
+        pc_merge_and_maybe_checkpoint(ctx, &worker_pcache, false, local_since_merge, pm, pending_ok, pending_n);
         if (worker_pcache != VK_NULL_HANDLE) {
             vkDestroyPipelineCache(g_vk.dev, worker_pcache, NULL);
             worker_pcache = VK_NULL_HANDLE;
         }
     }
+    pc_fg_worker_release(&has_fg_slot);
     return NULL;
 }
 
@@ -1585,8 +1644,11 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
     uint32_t nmeta = g_pc.synth_count;
     PsoShaderMeta *metas = g_pc.synth_metas;
     PsoMaterialHints hints = g_pc.mat_hints;
+    g_pc.synth_metas = NULL;
+    g_pc.synth_count = 0;
+    g_pc.synth_cap = 0;
     pthread_mutex_unlock(&g_pc.synth_lock);
-    if (!metas || nmeta == 0) return 0;
+    if (!metas || nmeta == 0) { free(metas); return 0; }
 
     PsoSynthProfile prof = {0};
     prof.fp16_scene = g_pc.env.fp16_scene;
@@ -1614,7 +1676,7 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
 
     uint32_t existing = pipe_manifest_count(pm);
     uint32_t budget = prof.max_synth_psos;
-    if (existing >= budget) return 0;
+    if (existing >= budget) { free(metas); return 0; }
     uint32_t remain = budget - existing;
     uint32_t added = 0;
 
@@ -1622,10 +1684,11 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
      * across all core roles first so RESIDENT_VFX never starves UKING_MAT / TERRAIN / FOLIAGE / AGL_SYS;
      * pass 1 fills secondary blend/depth/ROAA variants up to the RAM-tiered budget. */
     PipeManifestRec batch[16];
-    for (int pass = 0; pass < 2 && added < remain; pass++) {
-        for (size_t ri = 0; ri < sizeof role_order && added < remain; ri++) {
+    for (int pass = 0; pass < 2 && added < remain && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire); pass++) {
+        for (size_t ri = 0; ri < sizeof role_order && added < remain && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire); ri++) {
             uint8_t want_role = role_order[ri];
             for (uint32_t i = 0; i < nmeta && added < remain; i++) {
+                if ((i & 63u) == 0u && atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) break;
                 if (metas[i].archive_role != want_role) continue;
                 uint32_t em = pso_synth_emit_for_pair(&metas[i], &prof, &hints, batch, 16u);
                 if (pass == 0) {
@@ -1644,6 +1707,7 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
             }
         }
     }
+    free(metas);
     PC_LOG("[precompile] Tier-2 PSO synth: %u pairs -> %u canonical records added (existing=%u budget=%u fp16=%d roaa=%d eds3_dc=%d fres=%u)\n",
            nmeta, added, existing, budget, prof.fp16_scene ? 1 : 0, prof.classic_roaa ? 1 : 0,
            prof.eds3_depth_clamp ? 1 : 0, hints.fres_scanned);
@@ -1652,7 +1716,7 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
 
 static void run_pipeline_stage(void) {
     PipeManifest *pm = vk_pipe_manifest_global();
-    if (!pm || atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) return;
+    if (!pm || !g_vk.pcache || atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) return;
 
     if (g_pc.need_synth) pc_populate_tier2_manifest(pm);
 
@@ -1692,6 +1756,9 @@ static void run_pipeline_stage(void) {
     ctx.batch_sz = pc_batch_size();
     ctx.stage_t0_ns = t0;
     ctx.pcache_soft_cap = g_pc.env.pcache_save_limit ? (g_pc.env.pcache_save_limit * 90u) / 100u : 0;
+    /* Scale merge cadence down for small LARECOMP_PCACHE_MAX_MB so 4 workers never overshoot pcache_save_limit(). */
+    uint32_t lim_mb = (uint32_t)(g_pc.env.pcache_save_limit >> 20);
+    ctx.merge_every = (lim_mb > 0 && lim_mb < 64u) ? 64u : (lim_mb < 128u ? 256u : 512u);
     atomic_store_explicit(&ctx.last_save_ns, t0, memory_order_relaxed);
     pthread_mutex_init(&ctx.merge_lock, NULL);
 
@@ -1714,16 +1781,39 @@ static void run_pipeline_stage(void) {
     }
     for (int i = 0; i < spawned; i++) pthread_join(th[i], NULL);
 
+    /* If soft cache budget cap stopped Stage 2 early, mark remaining Tier-2 synthesized records deferred
+     * so next boot still fast-skips cleanly instead of re-entering Stage 2 forever. */
+    if (atomic_load_explicit(&ctx.budget_hit, memory_order_acquire)) {
+        uint32_t start_rem = atomic_load_explicit(&ctx.next_off, memory_order_relaxed);
+        for (uint32_t i = start_rem; i < got; ) {
+            uint32_t chunk_idx[128], cn = 0;
+            while (i < got && cn < 128u) {
+                if ((recs[i].flags & PM_FLAG_TIER_MASK) == PM_FLAG_TIER_SYNTH)
+                    chunk_idx[cn++] = indices[i];
+                i++;
+            }
+            if (cn > 0) pipe_manifest_mark_compiled(pm, chunk_idx, cn);
+        }
+    }
+
     uint32_t ok_n = atomic_load_explicit(&ctx.total_ok, memory_order_relaxed);
     uint32_t fail_n = atomic_load_explicit(&ctx.total_fail, memory_order_relaxed);
     size_t wrote = 0;
-    if (ok_n > 0) vk_pipeline_cache_save_checked(&wrote);
-    vk_pipe_manifest_flush();
-    uint32_t wmb_x10 = (uint32_t)((wrote * 10ull + (1ull << 19)) >> 20);
-    atomic_store_explicit(&g_pc.cache_mb_x10, wmb_x10, memory_order_relaxed);
+    bool save_ok = true;
+    if (ok_n > 0) {
+        save_ok = vk_pipeline_cache_save_checked(&wrote);
+        if (!save_ok) atomic_store_explicit(&g_pc.save_failed, 1, memory_order_release);
+    }
+    if (save_ok) {
+        vk_pipe_manifest_flush();
+        if (wrote > 0) {
+            uint32_t wmb_x10 = (uint32_t)((wrote * 10ull + (1ull << 19)) >> 20);
+            atomic_store_explicit(&g_pc.cache_mb_x10, wmb_x10, memory_order_relaxed);
+        }
+    }
     atomic_store_explicit(&g_pc.eta_sec, 0u, memory_order_relaxed);
-    PC_LOG("[precompile] Stage 2 pipelines: %u/%u built (%u failed), vk_pipelines=%.2f MiB in %.2f s (batch=%u, workers=%d, peak_rss=%u MiB)\n",
-           ok_n, got, fail_n, wrote / 1048576.0, (pc_now_ns() - t0) / 1e9,
+    PC_LOG("[precompile] Stage 2 pipelines: %u/%u built (%u failed), vk_pipelines=%.2f MiB (save_ok=%d) in %.2f s (batch=%u, workers=%d, peak_rss=%u MiB)\n",
+           ok_n, got, fail_n, wrote / 1048576.0, save_ok ? 1 : 0, (pc_now_ns() - t0) / 1e9,
            ctx.batch_sz, spawned, atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed));
     pthread_mutex_destroy(&ctx.merge_lock);
     free(recs);
@@ -1908,7 +1998,9 @@ static void *precompile_coord_fn(void *arg) {
     pc_clear_synth_metas();
 
     if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) && g_pc.shaders_current &&
-        !atomic_load_explicit(&g_pc.low_space, memory_order_acquire) && !atomic_load_explicit(&g_pc.stale, memory_order_acquire)) {
+        !atomic_load_explicit(&g_pc.low_space, memory_order_acquire) &&
+        !atomic_load_explicit(&g_pc.stale, memory_order_acquire) &&
+        !atomic_load_explicit(&g_pc.save_failed, memory_order_acquire)) {
         PrecompileState st = {0};
         st.pack_tag = g_pc.env.pack_tag;
         st.pack_smeta = shader_pack_count_smeta_tag(vk_shader_pack_global(), st.pack_tag);
@@ -1953,6 +2045,7 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
             pthread_join(g_pc.coord_th, NULL);
             g_pc.coord_running = false;
         } else {
+            if (manual) atomic_store_explicit(&g_pc.bg_mode, 0, memory_order_release);
             pthread_mutex_unlock(&g_pc.lock);
             return true;
         }
@@ -1990,10 +2083,11 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
         need_shaders = false;
     }
 
-    bool synth_on = pc_synth_enabled();
+    bool have_pcache = (g_vk.pcache != VK_NULL_HANDLE);
+    bool synth_on = pc_synth_enabled() && have_pcache;
     bool need_synth = synth_on && (manual || force || total_pipes == 0u ||
                                    (env.pcache_empty && total_pipes < 1000u));
-    bool need_pipes = (uncompiled_pipes > 0u) || need_synth;
+    bool need_pipes = have_pcache && ((uncompiled_pipes > 0u) || need_synth);
 
     uint8_t reason = PRECOMPILE_REASON_NONE;
     if (manual) reason = PRECOMPILE_REASON_MANUAL;
@@ -2037,18 +2131,24 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
     g_pc.need_synth = need_synth;
     g_pc.need_pipes = need_pipes;
     g_pc.shaders_current = need_shaders || shaders_up_to_date;
+    char drv_lbl[96], prof_lbl[48];
+    vk_driver_banner_str(drv_lbl, sizeof drv_lbl);
+    pc_format_profile_label(&env, prof_lbl, sizeof prof_lbl);
+    pthread_mutex_lock(&g_pc.meta_lock);
     g_pc.reason = reason;
-    vk_driver_banner_str(g_pc.driver_label, sizeof g_pc.driver_label);
-    pc_format_profile_label(&env, g_pc.profile_label, sizeof g_pc.profile_label);
+    snprintf(g_pc.driver_label, sizeof g_pc.driver_label, "%s", drv_lbl);
+    snprintf(g_pc.profile_label, sizeof g_pc.profile_label, "%s", prof_lbl);
+    pthread_mutex_unlock(&g_pc.meta_lock);
 
     atomic_store_explicit(&g_pc.low_space, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.stale, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.save_failed, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.start_ns, t0, memory_order_release);
 
     size_t cur_bytes = vk_pipeline_cache_current_bytes();
     uint32_t mb_x10 = (uint32_t)((cur_bytes * 10ull + (1ull << 19)) >> 20);
 
-    atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_SCANNING, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_SCANNING, memory_order_release);
     atomic_store_explicit(&g_pc.shaders_done, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.shaders_total, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.shaders_cached, 0, memory_order_relaxed);
@@ -2064,6 +2164,8 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
     atomic_store_explicit(&g_pc.done_flag, 0, memory_order_release);
 
     if (pthread_create(&g_pc.coord_th, NULL, precompile_coord_fn, NULL) != 0) {
+        atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_IDLE, memory_order_release);
+        atomic_store_explicit(&g_pc.done_flag, 1, memory_order_release);
         pthread_mutex_unlock(&g_pc.lock);
         return false;
     }
@@ -2072,7 +2174,7 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
     PC_LOG("[precompile] started (manual=%d need_shaders=%d need_synth=%d need_pipes=%u force=%d effects=%d reason=%u fp=%016llx epoch=%08x driver='%s' profile='%s')\n",
            manual ? 1 : 0, need_shaders ? 1 : 0, need_synth ? 1 : 0, uncompiled_pipes, force ? 1 : 0,
            effects_on ? 1 : 0, reason, (unsigned long long)romfs_fp, env.driver_epoch,
-           g_pc.driver_label, g_pc.profile_label);
+           drv_lbl, prof_lbl);
     return true;
 }
 
@@ -2144,18 +2246,27 @@ void vk_precompile_get_progress(PrecompileProgress *out) {
     out->cache_mb_x10 = atomic_load_explicit(&g_pc.cache_mb_x10, memory_order_relaxed);
     out->eta_sec = atomic_load_explicit(&g_pc.eta_sec, memory_order_relaxed);
     out->peak_rss_mb = atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed);
-    out->reason = g_pc.reason;
     out->background = atomic_load_explicit(&g_pc.bg_mode, memory_order_acquire) != 0;
     out->done = atomic_load_explicit(&g_pc.done_flag, memory_order_acquire) != 0;
     out->active = !out->done && out->stage != PRECOMPILE_STAGE_IDLE;
     uint64_t sns = atomic_load_explicit(&g_pc.start_ns, memory_order_acquire);
     if (sns) out->elapsed_ms = (uint32_t)((pc_now_ns() - sns) / 1000000ull);
+    pthread_mutex_lock(&g_pc.meta_lock);
+    out->reason = g_pc.reason;
     snprintf(out->driver_label, sizeof out->driver_label, "%s", g_pc.driver_label);
     snprintf(out->profile_label, sizeof out->profile_label, "%s", g_pc.profile_label);
+    pthread_mutex_unlock(&g_pc.meta_lock);
 }
 
 void vk_precompile_detach_to_background(void) {
     if (atomic_exchange_explicit(&g_pc.bg_mode, 1, memory_order_acq_rel) == 0) {
+        /* Drain all foreground private-cache merges before returning to gameplay so
+         * vkMergePipelineCaches() never races live vkCreateGraphicsPipelines() on g_vk.pcache. */
+        pthread_mutex_lock(&g_pc.fg_lock);
+        while (g_pc.fg_merge_workers > 0)
+            pthread_cond_wait(&g_pc.fg_cond, &g_pc.fg_lock);
+        pthread_mutex_unlock(&g_pc.fg_lock);
+
         uint64_t sns = atomic_load_explicit(&g_pc.start_ns, memory_order_acquire);
         PC_LOG("[precompile] detached to background (shaders=%u/%u pipes=%u/%u elapsed=%u ms)\n",
                atomic_load_explicit(&g_pc.shaders_done, memory_order_relaxed),
@@ -2172,10 +2283,9 @@ void vk_precompile_stop_and_drain(void) {
     pthread_mutex_lock(&g_pc.lock);
     if (g_pc.coord_running) {
         atomic_store_explicit(&g_pc.abort_flag, 1, memory_order_release);
-        pthread_t th = g_pc.coord_th;
+        pthread_join(g_pc.coord_th, NULL);
         g_pc.coord_running = false;
         pthread_mutex_unlock(&g_pc.lock);
-        pthread_join(th, NULL);
         vk_shader_pack_flush();
         vk_pipe_manifest_flush();
         return;

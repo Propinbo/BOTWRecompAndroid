@@ -3038,7 +3038,7 @@ static int debug_pass_no;
 enum { SS_PIPE = 1 << 0, SS_DT = 1 << 1, SS_DW = 1 << 2, SS_DOP = 1 << 3, SS_STEN = 1 << 4, SS_SFACE0 = 1 << 5, SS_SFACE1 = 1 << 6,
        SS_BC = 1 << 7, SS_CULL = 1 << 8, SS_FF = 1 << 9, SS_TOPO = 1 << 10, SS_PRE = 1 << 11, SS_DBE = 1 << 12, SS_DB = 1 << 13,
        SS_VP = 1 << 14, SS_SC = 1 << 15, SS_IB = 1 << 16, SS_SETS = 1 << 17, SS_VI = 1 << 18,
-       SS_DCLAMP = 1 << 19, SS_EDS3_PA = 1 << 20, SS_EDS3_BL = 1 << 21 };
+       SS_DCLAMP = 1 << 19, SS_EDS3_PA = 1 << 20 };
 static struct {
     uint32_t known;  // SS_* bits: the value below is what the command buffer has
     uint32_t vb_known;  // per vertex binding
@@ -4964,11 +4964,13 @@ static const VkDynamicState DYN[] = {
 static void dyn_defaults(VkCommandBuffer cb) {
     vkCmdSetDepthBias(cb, 0, 0, 0);
     if (g_vk.eds2) vkCmdSetDepthBiasEnable(cb, VK_FALSE);
+#ifdef VK_EXT_extended_dynamic_state3
     if (g_vk.eds3_depth_clamp && g_vk.cmd_set_depth_clamp_enable) g_vk.cmd_set_depth_clamp_enable(cb, VK_FALSE);
     if (g_vk.eds3_poly_a2c && g_vk.cmd_set_polygon_mode && g_vk.cmd_set_a2c_enable) {
         g_vk.cmd_set_polygon_mode(cb, VK_POLYGON_MODE_FILL);
         g_vk.cmd_set_a2c_enable(cb, VK_FALSE);
     }
+#endif
     float bc[4] = {0, 0, 0, 0};
     vkCmdSetBlendConstants(cb, bc);
     vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
@@ -5558,9 +5560,11 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
         p->pw_id.fs_h = pw_hash_words(0xcbf29ce484222325ull, sf, nf * sizeof *sf);
         _Static_assert(offsetof(ShaderKey, local_read_slot) == 88, "ShaderKey prefix before local_read_slot must stay 88 bytes");
         _Static_assert(sizeof(ShaderKey) == 112, "ShaderKey size unexpected");
-        size_t vk_len = (p->vkey.local_read_slot[0] || p->vkey.tex_uint || p->vkey.tex_sint) ? sizeof p->vkey : offsetof(ShaderKey, local_read_slot);
+        ShaderKey vk_pw = p->vkey;
+        if ((vk_pw.perf & MW_PERF_VSTRIM) || p->fkey.emulate_linear_inputs) vk_pw.linear_output_mask = 0;
+        size_t vk_len = (vk_pw.local_read_slot[0] || vk_pw.tex_uint || vk_pw.tex_sint) ? sizeof vk_pw : offsetof(ShaderKey, local_read_slot);
         size_t fk_len = (p->fkey.local_read_slot[0] || p->fkey.tex_uint || p->fkey.tex_sint) ? sizeof p->fkey : offsetof(ShaderKey, local_read_slot);
-        uint64_t kh = pw_hash_words(0xcbf29ce484222325ull, &p->vkey, vk_len);
+        uint64_t kh = pw_hash_words(0xcbf29ce484222325ull, &vk_pw, vk_len);
         p->pw_id.key_h = pw_hash_words(kh, &p->fkey, fk_len);
     }
 #endif
@@ -5960,8 +5964,8 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     p->fkey.emulate_linear_inputs = vk_driver_is_mali() && strstr(g_vk.props.deviceName, "Mali-G1-Ultra") &&
             maxwell_screen_linear_mask((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1]);
 #endif
-    // For emulate_linear_inputs pairs the emitted vertex code depends on translated fragment inputs,
-    // so standalone/pair metadata cache is skipped; MW_PERF_VSTRIM uses deterministic (VS, FS) pair keys.
+    // Both MW_PERF_VSTRIM and emulate_linear_inputs use deterministic (VS, FS) pair keys in .smeta
+    // (normalized with linear_output_mask=0 so cold translate and warm meta-cache hits match).
     if (prog_meta_allowed(p)) {
         uint32_t vs_tf = current_trans_flags(STAGE_VERTEX), fs_tf = current_trans_flags(STAGE_FRAGMENT);
         p->meta_key_ok[0] = prog_compute_vs_meta_key(p, vs_tf, fs_tf, &p->meta_h1[0], &p->meta_h2[0]);
@@ -7034,7 +7038,8 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
     /* Bounded cumulative per-frame No-Vanish guard for residual (<1%) unpredicted PSO misses:
      * promote job to urgent LIFO head, wait at most remaining per-frame budget (default 2.0 ms)
      * under WD_R_BUILD_WAIT, and strip wait from ADPF CPU work duration via vk_async_note_block_wait_ns(). */
-    uint64_t nv_rem = !g_inline_steal ? no_vanish_remaining_ns(nv_frame) : 0;
+    uint64_t nv_rem = (!g_inline_steal && !atomic_load_explicit(&jobs_abort, memory_order_acquire))
+                          ? no_vanish_remaining_ns(nv_frame) : 0;
     if (nv_rem > 0) {
         run_job_ex(build_pipeline, pp, true);
         WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, pp->k.prog ? pp->k.prog->code[1] : 0);
@@ -7045,9 +7050,11 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
         until.tv_sec += (time_t)(nsec / 1000000000ull);
         until.tv_nsec = (long)(nsec % 1000000000ull);
         pthread_mutex_lock(&build_done_lock);
-        while (!atomic_load_explicit(&pp->state, memory_order_acquire)) {
+        while (!atomic_load_explicit(&pp->state, memory_order_acquire) &&
+               !atomic_load_explicit(&jobs_abort, memory_order_acquire) &&
+               (plat_now_ns() - t0) < nv_rem) {
             int rc = pthread_cond_timedwait(&build_done_cond, &build_done_lock, &until);
-            if (rc == ETIMEDOUT) break;
+            if (rc != 0 && rc != EINTR) break;
         }
         pthread_mutex_unlock(&build_done_lock);
         uint64_t dt = plat_now_ns() - t0;
@@ -7162,7 +7169,10 @@ void vk_exec_get_precompile_env(VkPrecompileEnv *out) {
     out->game_version = pme.game_version;
     out->driver_epoch = pipe_manifest_compute_epoch(&pme);
     out->pcache_save_limit = vk_pipeline_cache_save_limit();
-    out->pcache_empty = vk_pipeline_cache_loaded_bytes() < 4096u;
+    out->pcache_empty = !g_vk.pcache ||
+                        (vk_pipeline_cache_loaded_bytes() < 4096u && vk_pipeline_cache_current_bytes() < 4096u);
+    PipeManifest *pm = vk_pipe_manifest_global();
+    if (pm) pipe_manifest_sync_env(pm, &pme);
     out->pipe_cache_ctrl = g_vk.pipe_cache_ctrl;
     out->mali_g1_emulate_linear = vk_driver_is_mali() && strstr(g_vk.props.deviceName, "Mali-G1-Ultra") != NULL;
     out->fp16_scene = g_vk.hdr_active || g_vk.wcg_sdr_active;
@@ -7287,7 +7297,12 @@ uint32_t vk_exec_precompile_pipe_batch_cache(VkPipelineCache dst_cache, const Pi
         memset(&it->k, 0, sizeof it->k);
         memcpy(&it->k.color, rec->baked, PW_BAKED_SIZE);
         PipeKey *k = &it->k;
-        if (k->ncolor > 8u || k->samples == 0 || k->samples > 64u) { nfail++; continue; }
+        if (k->ncolor > 8u || k->samples == 0 || k->samples > 64u || (k->samples & (k->samples - 1u)) != 0 ||
+            !vk_rp_key_valid(k->rp_roaa_mode, k->rp_subpass) ||
+            (!g_vk.classic_roaa && (k->rp_roaa_mode != VK_RP_ROAA_NONE || k->rp_subpass != 0))) {
+            nfail++;
+            continue;
+        }
 
         VkBindingInfo binds[MAX_BIND];
         int nb = mods[v_mi].nbinds;
@@ -10852,7 +10867,9 @@ int vk_pages_changed_fast(uint64_t addr, uint64_t size, uint32_t since, uint32_t
     uint32_t g = vc_gen;
     if (n > 0) {
         g = ++vc_gen;
+#ifdef __ANDROID__
         vc_last_dirty_gen = g;
+#endif
         if (n >= 4096) {
             for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
             if (vc_crc_on > 0) vc_crc_invalidate_range(&g_vc_crc, lo / VC_PAGE, hi / VC_PAGE);
@@ -11041,7 +11058,9 @@ void vc_flush(void) {
         if (n > 0) prof_vc_scan_pages += (uint64_t)n;
         i = j;
     }
+#ifdef __ANDROID__
     if (any_bumped) vc_last_dirty_gen = g;
+#endif
     prof_vc_scan_ns += SDL_GetTicksNS() - t0;
     VkCommandBuffer cb = vk_upload_cmd();
     for (int i = 0; i < vc_npend; i++) {
@@ -11116,7 +11135,6 @@ void vk_exec_reset(void) {
     vk_warm_budget_reset(&warm_budget);
     vk_no_vanish_reset(&g_no_vanish_budget);
     warm_budget_fps_frame = ~0ull;
-#ifdef __ANDROID__
     mali_dclear_reset(&g_mali_dclears);
     mali_dclear_publish_count();
     mali_active_pass_reset(&g_mali_active_pass);
@@ -11129,7 +11147,6 @@ void vk_exec_reset(void) {
     g_mali_last_vs_code = 0;
     g_exec_depth = 0;
     g_mali_ct_lclear = false;
-#endif
     pass_had_nonfrag_store = false;
     wb_host_barrier_pending = false;
     vk_mali_bar_reset(&g_mali_bar);
@@ -14056,7 +14073,7 @@ static void draw_(CmdRec *r, bool indexed) {
             const char *e = getenv("LARECOMP_MALI_STATE_REBIND");
             rebind = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
         }
-        if (rebind) ss.known &= ~(uint32_t)(SS_DT | SS_DW | SS_DOP | SS_STEN | SS_SFACE0 | SS_SFACE1 | SS_DBE | SS_DB | SS_DCLAMP);
+        if (rebind) ss.known &= ~(uint32_t)(SS_DT | SS_DW | SS_DOP | SS_STEN | SS_SFACE0 | SS_SFACE1 | SS_DBE | SS_DB | SS_DCLAMP | SS_EDS3_PA);
     }
 #ifdef __ANDROID__
     if (g_vk.dyn_vi && ss_need(SS_VI, ss.vi_gen == vi_gen && ss.vi_mask == pr->vi->attr_mask)) {
@@ -14094,6 +14111,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (ss_need(SS_FF, ss.ff == ff)) { ss.ff = ff; vkCmdSetFrontFace(cb, ff); }
     if (ss_need(SS_TOPO, ss.topo == tp)) { ss.topo = tp; vkCmdSetPrimitiveTopology(cb, tp); }
     if (g_vk.eds2 && ss_need(SS_PRE, ss.pre == pre)) { ss.pre = pre; vkCmdSetPrimitiveRestartEnable(cb, pre); }
+#ifdef VK_EXT_extended_dynamic_state3
     if (g_vk.eds3_depth_clamp && g_vk.cmd_set_depth_clamp_enable) {
         VkBool32 dc = st.depth_clamp ? VK_TRUE : VK_FALSE;
         if (ss_need(SS_DCLAMP, ss.dclamp == dc)) { ss.dclamp = dc; g_vk.cmd_set_depth_clamp_enable(cb, dc); }
@@ -14130,6 +14148,7 @@ static void draw_(CmdRec *r, bool indexed) {
         g_vk.cmd_set_color_blend_equation(cb, 0, pass_ncolor, beq);
         g_vk.cmd_set_color_write_mask(cb, 0, pass_ncolor, cwm);
     }
+#endif
     {
         float f[3] = {0, 0, 0};
         static int off = -1;
