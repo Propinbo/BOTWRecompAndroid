@@ -1,9 +1,10 @@
 # MALI Contribution Execution Progress
 
-Active indexed English engineering ledger (2026-12-10 to 2026-12-27). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-12-08) are summarized in the bottom digest and archived under `.mali/archive/`.
+Active indexed English engineering ledger (2026-12-10 to 2026-12-28). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-12-08) are summarized in the bottom digest and archived under `.mali/archive/`.
 
 ## Table of Contents
 
+- [2026-12-28] pr-852-merged-and-upstream-sync — PR `#852` Merge Audit, `#861` v2 Shader Pack Review, `#853`–`#856` Split Assessment, `pr-bulk-1` Cleanup & `main` Sync (`45c203c`) (DONE)
 - [2026-12-27] oppo-plg110-stage-s15-wcg-and-opt — Stage S15 Wide Color Gamut (`HDR10` + `10-bit SDR Display P3`), Bidirectional Direct Pre-Rotate, `FP16` Post-Shaders, 64-bit `CRC32C` WT & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-27] oppo-plg110-stage-s14-4-hdr10-fix-and-pr855 — Stage S14.4 HDR10 Brightness/Colorimetry/Readback/PQ-Shader Fix, PR `#855` 3-Lens Hardening & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-27] pr-bulk-092-s14-backports — Stage S14 Live-Hardware Bugfix Backports & Adversarial Review Hardening for `#854`–`#856` (DONE)
@@ -20,6 +21,22 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-27). Query sele
 - [2026-12-13] sm-x730-stage-s6-v071-lecture-visuals — SM-X730 Stage S6 (`v0.7.1-beta`), Visual Pack, Lecture Auto-Suspend & Fresh `ThinLTO+PGO` Deploy (COMPLETE)
 - [2026-12-10] sm-x730-s5-main-hdrfix — SM-X730 Upstream Main Rebase (`v0.6.4-beta`), HDR10/PQ-SGSR1 Visual Fixes, SFU Opt & Eco PGO Redeploy (COMPLETE)
 - Historical Archive Digest (2026-10-30 to 2026-12-08)
+
+---
+
+## [2026-12-28] pr-852-merged-and-upstream-sync — PR `#852` Merge Audit, `#861` v2 Shader Pack Review, `#853`–`#856` Split Assessment, `pr-bulk-1` Cleanup & `main` Sync (`45c203c`) (DONE)
+
+- **Upstream Delta (`285c09c..45c203c`, plus staged `upstream/rel/0.9.3` `c744b6a`):**
+  - **PR `#852` MERGED (`ce7a545`):** `mamcjr` merged `#858` (`05b491f`, RAM-tiered `64/128/192 MiB` pipeline cache save + background save) into our `1ea8015` via `2994b32` (keeping `#852` atomic `fsync` replace, `512 MiB` ceiling, `LARECOMP_PCACHE_PATH`, and `vk_pipeline_cache_save_checked()` while unifying the env var to `LARECOMP_PCACHE_MAX_MB`), leaving ROAA, Mali RP opt, CSF barriers, and `#741` spec fixes untouched.
+  - **Follow-up `#861` (`0c56b20` `fix/shader-pack-space`):** Overhauled `#852` packs (`11` files, `+1351/-429`) to v2 compressed SPIR-V (`spv_codec.h` + `-lz`, ~1/5th disk space), background loose-file migration/cleanup (`LARECOMP_SHADER_PACK_KEEP_LOOSE=1` opt-out), background pack compaction (2 configs), `MW_TRANSLATOR_ID`-only fingerprint (`benchmark_commit.cmake` `[translator-id begin/end]` markers, eliminating repeat precompile on APK updates), and precompile key parity (`game_trans_flags`, `no_ds_write`, `MW_PERF_VSTRIM`; `432 -> 0` wasted Turnip translations).
+  - **Additional upstream PRs:** `#859` (`ee6c402`, `[menu]` timing log), `#860` (`3e592ea`, `20/30 FPS` GPU floor Auto + `60 Hz` `LARECOMP_HZ30` + `resolution = 100% -> RES_MATCH`), `#843` (`3b00195`, 12th locale Indonesian `runtime/ui/i18n_id.inc`), and `#862` (`f012969`, menu text fixes across all 12 locales).
+- **Compatibility Audit & Maintainer Split Request (`#853`–`#856` left untouched on `origin`):**
+  - `mamcjr` commented on `#853` (`2026-12-28T12:46:28Z`) requesting `#853`–`#856` be split into smaller single-concern PRs (plain bug fixes first), flagging `#854`/`#855` conflicts and `#854`'s `tools/patches.py` `GAMELIB_ID` rebuild impact in Recompiled mode.
+  - Trial `git merge-tree --write-tree` vs `45c203c`: **`#853`** (`d1477c1`) PASS (`0` conflicts, `edf9aae0`); **`#856`** (`68a138a`) PASS (`0` conflicts, `3d9c6765`; combined `#853+#856` PASS `06102f6d`); **`#854`** (`8dac006`) CONFLICT (`2` hunks in `device.c` vs `#860`); **`#855`** (`5f9e807`) CONFLICT (`1` hunk in `device.c` `background_watch` vs `#858`, `1` hunk in `settings.c` `resolution` vs `#860`, missing 12th locale `i18n_id.inc`; `exec.c` `hdr_tonemap_intercept` barrier merged cleanly).
+- **Safe Cleanup, Baseline Sync & 12-Locale Tooling Hardening:**
+  - Tagged & pushed `archive/20261228/pr-852-merged` on `1ea8015`; safely unlinked `.mali/worktrees/pr-bulk-1-shaders-packs-mali-rp/android/deps/out` NTFS junction (`0` remaining `ReparsePoint`s, root `libshaderc_shared.so` & `libopus.a` verified intact before/after); removed `pr-bulk-1-shaders-packs-mali-rp` (`38.0 MiB` reclaimed), pruned worktrees (`7` linked + root remaining), and deleted local + `origin` branch `feat/bulk-1-shaders-packs-mali-rp`.
+  - Fast-forwarded local `main` and `origin/main` from `285c09c` to `45c203c` (`upstream/main`).
+  - Updated `12 i18n_*.inc` (`i18n_id.inc`) and `LARECOMP_PCACHE_MAX_MB` rules across `AGENTS.md`, `.agents/agents/independent-verifier.md`, `.agents/skills/upstream-release-and-pr/SKILL.md`, and `.agents/scripts/workspace_check.py` (enforcing all 12 locales on multi-locale UI PR diffs).
 
 ---
 

@@ -62,6 +62,21 @@ PROTECTED_PR_FILES = {
     ".gitignore",
 }
 
+ALL_I18N_FILES = {
+    "runtime/ui/i18n_de.inc",
+    "runtime/ui/i18n_es.inc",
+    "runtime/ui/i18n_fr.inc",
+    "runtime/ui/i18n_id.inc",
+    "runtime/ui/i18n_it.inc",
+    "runtime/ui/i18n_ja.inc",
+    "runtime/ui/i18n_ko.inc",
+    "runtime/ui/i18n_nl.inc",
+    "runtime/ui/i18n_pt.inc",
+    "runtime/ui/i18n_ru.inc",
+    "runtime/ui/i18n_zh_hans.inc",
+    "runtime/ui/i18n_zh_hant.inc",
+}
+
 
 def run_git(repo: pathlib.Path, args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -368,6 +383,13 @@ def cmd_pr(worktree_arg: str, base: str, allow_protected: bool) -> int:
                     errors.append(f"Forbidden PR path ({pat.pattern}): {p}")
             if not allow_protected and p in PROTECTED_PR_FILES:
                 errors.append(f"Protected file modified without --allow-protected: {p}")
+
+    touched_i18n = {p for p in changed_files if p in ALL_I18N_FILES}
+    if len(touched_i18n) >= 2 and touched_i18n != ALL_I18N_FILES:
+        missing_i18n = sorted(ALL_I18N_FILES - touched_i18n)
+        errors.append(
+            f"Multi-locale UI edit missing {len(missing_i18n)}/12 i18n files: {', '.join(missing_i18n)}"
+        )
 
     log_proc = run_git(wt, ["log", "--format=%H %B", f"{base}..HEAD"])
     for lineno, line in enumerate(log_proc.stdout.splitlines(), 1):

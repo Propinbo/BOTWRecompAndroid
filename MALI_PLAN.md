@@ -15,6 +15,7 @@ The active development target tracks the latest *verified, published* `mamcjr/BO
 
 | Checked (UTC) | Newest Published Release | Tag / Head SHA | Fork `main` Baseline | Relevance / Notes |
 |---|---|---|---|---|
+| `2026-12-28` | `v0.9.2-beta` (`upstream/main` +11, `rel/0.9.3` staged `c744b6a`) | `39d3132` (`45c203c`) | `45c203c` (`upstream/main`) | **PR `#852` merged** (`ce7a545` + `#858` `LARECOMP_PCACHE_MAX_MB` merge `2994b32`), followed by `#861` (`0c56b20`, v2 compressed `shader_cache.pack` ~1/5th size + `MW_TRANSLATOR_ID` fingerprint + key parity), `#859`, `#860`, `#843` (12th locale `i18n_id.inc`), `#862`. Archived (`archive/20261228/pr-852-merged`) & pruned `pr-bulk-1`; fast-forwarded `main`/`origin/main` to `45c203c`. `mamcjr` asked to split `#853`–`#856` into single-concern PRs (bug fixes first). |
 | `2026-12-27` | `v0.9.2-beta` (`upstream/main` +4) | `39d3132` (`285c09c`) | `285c09c` (`upstream/main`) | Fast-forwarded `main` & `origin/main` to `285c09c` (`#847`, `#848`); 5-PR bulk wave `#852`–`#856` open & `MERGEABLE`; **watch `upstream/fix/pipeline-cache-limit` (`05b491f`)** for overlap with `#852`; retired Odin 3 & OP13, pruned 22 worktrees (`~57+ GiB`). |
 | `2026-12-25..26` | `v0.9.2-beta` | `39d3132` (`285c09c`) | `6096566` (worktrees on `39d3132`/`285c09c`) | Completed `SM-X730` Stages S10–S13.1 (`dfb395c`, indexed `shader_cache.pack`/`astc_cache.pack` + `romfs` precompiler) and opened 5-PR bulk wave `#852`–`#856`; closed `#586`, `#741`–`#743`. |
 | `2026-12-10..22` | `v0.6.4-beta`..`v0.9.0-beta` | `6096566`..`24a6a5c` | `6096566` (`v0.6.4-beta+38`) | Merged `#739` (`loading-screen-aspect`) and `#740` (`adreno-multiwindow-gheap-272`); completed `SM-X730` S5–S8 (`4ae58b6`, `d123299`, root retired `2026-12-14`) and `PLG110` S9 Gate A–C (`ebbd7d7`). |
@@ -25,15 +26,15 @@ Full 83-row historical release-check polling log (2026-10-31 to 2026-11-16): `.m
 
 ## 3. Active & Parked Engineering Initiatives
 
-### A. Upstream PR Wave (`#852`–`#856`) & Maintainer Follow-Through
-- **Merged Upstream (`v0.4.5-beta`–`v0.9.2-beta`):** `#183`, `#210`, `#245`, `#255`, `#278`, `#315`, `#436`, `#461`, `#475`, `#480`–`#485`, `#504`, `#506`–`#508`, `#529`, `#531`, `#534`, `#537`, `#543`, `#545`, `#579`, `#739`, `#740`.
+### A. Upstream PR Wave (`#852` Merged -> Single-Concern Split for `#853`–`#856`)
+- **Merged Upstream (`v0.4.5-beta`–`v0.9.3` prep `45c203c`):** `#183`, `#210`, `#245`, `#255`, `#278`, `#315`, `#436`, `#461`, `#475`, `#480`–`#485`, `#504`, `#506`–`#508`, `#529`, `#531`, `#534`, `#537`, `#543`, `#545`, `#579`, `#739`, `#740`, **`#852`** (`ce7a545`, followed by `mamcjr`'s `#861` v2 compressed `shader_cache.pack` overhaul `0c56b20`).
 - **Closed / Superseded:** `#518` (classic RP ROAA chosen), `#582` (zero runtime win), `#586`, `#741`, `#742`, `#743` (folded into `#852`–`#855` with cross-links).
-- **OPEN 5-PR Bulk Wave (`5/5 MERGEABLE / CLEAN` atop `285c09c`, `0` pairwise/5-way conflicts):**
-  - **`#852` (`feat/bulk-1-shaders-packs-mali-rp`, `1ea8015`):** `shader_cache.pack` (`SHPKIDX1`), `romfs`/`PipeKey` precompiler, `VSTRIM` `.smeta` v6, `192 MiB` atomic `pcache` save *(watch `upstream/fix/pipeline-cache-limit` `05b491f` for rebase/dedup)*, classic `VkRenderPass` ROAA, Mali RP merge/`STORE_OP_NONE`, CSF narrow barriers, `#741` spec fixes.
-  - **`#853` (`feat/bulk-2-astc-pack-wt-texhash-hotpaths`, `d1477c1`):** `LZ4 astc_cache.pack` (`APKIDX1`), BC4 GPU compute decode, `O(1)` `#731/#831`-safe WT, staggered async tex-hash, `CRC32C` `fast_hash.h`, Vulkan CPU hotpaths.
-  - **`#854` (`feat/bulk-3-pacing-physics-adpf-affinity`, `e1e6dbb`):** `40 FPS`/`120 Hz` signed pacer, late input latching, `1.9.0` physics hooks, NEON `Yaz0`, thermal GPU `ADPF`, `4+3+1`/`6+2` affinity, THP, `#743` runtime fastpaths.
-  - **`#855` (`feat/bulk-4-hdr10-visuals-edgeaa-audio51`, `6f29881`):** Opt-in `HDR10`/`scRGB` + Auto PW (`One UI` + `ProXDR`), `vk_present_rotate` 64 B fix, AFBC Edge AA, Visual Pack, `SamplerCache`, `5.1` AAudio + `#742` recovery, 11-locale UI.
-  - **`#856` (`feat/bulk-5-benchmark-b1-hardening`, `47084a9`):** Stage B1 benchmark lockdown, power/thermal passport, input isolation, cold-only unrooted `_bench_*` scratch janitor.
+- **Remaining Open Bulk PRs (`#853`–`#856`) — Maintainer Split Roadmap (`2026-12-28`):**
+  - On `#853`, `mamcjr` requested splitting `#853`–`#856` into smaller **single-concern PRs, plain bug fixes first** (easier to test/bisect/toggle individually), noting `#854`/`#855` conflict with `45c203c` and `#854`'s `tools/patches.py` edits change `GAMELIB_ID` for Recompiled-mode users.
+  - **`#853` (`d1477c1`, `MERGEABLE / CLEAN` vs `45c203c`):** Split starting with `#741` `vk_bc_decode_copy` fix, then separate PRs for `LZ4 astc_cache.pack` (`APKIDX1`), BC4 GPU compute, `O(1)` WT, staggered async tex-hash, and `CRC32C`/hotpaths.
+  - **`#854` (`8dac006`, `CONFLICTING` in `device.c` vs `#860`):** Split starting with ColorOS 17 `allowed=0xf0->0xff` cgroup probe + `setPreferredDisplayHz` JNI crash + `want_fifo120` loop fix; separate `40 FPS` pacer, thermal GPU ADPF, affinity/THP/Yaz0, and isolate `tools/patches.py` (`1.9.0` physics) in its own PR documenting `GAMELIB_ID` re-prep.
+  - **`#855` (`5f9e807`, `CONFLICTING` in `device.c`/`settings.c` vs `#858`/`#860`; missing `i18n_id.inc`):** Split starting with `#742` SDL3 audio recovery and `vk_present_rotate` 64 B fix; follow with `SamplerCache`/Visual Pack, AFBC Edge AA, `5.1` AAudio, and `HDR10`/ProXDR (updating all **12** `i18n_*.inc` locales incl. Indonesian `i18n_id.inc`).
+  - **`#856` (`68a138a`, `MERGEABLE / CLEAN` vs `45c203c`):** Keep untouched during Phase 1 cleanup; split/re-scope Stage B1 benchmark hardening & USB power guard into focused PR(s) per `mamcjr` guidance.
 
 ### B. Active Dual-Mali Engineering Roadmap
 
@@ -48,7 +49,7 @@ Full 83-row historical release-check polling log (2026-10-31 to 2026-11-16): `.m
 
 3. **`[COMPLETE]` Stage K (Stage S15) — OPPO Find X9 Pro (`PLG110`, `MT6993` / `Mali-G1-Ultra MC12`) Wide Color Gamut (`Display P3`) & Micro-Optimizations (`ec13255`):**
    - Built atop `ed9bb31` in `.mali/worktrees/s15-findx9pro-wcg-opt` on NDK r30 LTS (`Clang 21.0.0`) with `#854`/`#856` backports, perceptual Wide Color Gamut (`wide_gamut.h` Oklab `p3_natural` + `p3_vivid` across both `HDR10` and native `10-bit SDR Display P3`, authentic `Rec.709` 2D HUD `0.18/255` delta, 11-locale UI), bidirectional `90/270` Direct Pre-Rotation (`0` offscreen blit) + explicit `FP16` post-shaders + `color.frag` fusion, 64-bit dual-lane hardware `CRC32C` sub-page WT filter, and G1-Ultra GPU-bound pacer hysteresis (`Early-ZS`, `ADPF_PROXY`, and `-align-all-nofallthru-blocks=6` empirically gated OFF/reverted).
-   - Passed `9/9` ARM64 Bionic tests + 3-lens `independent-verifier` review (`CODE_REVIEW.md`), collected fresh 7-scene `findx9pro_s15.profdata` (`0` PGO warnings, `BOTWRecompAndroid-s15-092-findx9pro.apk` `b48d2557e8dc`), verified `85% HDR10 P3` (`kakariko 40.24 / 1% 34.66 / 97.8% <=3V`), `85% 10-bit SDR P3` (`100.0% <=3V`, `DEVICE DISPLAY_P3`), `100% Native HDR10 P3` (`kakariko 40.33 / 1% 37.51`), `75% @ 60 FPS` (`eldin 60.00 / 1% 54.27`), plain icon boot, `0` `_bench_*`, and `71/71` saves `0` SHA-256 diffs.
+   - Passed `9/9` ARM64 Bionic tests + 3-lens `independent-verifier` review (`CODE_REVIEW.md`), collected fresh 7-scene `findx9pro_s15.profdata` (`0` PGO warnings, `BOTWRecompAndroid-s15-092-findx9pro.apk` `b48d2557e8dc`), verified `85% HDR10 P3` (`kakariko 40.24 / 1% 34.66 / 97.8% <=3V`), `85% 10-bit SDR P3` (`100.0% <=3V`, `DEVICE DISPLAY_P3`), `100% Native HDR10 P3` (`kakariko 40.33 / 1% 37.51`), `75% @ 60 FPS` (`eldin 60.00 / 1% 54.27`), plain icon boot, `0` `_bench_*`, and `71/71` saves `0` SHA-256 diffs. *(Future optional follow-up: rebase/port `#861` v2 compressed `shader_cache.pack` + `MW_TRANSLATOR_ID` fingerprint + `i18n_id.inc` onto `s15` to save `~780 MiB` on `PLG110` and prevent repeat precompile across APK updates.)*
 
 ## 4. Completed & Retired Campaigns Index
 
@@ -58,7 +59,7 @@ Detailed historical milestone specifications are archived in `.mali/archive/MALI
 |---|---|---|---|
 | `2026-12-27` | `PLG110` Stage S15 (`Display P3` WCG + Direct Pre-Rotate/FP16/CRC32C) | `feat/s15-findx9pro-wcg-opt` (`ec13255`) | **COMPLETE.** `9/9` Bionic, 3-lens review, `0`-warn `IRPGO`, `85% HDR10 P3` `+3.6..+5.2` `1% low`, `10-bit SDR P3 100% <=3V`, `71/71` saves `0` diffs. |
 | `2026-12-27` | `PLG110` Stage S14 (`MT6993` / `Mali-G1-Ultra` Daily Driver) | `feat/s14-findx9pro-g1` (`09b7e33`) | **COMPLETE.** `52/52` Bionic, `0`-warn `IRPGO`, `85% SDR 100% <=3V` / `100% HDR10 (md=1) 40.3 FPS`, `72/72` saves `0` diffs. |
-| `2026-12-26` | Upstream 5-PR Bulk Wave (`#852`–`#856`) | `285c09c` (`1ea8015`..`47084a9`) | **OPEN / MERGEABLE** *(5 S14 fixes queued for `#854`–`#856`)*. 5 conflict-free PRs, 3-lens review PASS, `37/37` Bionic PASS. |
+| `2026-12-26..28` | Upstream Bulk Wave (`#852` MERGED; `#853`–`#856` Split Queued) | `ce7a545` / `archive/20261228/pr-852-merged` (`1ea8015`) | **`#852` MERGED** (`+ #861` v2 pack `0c56b20`); `pr-bulk-1` pruned (`38.0 MiB`); `main` synced to `45c203c`; `#853`–`#856` queued for single-concern split per `mamcjr`. |
 | `2026-12-25..26` | `SM-X730` Stages S10–S13.1 (`v0.9.2-beta` unrooted) | `archive/20261226/s13.1-pack-polish` (`dfb395c`) | **COMPLETE.** Indexed packs, `romfs` precompiler, async tex-hash, thermal ADPF/pacer, `55/55` Bionic. |
 | `2026-12-14..20` | `SM-X730` Stage S8 (B1 bench) & `PLG110` Stage S9 | `archive/20261227/{s8-benchmark-v3,s9-oppo-x9pro}` | **COMPLETE.** B1 lockdown (`d123299`); `PLG110` `MT6993`/`r54p1` bring-up & 24-scene matrix (`ebbd7d7`). |
 | `2026-12-04..14` | `SM-X730` Stages S0–S7 (Silicon R&D -> unrooted retire) | `archive/20261214/s7-ultra-stock` (`4ae58b6`) | **COMPLETE.** ROAA, CSF barriers, ARMv9.2-A PGO, HDR10 PQ, Edge AA, Auto PW, 5.1 AAudio. |
