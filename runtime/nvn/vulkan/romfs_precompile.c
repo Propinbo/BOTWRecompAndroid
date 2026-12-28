@@ -22,6 +22,7 @@
 #include "../../botw_formats.h"
 #include "../maxwell/shader.h"
 #include "pack_crc32c.h"
+#include "pso_synth.h"
 #include "romfs_precompile.h"
 
 #if defined(__ANDROID__) && !defined(LARECOMP_STANDALONE_TEST)
@@ -214,7 +215,7 @@ static int romfs_intern_blob(RomfsPairSet *s, const uint8_t *code, uint32_t size
     return (int)idx;
 }
 
-static bool romfs_add_pair(RomfsPairSet *s, uint32_t vs_idx, uint32_t fs_idx) {
+static bool romfs_add_pair_role(RomfsPairSet *s, uint32_t vs_idx, uint32_t fs_idx, uint8_t role) {
     if (!s || vs_idx >= s->nblobs || fs_idx >= s->nblobs) return false;
     const RomfsCodeBlob *vb = &s->blobs[vs_idx];
     const RomfsCodeBlob *fb = &s->blobs[fs_idx];
@@ -232,8 +233,9 @@ static bool romfs_add_pair(RomfsPairSet *s, uint32_t vs_idx, uint32_t fs_idx) {
     size_t pos = (size_t)(ph1 & mask);
     while (s->pair_slot[pos]) {
         if (s->pair_kh1[pos] == ph1) {
-            const RomfsShaderPair *p = &s->pairs[s->pair_slot[pos] - 1u];
+            RomfsShaderPair *p = &s->pairs[s->pair_slot[pos] - 1u];
             if (p->vs_idx == vs_idx && p->fs_idx == fs_idx) {
+                if (p->role == PSO_ROLE_UNKNOWN && role != PSO_ROLE_UNKNOWN) p->role = role;
                 s->n_dedup_skips++;
                 return false;
             }
@@ -248,10 +250,16 @@ static bool romfs_add_pair(RomfsPairSet *s, uint32_t vs_idx, uint32_t fs_idx) {
         s->cap_pairs = nc;
     }
     uint32_t idx = s->npairs++;
-    s->pairs[idx] = (RomfsShaderPair){.vs_idx = vs_idx, .fs_idx = fs_idx, .pair_h1 = ph1, .pair_h2 = ph2};
+    s->pairs[idx] = (RomfsShaderPair){
+        .vs_idx = vs_idx, .fs_idx = fs_idx, .pair_h1 = ph1, .pair_h2 = ph2, .role = role
+    };
     s->pair_kh1[pos] = ph1;
     s->pair_slot[pos] = idx + 1u;
     return true;
+}
+
+static bool romfs_add_pair(RomfsPairSet *s, uint32_t vs_idx, uint32_t fs_idx) {
+    return romfs_add_pair_role(s, vs_idx, fs_idx, PSO_ROLE_UNKNOWN);
 }
 
 /* ================================================================== BNSH & BAHS Parsers */
@@ -415,7 +423,20 @@ static bool has_suffix_ci(const char *s, const char *suf) {
     return true;
 }
 
-uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsPairSet *s) {
+static uint8_t role_from_member_name(const char *nm, uint8_t fallback) {
+    if (!nm || !*nm) return fallback;
+    if (strstr(nm, "GameResident")) return PSO_ROLE_RESIDENT_VFX;
+    if (strstr(nm, "Common.sblarc") || strncmp(nm, "Layout/", 7) == 0) return PSO_ROLE_LAYOUT_UI;
+    if (strstr(nm, "uking_mat")) return PSO_ROLE_UKING_MAT;
+    if (strstr(nm, "uking_terrain") || strstr(nm, "tera_resource")) return PSO_ROLE_TERRAIN;
+    if (strstr(nm, "uking_grass") || strstr(nm, "uking_tree") || strstr(nm, "uking_flower")) return PSO_ROLE_FOLIAGE;
+    if (strstr(nm, "agl_resource") || strstr(nm, "gsys_resource") || strstr(nm, "U-King") || strstr(nm, "uking_sys"))
+        return PSO_ROLE_AGL_SYS;
+    if (has_suffix_ci(nm, ".sesetlist")) return PSO_ROLE_EFFECT;
+    return fallback;
+}
+
+uint32_t romfs_scan_blob_role(const uint8_t *data, size_t size, int max_depth, uint8_t role, RomfsPairSet *s) {
     if (!data || !s || size < 16u || max_depth < 0) return 0;
     uint8_t *dec = NULL;
     if (memcmp(data, "Yaz0", 4) == 0) {
@@ -425,6 +446,7 @@ uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsP
         data = dec;
         size = dn;
     }
+    uint32_t before_n = s->npairs;
     uint32_t added = 0;
     if (memcmp(data, "SARC", 4) == 0 && max_depth > 0) {
         SarcArchive arc;
@@ -434,13 +456,14 @@ uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsP
                 if (has_suffix_ci(nm, ".sbfsha") || has_suffix_ci(nm, ".bfsha") ||
                     has_suffix_ci(nm, ".sharcb") || has_suffix_ci(nm, ".ssarc") ||
                     has_suffix_ci(nm, ".sarc") || has_suffix_ci(nm, ".pack") ||
-                    has_suffix_ci(nm, ".sesetlist") ||
+                    has_suffix_ci(nm, ".sesetlist") || has_suffix_ci(nm, ".sblarc") ||
                     (arc.files[i].size >= 4 &&
                      (memcmp(arc.files[i].data, "FSHA", 4) == 0 ||
                       memcmp(arc.files[i].data, "BNSH", 4) == 0 ||
                       memcmp(arc.files[i].data, "BAHS", 4) == 0 ||
                       memcmp(arc.files[i].data, "VFXB", 4) == 0))) {
-                    added += romfs_scan_blob(arc.files[i].data, arc.files[i].size, max_depth - 1, s);
+                    uint8_t mr = role_from_member_name(nm, role);
+                    added += romfs_scan_blob_role(arc.files[i].data, arc.files[i].size, max_depth - 1, mr, s);
                 }
             }
             sarc_free(&arc);
@@ -450,8 +473,16 @@ uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsP
     } else {
         added += romfs_scan_bnsh(data, size, s);
     }
+    if (role != PSO_ROLE_UNKNOWN) {
+        for (uint32_t i = before_n; i < s->npairs; i++)
+            if (s->pairs[i].role == PSO_ROLE_UNKNOWN) s->pairs[i].role = role;
+    }
     free(dec);
     return added;
+}
+
+uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsPairSet *s) {
+    return romfs_scan_blob_role(data, size, max_depth, PSO_ROLE_UNKNOWN, s);
 }
 
 /* [prepare-id end] */
@@ -545,8 +576,9 @@ bool precompile_state_matches(const PrecompileState *st, uint64_t romfs_fp, uint
 #if PC_RUNTIME
 
 extern void vk_exec_prepare_maxwell_globals(void);
-extern uint32_t vk_exec_precompile_pipe_batch(const PipeManifestRec *recs, uint32_t n,
-                                              uint32_t *out_ok_mask, uint32_t *out_failed);
+extern uint32_t vk_exec_precompile_pipe_batch_cache(VkPipelineCache dst_cache, const PipeManifestRec *recs, uint32_t n,
+                                                    uint32_t *out_ok_mask, uint32_t *out_failed);
+extern bool vk_exec_format_supports_pso(VkFormat fmt, bool is_depth, bool need_blend);
 extern bool vk_pipeline_cache_save_checked(size_t *out_written);
 extern const char *fs_aoc_image(void);
 extern const char *g_romfs_link;
@@ -634,10 +666,14 @@ typedef struct {
 typedef struct {
     RomTargetLoc bootup;
     bool has_bootup;
+    RomTargetLoc bootup_main;
+    bool has_bootup_main;
     RomTargetLoc titlebg;
     bool has_titlebg;
     RomTargetLoc *effects;
     uint32_t neffects, cap_effects;
+    RomTargetLoc sample_fres[24];
+    uint32_t nsample_fres;
     bool scan_aoc;
 } RomScanList;
 
@@ -651,12 +687,27 @@ static void rom_target_cb(void *ud, const char *path, uint64_t off, uint64_t siz
         }
         return;
     }
+    if (strcmp(path, "Pack/Bootup.pack") == 0) {
+        if (!l->has_bootup_main || l->scan_aoc) {
+            snprintf(l->bootup_main.path, sizeof l->bootup_main.path, "%s", path);
+            l->bootup_main.off = off; l->bootup_main.size = size; l->bootup_main.from_aoc = l->scan_aoc;
+            l->has_bootup_main = true;
+        }
+        return;
+    }
     if (strcmp(path, "Pack/TitleBG.pack") == 0) {
         if (!l->has_titlebg || l->scan_aoc) {
             snprintf(l->titlebg.path, sizeof l->titlebg.path, "%s", path);
             l->titlebg.off = off; l->titlebg.size = size; l->titlebg.from_aoc = l->scan_aoc;
             l->has_titlebg = true;
         }
+        return;
+    }
+    if (!l->scan_aoc && l->nsample_fres < 24u && strncmp(path, "Model/", 6) == 0 &&
+        has_suffix_ci(path, ".sbfres") && !strstr(path, ".Tex") && size < (2u << 20)) {
+        RomTargetLoc *mf = &l->sample_fres[l->nsample_fres++];
+        snprintf(mf->path, sizeof mf->path, "%s", path);
+        mf->off = off; mf->size = size; mf->from_aoc = false;
         return;
     }
     if (strncmp(path, "Effect/", 7) == 0 && has_suffix_ci(path, ".sesetlist")) {
@@ -755,15 +806,12 @@ static uint8_t *read_layered_override(const char *rel_path, const ModInfo *mods,
     return read_host_file_alloc(p, out_size);
 }
 
-/* Reads only the ~400 KB tera_resource member from a 160 MiB TitleBG.pack via SARC header pread! */
-static uint8_t *read_titlebg_tera_resource(int rom_fd, uint64_t pack_off, uint64_t pack_size,
-                                           const ModInfo *mods, int nmods, size_t *out_size) {
-    /* If a mod overrides TitleBG.pack, check it cleanly. */
+/* Reads targeted shader members (tera_resource + embedded Effect sesetlist) from TitleBG.pack via SARC header pread. */
+static void scan_titlebg_targeted(int rom_fd, uint64_t pack_off, uint64_t pack_size,
+                                  const ModInfo *mods, int nmods, RomfsPairSet *out_set) {
     char p[512], base[384];
-    int fd = rom_fd;
-    int own_fd = -1;
-    uint64_t base_off = pack_off;
-    uint64_t base_sz = pack_size;
+    int fd = rom_fd, own_fd = -1;
+    uint64_t base_off = pack_off, base_sz = pack_size;
     for (int i = 0; i < nmods; i++) {
         if (!mods[i].on || !mods_base(mods[i].name, base, sizeof base)) continue;
         snprintf(p, sizeof p, "%s/romfs/Pack/TitleBG.pack", base);
@@ -773,10 +821,9 @@ static uint8_t *read_titlebg_tera_resource(int rom_fd, uint64_t pack_off, uint64
             if (own_fd >= 0) { fd = own_fd; base_off = 0; base_sz = (uint64_t)st.st_size; break; }
         }
     }
-    if (fd < 0 || base_sz < 64u) { if (own_fd >= 0) close(own_fd); return NULL; }
-    uint64_t hdr_sz = base_sz < 65536u ? base_sz : 65536u;
+    if (fd < 0 || base_sz < 64u) { if (own_fd >= 0) close(own_fd); return; }
+    uint64_t hdr_sz = base_sz < 131072u ? base_sz : 131072u;
     uint8_t *hdr = pread_alloc_range(fd, base_off, hdr_sz);
-    uint8_t *res = NULL;
     if (hdr && hdr_sz >= 0x20u && memcmp(hdr, "SARC", 4) == 0) {
         uint32_t data_off = rd_le32(hdr + 12);
         uint16_t cnt = rd_le16(hdr + 0x1Au);
@@ -792,18 +839,69 @@ static uint8_t *read_titlebg_tera_resource(int rom_fd, uint64_t pack_off, uint64
                 size_t max_len = hdr_sz - no;
                 const char *nm = (const char *)(hdr + no);
                 size_t nlen = strnlen(nm, max_len);
-                if (nlen < max_len && strstr(nm, "tera_resource") != NULL && e > s &&
-                    (uint64_t)data_off + e <= base_sz) {
-                    res = pread_alloc_range(fd, base_off + data_off + s, e - s);
-                    if (res && out_size) *out_size = e - s;
-                    break;
+                if (nlen >= max_len || e <= s || (uint64_t)data_off + e > base_sz) continue;
+                bool want = strstr(nm, "tera_resource") != NULL || has_suffix_ci(nm, ".sesetlist");
+                if (!want) continue;
+                uint8_t *mem = pread_alloc_range(fd, base_off + data_off + s, e - s);
+                if (mem) {
+                    uint8_t role = strstr(nm, "tera_resource") ? PSO_ROLE_TERRAIN : PSO_ROLE_EFFECT;
+                    romfs_scan_blob_role(mem, e - s, 3, role, out_set);
+                    free(mem);
                 }
             }
         }
     }
     free(hdr);
     if (own_fd >= 0) close(own_fd);
-    return res;
+}
+
+/* Reads targeted resident shader members (Effect/GameResident.sesetlist + Layout/Common.sblarc) from Bootup.pack. */
+static void scan_bootup_main_targeted(int rom_fd, uint64_t pack_off, uint64_t pack_size,
+                                      const ModInfo *mods, int nmods, RomfsPairSet *out_set) {
+    char p[512], base[384];
+    int fd = rom_fd, own_fd = -1;
+    uint64_t base_off = pack_off, base_sz = pack_size;
+    for (int i = 0; i < nmods; i++) {
+        if (!mods[i].on || !mods_base(mods[i].name, base, sizeof base)) continue;
+        snprintf(p, sizeof p, "%s/romfs/Pack/Bootup.pack", base);
+        struct stat st;
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) {
+            own_fd = open(p, O_RDONLY);
+            if (own_fd >= 0) { fd = own_fd; base_off = 0; base_sz = (uint64_t)st.st_size; break; }
+        }
+    }
+    if (fd < 0 || base_sz < 64u) { if (own_fd >= 0) close(own_fd); return; }
+    uint64_t hdr_sz = base_sz < 65536u ? base_sz : 65536u;
+    uint8_t *hdr = pread_alloc_range(fd, base_off, hdr_sz);
+    if (hdr && hdr_sz >= 0x20u && memcmp(hdr, "SARC", 4) == 0) {
+        uint32_t data_off = rd_le32(hdr + 12);
+        uint16_t cnt = rd_le16(hdr + 0x1Au);
+        uint32_t names_base = 0x20u + (uint32_t)cnt * 16u + 8u;
+        if (names_base < hdr_sz) {
+            for (uint16_t i = 0; i < cnt; i++) {
+                uint32_t fl = rd_le32(hdr + 0x20u + i * 16u + 4u);
+                uint32_t s = rd_le32(hdr + 0x20u + i * 16u + 8u);
+                uint32_t e = rd_le32(hdr + 0x20u + i * 16u + 12u);
+                if (!((fl >> 24) & 1u)) continue;
+                uint32_t no = names_base + (fl & 0xFFFFFFu) * 4u;
+                if (no >= hdr_sz) continue;
+                size_t max_len = hdr_sz - no;
+                const char *nm = (const char *)(hdr + no);
+                size_t nlen = strnlen(nm, max_len);
+                if (nlen >= max_len || e <= s || (uint64_t)data_off + e > base_sz) continue;
+                bool is_res = strstr(nm, "GameResident.sesetlist") != NULL;
+                bool is_ui  = strstr(nm, "Common.sblarc") != NULL;
+                if (!is_res && !is_ui) continue;
+                uint8_t *mem = pread_alloc_range(fd, base_off + data_off + s, e - s);
+                if (mem) {
+                    romfs_scan_blob_role(mem, e - s, 3, is_res ? PSO_ROLE_RESIDENT_VFX : PSO_ROLE_LAYOUT_UI, out_set);
+                    free(mem);
+                }
+            }
+        }
+    }
+    free(hdr);
+    if (own_fd >= 0) close(own_fd);
 }
 
 static uint64_t compute_romfs_fingerprint(const char *root, const VkPrecompileEnv *env, bool effects_on) {
@@ -872,9 +970,14 @@ static struct {
     uint64_t romfs_fp;
     bool effects_on;
     bool force_run;
+    bool manual_run;
     bool need_shaders;
+    bool need_synth;
     bool need_pipes;
     bool shaders_current;  /* (or made current by this run: the state may say so) */
+    uint8_t reason;
+    char driver_label[96];
+    char profile_label[48];
     _Atomic int low_space;
     _Atomic int stale;  /* the shader settings aren't env's any more */
     _Atomic uint64_t start_ns;
@@ -886,17 +989,89 @@ static struct {
     _Atomic uint32_t pipes_done;
     _Atomic uint32_t pipes_total;
     _Atomic uint32_t pipes_cached;
+    _Atomic uint32_t pipes_failed;
+    _Atomic uint32_t cache_mb_x10;
+    _Atomic uint32_t eta_sec;
     _Atomic uint32_t peak_rss_mb;
     _Atomic int bg_mode;
     _Atomic int abort_flag;
     _Atomic int done_flag;
-} g_pc = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+    pthread_mutex_t synth_lock;
+    PsoShaderMeta *synth_metas;
+    uint32_t synth_count;
+    uint32_t synth_cap;
+    PsoMaterialHints mat_hints;
+} g_pc = {.lock = PTHREAD_MUTEX_INITIALIZER, .synth_lock = PTHREAD_MUTEX_INITIALIZER};
+
+static bool pc_synth_enabled(void) {
+    const char *e = getenv("LARECOMP_AOT_PSO_SYNTH");
+    if (e && *e) return atoi(e) != 0;
+    return true;
+}
+
+static void pc_format_profile_label(const VkPrecompileEnv *env, char *out, size_t cap) {
+    if (!out || !cap) return;
+    bool p3 = (g_settings.color_gamut != 0);
+    if (g_vk.hdr_active || (env && env->hdr_mode == 1u)) {
+        snprintf(out, cap, p3 ? "HDR10 · Display P3" : "HDR10");
+    } else if (g_vk.wcg_sdr_active || (env && env->fp16_scene)) {
+        snprintf(out, cap, "10-bit SDR · Display P3");
+    } else {
+        snprintf(out, cap, "SDR");
+    }
+}
+
+static void pc_clear_synth_metas(void) {
+    pthread_mutex_lock(&g_pc.synth_lock);
+    free(g_pc.synth_metas);
+    g_pc.synth_metas = NULL;
+    g_pc.synth_count = 0;
+    g_pc.synth_cap = 0;
+    memset(&g_pc.mat_hints, 0, sizeof g_pc.mat_hints);
+    pthread_mutex_unlock(&g_pc.synth_lock);
+}
+
+static void pc_append_synth_meta(const PsoShaderMeta *m) {
+    if (!m || !m->vs_spv_hash || !m->fs_spv_hash) return;
+    pthread_mutex_lock(&g_pc.synth_lock);
+    if (g_pc.synth_count < 32768u) {
+        if (g_pc.synth_count >= g_pc.synth_cap) {
+            uint32_t nc = g_pc.synth_cap ? g_pc.synth_cap * 2u : 4096u;
+            if (nc > 32768u) nc = 32768u;
+            PsoShaderMeta *nm = (PsoShaderMeta *)realloc(g_pc.synth_metas, (size_t)nc * sizeof *nm);
+            if (nm) {
+                g_pc.synth_metas = nm;
+                g_pc.synth_cap = nc;
+            }
+        }
+        if (g_pc.synth_count < g_pc.synth_cap)
+            g_pc.synth_metas[g_pc.synth_count++] = *m;
+    }
+    pthread_mutex_unlock(&g_pc.synth_lock);
+}
 
 static void pc_update_rss(void) {
     uint32_t rss = pc_read_rss_mb();
     uint32_t cur = atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed);
     while (rss > cur && !atomic_compare_exchange_weak_explicit(&g_pc.peak_rss_mb, &cur, rss,
                                                                memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+static void pc_update_eta_and_cache_mb(uint64_t stage_t0_ns, uint32_t done, uint32_t total) {
+    size_t cbytes = vk_pipeline_cache_current_bytes();
+    uint32_t mb_x10 = (uint32_t)((cbytes * 10ull + (1ull << 19)) >> 20);
+    atomic_store_explicit(&g_pc.cache_mb_x10, mb_x10, memory_order_relaxed);
+    if (done >= 8u && total > done && stage_t0_ns) {
+        uint64_t el_ns = pc_now_ns() - stage_t0_ns;
+        double rate = (double)done / (el_ns > 1000000ull ? (double)el_ns / 1e9 : 0.001);
+        if (rate > 0.1) {
+            uint32_t rem = (uint32_t)(((double)(total - done) / rate) + 0.5);
+            atomic_store_explicit(&g_pc.eta_sec, rem, memory_order_relaxed);
+        }
+    } else if (done >= total) {
+        atomic_store_explicit(&g_pc.eta_sec, 0u, memory_order_relaxed);
+    }
 }
 
 static void pc_bg_configure_thread(void) {
@@ -920,9 +1095,10 @@ static void pc_bg_throttle_step(void) {
     }
 }
 
-/* ---- Stage 1a/1b Worker Pool (Guardrail #1: per-worker shaderc + VSTRIM pair keys) ---- */
+/* ---- Stage 1a/1b Worker Pool (Guardrail #1: per-worker shaderc + VSTRIM pair keys + ShaderKey parity) ---- */
 typedef struct {
     const RomfsPairSet *set;
+    uint64_t stage_t0_ns;
     _Atomic uint32_t next_idx;
     _Atomic uint32_t translated;
     _Atomic uint32_t cached;
@@ -959,6 +1135,188 @@ static bool pc_store_smeta_pack(ShaderPack *pk, uint64_t h1, uint64_t h2, int st
     if (!msz) return false;
     return shader_pack_store(pk, SHADER_PACK_KIND_SMETA_V6, (uint8_t)stage, h1, h2,
                              si->out_mask, spv_hash, mbuf, msz, false);
+}
+
+/* Translate or O(1)-harvest one (VS, FS) pair under exact ShaderKey parity with exec.c. */
+static bool pc_process_pair_variant(void *sc_comp, void *sc_opts, ShaderPack *pk,
+                                    const RomfsCodeBlob *vb, uint64_t vcmax, size_t vcb,
+                                    const RomfsCodeBlob *fb, uint64_t fcmax, size_t fcb,
+                                    const ShaderKey *vbase_in, const ShaderKey *fbase_in,
+                                    uint8_t role, uint8_t fs_int_mask, bool record_meta,
+                                    bool *out_was_cached) {
+    if (out_was_cached) *out_was_cached = false;
+    ShaderKey vbase = *vbase_in, fbase = *fbase_in;
+    bool pair_key = ((vbase.perf & MW_PERF_VSTRIM) != 0) || fbase.emulate_linear_inputs;
+
+    /* 1. Compute exact runtime VS meta key (matches exec.c prog_compute_vs_meta_key byte-for-byte). */
+    ShaderKey vs_pre = vbase;
+    if (pair_key) vs_pre.linear_output_mask = 0;
+    uint64_t vs_h1 = 0, vs_h2 = 0, pair_h1 = 0, pair_h2 = 0;
+    bool vkey_ok = mw_stage_key(vb->code, vcmax, vcb, STAGE_VERTEX, &vs_pre,
+                                g_pc.env.vs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
+                                g_pc.env.meta_build_id, &vs_h1, &vs_h2);
+    if (vkey_ok && pair_key) {
+        uint64_t fp_h1 = 0, fp_h2 = 0;
+        ShaderKey fpre = fbase;
+        fpre.vs_out_mask = 0;
+        vkey_ok = mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fpre,
+                               g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
+                               g_pc.env.meta_build_id, &fp_h1, &fp_h2) &&
+                  mw_vstrim_pair_key(vs_h1, vs_h2, fp_h1, fp_h2, &pair_h1, &pair_h2);
+    } else {
+        pair_h1 = vs_h1;
+        pair_h2 = vs_h2;
+    }
+
+    /* 2. O(1) cache check in shader_cache.pack (harvest .smeta header when Tier-2 synthesis needs it). */
+    if (pk && vkey_ok && !g_pc.force_run) {
+        uint32_t cached_vs_mask = 0;
+        uint64_t cached_vs_spv = 0, cached_fs_spv = 0;
+        if (shader_pack_peek_smeta(pk, pair_h1, pair_h2, STAGE_VERTEX, &cached_vs_mask, &cached_vs_spv) &&
+            vk_spirv_has_cached(cached_vs_spv)) {
+            ShaderKey fcheck = fbase;
+            fcheck.vs_out_mask = cached_vs_mask;
+            uint64_t fh1 = 0, fh2 = 0;
+            if (mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fcheck,
+                             g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
+                             g_pc.env.meta_build_id, &fh1, &fh2) &&
+                shader_pack_peek_smeta(pk, fh1, fh2, STAGE_FRAGMENT, NULL, &cached_fs_spv) &&
+                vk_spirv_has_cached(cached_fs_spv)) {
+                if (record_meta && g_pc.need_synth) {
+                    size_t vsz = 0, fsz = 0;
+                    uint8_t *vmb = shader_pack_load(pk, SHADER_PACK_KIND_SMETA_V6, pair_h1, pair_h2, &vsz, NULL, NULL);
+                    uint8_t *fmb = shader_pack_load(pk, SHADER_PACK_KIND_SMETA_V6, fh1, fh2, &fsz, NULL, NULL);
+                    if (vmb && vsz >= sizeof(MwMetaHdr) && fmb && fsz >= sizeof(MwMetaHdr)) {
+                        MwMetaHdr vhdr, fhdr;
+                        memcpy(&vhdr, vmb, sizeof vhdr);
+                        memcpy(&fhdr, fmb, sizeof fhdr);
+                        PsoShaderMeta sm = {0};
+                        sm.vs_spv_hash = cached_vs_spv;
+                        sm.fs_spv_hash = cached_fs_spv;
+                        sm.fs_out_mask = fhdr.out_mask;
+                        sm.vs_screen_uv = vhdr.screen_uv_mask;
+                        sm.fs_int_out_mask = fs_int_mask;
+                        sm.archive_role = role;
+                        sm.fs_uses_discard = (fhdr.bool_flags & MW_BF_USES_DISCARD) != 0;
+                        sm.fs_writes_depth = (fhdr.bool_flags & MW_BF_WRITES_DEPTH) != 0;
+                        sm.vs_writes_point_size = (vhdr.bool_flags & MW_BF_WRITES_POINT_SIZE) != 0;
+                        pc_append_synth_meta(&sm);
+                    }
+                    free(vmb);
+                    free(fmb);
+                }
+                if (out_was_cached) *out_was_cached = true;
+                return true;
+            }
+        }
+    }
+
+    /* 3. Exact exec.c translation sequence: VS -> FS (with vs_out_mask) -> linear re-translate -> VSTRIM. */
+    ShaderKey vk_cur = vbase, fk_cur = fbase;
+    ShaderInfo *vi = maxwell_translate_bounded(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur);
+    ShaderInfo *fi = NULL;
+    if (vi && vi->msl) {
+        fk_cur.vs_out_mask = vi->out_mask;
+        fi = maxwell_translate_bounded(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fk_cur);
+        if (fi && fi->msl && fi->linear_input_mask) {
+            vk_cur.linear_output_mask = fi->linear_input_mask;
+            maxwell_free(vi);
+            vi = maxwell_translate_bounded(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur);
+        }
+    }
+    if (!vi || !vi->msl || !fi || !fi->msl) {
+        maxwell_free(vi);
+        maxwell_free(fi);
+        return false;
+    }
+    if (vk_cur.perf & MW_PERF_VSTRIM) maxwell_trim_outputs(vi, fi->attr_mask);
+
+    bool vs_uses_vid = strstr(vi->msl, "gl_VertexIndex") != NULL;
+    const char *gather = strstr(fi->msl, "textureGather(t");
+    int gslot = gather ? atoi(gather + 15) : -1;
+    uint8_t fs_gather = (gslot >= 0 && gslot < fi->ntex && gslot < 64) ? (uint8_t)(2 + gslot) : 1u;
+
+    /* 4. Per-worker shaderc GLSL -> SPIR-V (auto-deduplicated into shader_cache.pack). */
+    size_t nv = 0, nf = 0;
+    uint64_t vs_spv_h = 0, fs_spv_h = 0;
+    uint32_t *sv = sc_comp ? vk_glsl_to_spirv_worker(sc_comp, sc_opts, vi->msl, STAGE_VERTEX, "vs", &nv, &vs_spv_h)
+                           : vk_glsl_to_spirv_ex(vi->msl, STAGE_VERTEX, "vs", &nv, &vs_spv_h);
+    uint32_t *sf = sv ? (sc_comp ? vk_glsl_to_spirv_worker(sc_comp, sc_opts, fi->msl, STAGE_FRAGMENT, "fs", &nf, &fs_spv_h)
+                                 : vk_glsl_to_spirv_ex(fi->msl, STAGE_FRAGMENT, "fs", &nf, &fs_spv_h))
+                      : NULL;
+
+    const bool ds_keys = (g_pc.env.fs_tf & MW_TF_GMEM_MISS_LOG) != 0;
+    ShaderInfo *fi_nds = NULL;
+    uint64_t nds_spv_h = fs_spv_h;
+    bool nds_ok = ds_keys && sf;
+    if (nds_ok && fi->uses_discard && fi->uses_gmem_map) {
+        ShaderKey k = fk_cur;
+        k.no_ds_write = true;
+        size_t n = 0;
+        nds_spv_h = 0;
+        fi_nds = maxwell_translate_bounded(fb->code, fcmax, fcb, STAGE_FRAGMENT, &k);
+        if (fi_nds && fi_nds->msl)
+            free(sc_comp ? vk_glsl_to_spirv_worker(sc_comp, sc_opts, fi_nds->msl, STAGE_FRAGMENT, "fs", &n, &nds_spv_h)
+                         : vk_glsl_to_spirv_ex(fi_nds->msl, STAGE_FRAGMENT, "fs", &n, &nds_spv_h));
+        nds_ok = n && nds_spv_h;
+    }
+
+    if (pc_stale()) {
+        free(sv);
+        free(sf);
+        maxwell_free(vi);
+        maxwell_free(fi);
+        maxwell_free(fi_nds);
+        return false;
+    }
+
+    bool ok = false;
+    if (sv && sf && pk && vs_spv_h && fs_spv_h) {
+        /* Matches exec.c prog_compute_vs_meta_key(): normalized linear_output_mask=0 when pair-keyed. */
+        ShaderKey vk_store = vk_cur;
+        if (pair_key) vk_store.linear_output_mask = 0;
+        uint64_t v1 = 0, v2 = 0;
+        const bool vok = mw_stage_key(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_store, g_pc.env.vs_tf, g_pc.env.gmem_base,
+                                      g_pc.env.gmem_size, g_pc.env.meta_build_id, &v1, &v2);
+        for (int nds = nds_ok ? 1 : 0; nds >= 0; nds--) {
+            ShaderKey fpre = fbase, fkey = fk_cur;
+            fpre.vs_out_mask = 0;
+            fpre.no_ds_write = fkey.no_ds_write = nds != 0;
+            uint64_t fp1 = 0, fp2 = 0, p1 = v1, p2 = v2, fh1 = 0, fh2 = 0;
+            if (vok && (pair_key ? mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fpre, g_pc.env.fs_tf, g_pc.env.gmem_base,
+                                                g_pc.env.gmem_size, g_pc.env.meta_build_id, &fp1, &fp2) &&
+                                       mw_vstrim_pair_key(v1, v2, fp1, fp2, &p1, &p2)
+                                 : !nds))
+                pc_store_smeta_pack(pk, p1, p2, STAGE_VERTEX, vi, vs_spv_h, vs_uses_vid, 0);
+            if (mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fkey, g_pc.env.fs_tf, g_pc.env.gmem_base,
+                             g_pc.env.gmem_size, g_pc.env.meta_build_id, &fh1, &fh2))
+                pc_store_smeta_pack(pk, fh1, fh2, STAGE_FRAGMENT, nds && fi_nds ? fi_nds : fi, nds ? nds_spv_h : fs_spv_h,
+                                    false, fs_gather);
+        }
+        if (record_meta && g_pc.need_synth) {
+            PsoShaderMeta sm = {0};
+            sm.vs_spv_hash = vs_spv_h;
+            sm.fs_spv_hash = fs_spv_h;
+            sm.vs_nwords = (uint32_t)nv;
+            sm.fs_nwords = (uint32_t)nf;
+            sm.fs_out_mask = fi->out_mask;
+            sm.vs_screen_uv = vi->screen_uv_mask;
+            sm.fs_int_out_mask = fs_int_mask;
+            sm.archive_role = role;
+            sm.fs_uses_discard = fi->uses_discard;
+            sm.fs_writes_depth = fi->writes_depth;
+            sm.vs_writes_point_size = vi->writes_point_size;
+            pc_append_synth_meta(&sm);
+        }
+        ok = true;
+    }
+
+    free(sv);
+    free(sf);
+    maxwell_free(vi);
+    maxwell_free(fi);
+    maxwell_free(fi_nds);
+    return ok;
 }
 
 static void *shader_worker_fn(void *arg_p) {
@@ -1002,139 +1360,41 @@ static void *shader_worker_fn(void *arg_p) {
         size_t vcb = (vb->const_off > 0x80u && vb->const_off + vb->const_sz <= vb->size) ? vb->const_sz : 0u;
         size_t fcb = (fb->const_off > 0x80u && fb->const_off + fb->const_sz <= fb->size) ? fb->const_sz : 0u;
 
-        /* 1. Compute exact runtime VS meta key (pair-keyed when MW_PERF_VSTRIM is active). */
-        uint64_t vs_h1 = 0, vs_h2 = 0, pair_h1 = 0, pair_h2 = 0;
-        bool vkey_ok = mw_stage_key(vb->code, vcmax, vcb, STAGE_VERTEX, &vbase,
-                                    g_pc.env.vs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
-                                    g_pc.env.meta_build_id, &vs_h1, &vs_h2);
-        if (vkey_ok && (vbase.perf & MW_PERF_VSTRIM)) {
-            uint64_t fp_h1 = 0, fp_h2 = 0;
-            vkey_ok = mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fbase,
-                                   g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
-                                   g_pc.env.meta_build_id, &fp_h1, &fp_h2) &&
-                      mw_vstrim_pair_key(vs_h1, vs_h2, fp_h1, fp_h2, &pair_h1, &pair_h2);
-        } else {
-            pair_h1 = vs_h1;
-            pair_h2 = vs_h2;
-        }
+        ShaderKey fcur = fbase;
+        fcur.emulate_linear_inputs = (g_pc.env.mali_g1_emulate_linear &&
+                                      maxwell_screen_linear_mask(fb->code, fcmax) != 0);
+        uint8_t fs_int_mask = maxwell_infer_int_out_mask(fb->code, fcmax);
 
-        /* 2. O(1) cache check in shader_cache.pack (skip already-cached shaders unless forced). */
-        if (pk && vkey_ok && !g_pc.force_run) {
-            uint32_t cached_vs_mask = 0;
-            uint64_t cached_vs_spv = 0, cached_fs_spv = 0;
-            if (shader_pack_peek_smeta(pk, pair_h1, pair_h2, STAGE_VERTEX, &cached_vs_mask, &cached_vs_spv) &&
-                vk_spirv_has_cached(cached_vs_spv)) {
-                ShaderKey fcheck = fbase;
-                fcheck.vs_out_mask = cached_vs_mask;
-                uint64_t fh1 = 0, fh2 = 0;
-                if (mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fcheck,
-                                 g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
-                                 g_pc.env.meta_build_id, &fh1, &fh2) &&
-                    shader_pack_peek_smeta(pk, fh1, fh2, STAGE_FRAGMENT, NULL, &cached_fs_spv) &&
-                    vk_spirv_has_cached(cached_fs_spv)) {
-                    atomic_fetch_add_explicit(&ctx->cached, 1u, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&g_pc.shaders_cached, 1u, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&g_pc.shaders_done, 1u, memory_order_relaxed);
-                    continue;
-                }
+        bool was_cached = false;
+        bool ok = pc_process_pair_variant(sc_comp, sc_opts, pk, vb, vcmax, vcb, fb, fcmax, fcb,
+                                          &vbase, &fcur, pr->role, fs_int_mask, true, &was_cached);
+        if (ok) {
+            if (was_cached) {
+                atomic_fetch_add_explicit(&ctx->cached, 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_pc.shaders_cached, 1u, memory_order_relaxed);
+            } else {
+                atomic_fetch_add_explicit(&ctx->translated, 1u, memory_order_relaxed);
             }
-        }
-
-        /* 3. Exact exec.c translation sequence: VS -> FS (with vs_out_mask) -> linear re-translate -> VSTRIM. */
-        ShaderKey vk_cur = vbase, fk_cur = fbase;
-        ShaderInfo *vi = maxwell_translate_bounded(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur);
-        ShaderInfo *fi = NULL;
-        if (vi && vi->msl) {
-            fk_cur.vs_out_mask = vi->out_mask;
-            fi = maxwell_translate_bounded(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fk_cur);
-            if (fi && fi->msl && fi->linear_input_mask) {
-                vk_cur.linear_output_mask = fi->linear_input_mask;
-                maxwell_free(vi);
-                vi = maxwell_translate_bounded(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur);
+            /* Skinned actor VS variant parity (integer bone-index vertex attributes inferred from VS bytecode). */
+            uint8_t inf_ak[32];
+            if (!pc_stale() && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) &&
+                maxwell_infer_attr_kind(vb->code, vcmax, inf_ak)) {
+                ShaderKey vskin = vbase;
+                memcpy(vskin.attr_kind, inf_ak, sizeof inf_ak);
+                bool skin_cached = false;
+                pc_process_pair_variant(sc_comp, sc_opts, pk, vb, vcmax, vcb, fb, fcmax, fcb,
+                                        &vskin, &fcur, pr->role, fs_int_mask, true, &skin_cached);
             }
-        }
-        if (!vi || !vi->msl || !fi || !fi->msl) {
-            maxwell_free(vi);
-            maxwell_free(fi);
-            atomic_fetch_add_explicit(&ctx->failed, 1u, memory_order_relaxed);
-            atomic_fetch_add_explicit(&g_pc.shaders_done, 1u, memory_order_relaxed);
-            continue;
-        }
-        if (vk_cur.perf & MW_PERF_VSTRIM) maxwell_trim_outputs(vi, fi->attr_mask);
-
-        bool vs_uses_vid = strstr(vi->msl, "gl_VertexIndex") != NULL;
-        const char *gather = strstr(fi->msl, "textureGather(t");
-        int gslot = gather ? atoi(gather + 15) : -1;
-        uint8_t fs_gather = (gslot >= 0 && gslot < fi->ntex && gslot < 64) ? (uint8_t)(2 + gslot) : 1u;
-
-        /* 4. Per-worker shaderc GLSL -> SPIR-V (auto-deduplicated into shader_cache.pack). */
-        size_t nv = 0, nf = 0;
-        uint64_t vs_spv_h = 0, fs_spv_h = 0;
-        uint32_t *sv = sc_comp ? vk_glsl_to_spirv_worker(sc_comp, sc_opts, vi->msl, STAGE_VERTEX, "vs", &nv, &vs_spv_h)
-                               : vk_glsl_to_spirv_ex(vi->msl, STAGE_VERTEX, "vs", &nv, &vs_spv_h);
-        uint32_t *sf = sv ? (sc_comp ? vk_glsl_to_spirv_worker(sc_comp, sc_opts, fi->msl, STAGE_FRAGMENT, "fs", &nf, &fs_spv_h)
-                                     : vk_glsl_to_spirv_ex(fi->msl, STAGE_FRAGMENT, "fs", &nf, &fs_spv_h))
-                          : NULL;
-
-        /* With the misses of global memory logged (CPU copies of the heap: exec.c), the game's key tells the draws that write
-         * no depth or stencil from the others. Only a fragment shader that logs them and discards is another one then. */
-        const bool ds_keys = (g_pc.env.fs_tf & MW_TF_GMEM_MISS_LOG) != 0;
-        ShaderInfo *fi_nds = NULL;
-        uint64_t nds_spv_h = fs_spv_h;
-        bool nds_ok = ds_keys && sf;
-        if (nds_ok && fi->uses_discard && fi->uses_gmem_map) {
-            ShaderKey k = fk_cur;
-            k.no_ds_write = true;
-            size_t n = 0;
-            nds_spv_h = 0;
-            fi_nds = maxwell_translate_bounded(fb->code, fcmax, fcb, STAGE_FRAGMENT, &k);
-            if (fi_nds && fi_nds->msl)
-                free(sc_comp ? vk_glsl_to_spirv_worker(sc_comp, sc_opts, fi_nds->msl, STAGE_FRAGMENT, "fs", &n, &nds_spv_h)
-                             : vk_glsl_to_spirv_ex(fi_nds->msl, STAGE_FRAGMENT, "fs", &n, &nds_spv_h));
-            nds_ok = n && nds_spv_h;
-        }
-
-        if (pc_stale()) {  /* (asked again after the translation: nothing of it is stored) */
-            free(sv);
-            free(sf);
-            maxwell_free(vi);
-            maxwell_free(fi);
-            maxwell_free(fi_nds);
-            break;
-        }
-        if (sv && sf && pk && vs_spv_h && fs_spv_h) {
-            /* The keys the game asks with: the vertex shader's with linear_output_mask as found (exec.c translate_program), and
-             * with MW_PERF_VSTRIM the pair's. The plain ones last: the check above takes them for all of it. */
-            uint64_t v1 = 0, v2 = 0;
-            const bool vok = mw_stage_key(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur, g_pc.env.vs_tf, g_pc.env.gmem_base,
-                                          g_pc.env.gmem_size, g_pc.env.meta_build_id, &v1, &v2);
-            for (int nds = nds_ok ? 1 : 0; nds >= 0; nds--) {
-                ShaderKey fpre = fbase, fkey = fk_cur;
-                fpre.no_ds_write = fkey.no_ds_write = nds != 0;
-                uint64_t fp1 = 0, fp2 = 0, p1 = v1, p2 = v2, fh1 = 0, fh2 = 0;
-                const bool pair = (vk_cur.perf & MW_PERF_VSTRIM) != 0;
-                if (vok && (pair ? mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fpre, g_pc.env.fs_tf, g_pc.env.gmem_base,
-                                                g_pc.env.gmem_size, g_pc.env.meta_build_id, &fp1, &fp2) &&
-                                       mw_vstrim_pair_key(v1, v2, fp1, fp2, &p1, &p2)
-                                 : !nds))
-                    pc_store_smeta_pack(pk, p1, p2, STAGE_VERTEX, vi, vs_spv_h, vs_uses_vid, 0);
-                if (mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fkey, g_pc.env.fs_tf, g_pc.env.gmem_base,
-                                 g_pc.env.gmem_size, g_pc.env.meta_build_id, &fh1, &fh2))
-                    pc_store_smeta_pack(pk, fh1, fh2, STAGE_FRAGMENT, nds && fi_nds ? fi_nds : fi, nds ? nds_spv_h : fs_spv_h,
-                                        false, fs_gather);
-            }
-            atomic_fetch_add_explicit(&ctx->translated, 1u, memory_order_relaxed);
         } else {
             atomic_fetch_add_explicit(&ctx->failed, 1u, memory_order_relaxed);
         }
 
-        free(sv);
-        free(sf);
-        maxwell_free(vi);
-        maxwell_free(fi);
-        maxwell_free(fi_nds);
-        atomic_fetch_add_explicit(&g_pc.shaders_done, 1u, memory_order_relaxed);
-        if ((i & 63u) == 0u) pc_update_rss();
+        uint32_t done = atomic_fetch_add_explicit(&g_pc.shaders_done, 1u, memory_order_relaxed) + 1u;
+        if ((i & 63u) == 0u) {
+            pc_update_rss();
+            pc_update_eta_and_cache_mb(ctx->stage_t0_ns, done,
+                                       atomic_load_explicit(&g_pc.shaders_total, memory_order_relaxed));
+        }
     }
 
     vk_shaderc_worker_destroy(sc_comp, sc_opts);
@@ -1155,6 +1415,7 @@ static void run_shader_stage(const RomfsPairSet *set, const char *label) {
 
     ShaderWorkerCtx ctx = {0};
     ctx.set = set;
+    ctx.stage_t0_ns = t0;
     pthread_t th[6];
     int spawned = 0;
     for (int i = 0; i < nworkers; i++) {
@@ -1177,23 +1438,79 @@ static void run_shader_stage(const RomfsPairSet *set, const char *label) {
            atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed));
 }
 
-/* ---- Stage 2: Batched Flat-RSS PipeKey Prewarm + Atomic Checkpoints every 1,500 pipelines ---- */
+/* ---- Stage 2: Lock-Free Per-Worker VkPipelineCache + vkMergePipelineCaches + Flash-Friendly Checkpoints ---- */
 typedef struct {
     PipeManifestRec *recs;
     uint32_t *indices;
     uint32_t total;
     uint32_t batch_sz;
+    uint64_t stage_t0_ns;
+    size_t pcache_soft_cap;
     _Atomic uint32_t next_off;
     _Atomic uint32_t compiled_since_save;
+    _Atomic uint64_t last_save_ns;
     _Atomic uint32_t total_ok;
     _Atomic uint32_t total_fail;
-    pthread_mutex_t save_lock;
+    _Atomic int budget_hit;
+    pthread_mutex_t merge_lock;
 } PipeWorkerCtx;
 
 typedef struct {
     PipeWorkerCtx *shared;
     uint32_t worker_id;
 } PipeWorkerArg;
+
+static bool pc_merge_and_maybe_checkpoint(PipeWorkerCtx *ctx, VkPipelineCache *worker_pcache,
+                                          bool recreate_after, uint32_t local_built) {
+    if (!worker_pcache || *worker_pcache == VK_NULL_HANDLE) return false;
+    pthread_mutex_lock(&ctx->merge_lock);
+    VkResult mr = vkMergePipelineCaches(g_vk.dev, g_vk.pcache, 1, worker_pcache);
+    vkDestroyPipelineCache(g_vk.dev, *worker_pcache, NULL);
+    *worker_pcache = VK_NULL_HANDLE;
+
+    if (mr != VK_SUCCESS)
+        PC_LOG("[precompile] vkMergePipelineCaches returned %d\n", (int)mr);
+
+    size_t cur_bytes = vk_pipeline_cache_current_bytes();
+    uint32_t mb_x10 = (uint32_t)((cur_bytes * 10ull + (1ull << 19)) >> 20);
+    atomic_store_explicit(&g_pc.cache_mb_x10, mb_x10, memory_order_relaxed);
+    if (ctx->pcache_soft_cap > 0 && cur_bytes >= ctx->pcache_soft_cap) {
+        if (!atomic_exchange_explicit(&ctx->budget_hit, 1, memory_order_acq_rel)) {
+            PC_LOG("[precompile] pipeline cache reached %.2f MiB (soft cap %.2f MiB): stopping Tier-2 cleanly\n",
+                   cur_bytes / 1048576.0, ctx->pcache_soft_cap / 1048576.0);
+        }
+    }
+
+    /* Flash-friendly checkpoint: at most every >= 1,500 compiled PSOs AND >= 15 s elapsed. */
+    uint32_t since = atomic_fetch_add_explicit(&ctx->compiled_since_save, local_built, memory_order_relaxed) + local_built;
+    uint64_t now_ns = pc_now_ns();
+    uint64_t last_ns = atomic_load_explicit(&ctx->last_save_ns, memory_order_relaxed);
+    if (since >= 1500u && (now_ns - last_ns) >= 15000000000ull) {
+        atomic_store_explicit(&ctx->compiled_since_save, 0u, memory_order_relaxed);
+        atomic_store_explicit(&ctx->last_save_ns, now_ns, memory_order_relaxed);
+        size_t wrote = 0;
+        uint64_t ts0 = pc_now_ns();
+        if (vk_pipeline_cache_save_checked(&wrote)) {
+            vk_pipe_manifest_flush();
+            uint32_t wmb_x10 = (uint32_t)((wrote * 10ull + (1ull << 19)) >> 20);
+            atomic_store_explicit(&g_pc.cache_mb_x10, wmb_x10, memory_order_relaxed);
+            PC_LOG("[precompile] flash checkpoint saved: vk_pipelines=%.2f MiB in %.1f ms (pipes=%u/%u, rss=%u MiB)\n",
+                   wrote / 1048576.0, (pc_now_ns() - ts0) / 1e6,
+                   atomic_load_explicit(&g_pc.pipes_done, memory_order_relaxed), ctx->total,
+                   pc_read_rss_mb());
+        }
+    }
+
+    bool can_continue = recreate_after && !atomic_load_explicit(&ctx->budget_hit, memory_order_acquire) &&
+                        !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire);
+    if (can_continue) {
+        VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        if (vkCreatePipelineCache(g_vk.dev, &ci, NULL, worker_pcache) != VK_SUCCESS)
+            *worker_pcache = VK_NULL_HANDLE;
+    }
+    pthread_mutex_unlock(&ctx->merge_lock);
+    return mr == VK_SUCCESS;
+}
 
 static void *pipe_worker_fn(void *arg_p) {
     PipeWorkerArg *wa = (PipeWorkerArg *)arg_p;
@@ -1205,11 +1522,19 @@ static void *pipe_worker_fn(void *arg_p) {
     snprintf(tname, sizeof tname, "pc-pipe-%u", wid);
     pthread_setname_np(pthread_self(), tname);
 
+    /* Lock-free per-worker temporary VkPipelineCache (merged into g_vk.pcache every 512 PSOs & on exit). */
+    VkPipelineCache worker_pcache = VK_NULL_HANDLE;
+    VkPipelineCacheCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    if (vkCreatePipelineCache(g_vk.dev, &pci, NULL, &worker_pcache) != VK_SUCCESS)
+        worker_pcache = VK_NULL_HANDLE;
+
     bool bg_pinned = false;
     PipeManifest *pm = vk_pipe_manifest_global();
     uint32_t tried[128];
+    uint32_t local_since_merge = 0;
 
-    while (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
+    while (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) &&
+           !atomic_load_explicit(&ctx->budget_hit, memory_order_acquire)) {
         uint32_t step = ctx->batch_sz;
         if (atomic_load_explicit(&g_pc.bg_mode, memory_order_acquire)) {
             if (wid > 0) break;
@@ -1224,43 +1549,112 @@ static void *pipe_worker_fn(void *arg_p) {
         if (n > step) n = step;
 
         uint32_t failed = 0;
-        uint32_t built = vk_exec_precompile_pipe_batch(&ctx->recs[start], n, NULL, &failed);
+        VkPipelineCache target = worker_pcache ? worker_pcache : g_vk.pcache;
+        uint32_t built = vk_exec_precompile_pipe_batch_cache(target, &ctx->recs[start], n, NULL, &failed);
 
-        /* One try for each driver, those not built too (their shaders gone from the pack with an older configuration, or
-         * refused by the driver): the game builds them if it asks. Else they'd be tried again, and the player would wait
-         * for them, at every start. */
         for (uint32_t j = 0; j < n; j++) tried[j] = ctx->indices[start + j];
         if (pm) pipe_manifest_mark_compiled(pm, tried, n);
 
         atomic_fetch_add_explicit(&ctx->total_ok, built, memory_order_relaxed);
         atomic_fetch_add_explicit(&ctx->total_fail, failed, memory_order_relaxed);
-        atomic_fetch_add_explicit(&g_pc.pipes_done, n, memory_order_relaxed);
+        if (failed) atomic_fetch_add_explicit(&g_pc.pipes_failed, failed, memory_order_relaxed);
+        uint32_t done = atomic_fetch_add_explicit(&g_pc.pipes_done, n, memory_order_relaxed) + n;
         pc_update_rss();
+        pc_update_eta_and_cache_mb(ctx->stage_t0_ns, done, ctx->total);
 
-        /* Atomic checkpoint every ~1,500 compiled pipelines so interrupted runs preserve progress. */
-        uint32_t since = atomic_fetch_add_explicit(&ctx->compiled_since_save, built, memory_order_relaxed) + built;
-        if (since >= 1500u && pthread_mutex_trylock(&ctx->save_lock) == 0) {
-            if (atomic_load_explicit(&ctx->compiled_since_save, memory_order_relaxed) >= 1500u) {
-                atomic_store_explicit(&ctx->compiled_since_save, 0u, memory_order_relaxed);
-                size_t wrote = 0;
-                uint64_t ts0 = pc_now_ns();
-                if (vk_pipeline_cache_save_checked(&wrote)) {
-                    vk_pipe_manifest_flush();
-                    PC_LOG("[precompile] atomic checkpoint saved: vk_pipelines=%.2f MiB in %.1f ms (pipes=%u/%u, rss=%u MiB)\n",
-                           wrote / 1048576.0, (pc_now_ns() - ts0) / 1e6,
-                           atomic_load_explicit(&g_pc.pipes_done, memory_order_relaxed), ctx->total,
-                           pc_read_rss_mb());
-                }
-            }
-            pthread_mutex_unlock(&ctx->save_lock);
+        local_since_merge += built;
+        if (worker_pcache && local_since_merge >= 512u) {
+            pc_merge_and_maybe_checkpoint(ctx, &worker_pcache, true, local_since_merge);
+            local_since_merge = 0;
+        }
+    }
+
+    if (worker_pcache) {
+        pc_merge_and_maybe_checkpoint(ctx, &worker_pcache, false, local_since_merge);
+        if (worker_pcache != VK_NULL_HANDLE) {
+            vkDestroyPipelineCache(g_vk.dev, worker_pcache, NULL);
+            worker_pcache = VK_NULL_HANDLE;
         }
     }
     return NULL;
 }
 
+static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
+    if (!pm || !g_pc.need_synth || !pc_synth_enabled()) return 0;
+    pthread_mutex_lock(&g_pc.synth_lock);
+    uint32_t nmeta = g_pc.synth_count;
+    PsoShaderMeta *metas = g_pc.synth_metas;
+    PsoMaterialHints hints = g_pc.mat_hints;
+    pthread_mutex_unlock(&g_pc.synth_lock);
+    if (!metas || nmeta == 0) return 0;
+
+    PsoSynthProfile prof = {0};
+    prof.fp16_scene = g_pc.env.fp16_scene;
+    prof.classic_roaa = g_pc.env.classic_roaa;
+    prof.dyn_vi = g_pc.env.dyn_vi;
+    prof.eds = g_pc.env.eds;
+    prof.eds2 = g_pc.env.eds2;
+    prof.eds3_depth_clamp = g_pc.env.eds3_depth_clamp;
+    prof.eds3_blend = g_pc.env.eds3_blend;
+    prof.eds3_poly_a2c = g_pc.env.eds3_poly_a2c;
+    prof.baked_size = g_pc.env.baked_size;
+    prof.max_synth_psos = pso_synth_budget_from_pcache_limit(g_pc.env.pcache_save_limit);
+    prof.format_ok = vk_exec_format_supports_pso;
+
+    static const uint8_t role_order[] = {
+        PSO_ROLE_LAYOUT_UI,
+        PSO_ROLE_RESIDENT_VFX,
+        PSO_ROLE_UKING_MAT,
+        PSO_ROLE_TERRAIN,
+        PSO_ROLE_FOLIAGE,
+        PSO_ROLE_AGL_SYS,
+        PSO_ROLE_EFFECT,
+        PSO_ROLE_UNKNOWN,
+    };
+
+    uint32_t existing = pipe_manifest_count(pm);
+    uint32_t budget = prof.max_synth_psos;
+    if (existing >= budget) return 0;
+    uint32_t remain = budget - existing;
+    uint32_t added = 0;
+
+    /* Breadth-first 2-pass synthesis: pass 0 emits the primary canonical template (index 0) for EVERY shader pair
+     * across all core roles first so RESIDENT_VFX never starves UKING_MAT / TERRAIN / FOLIAGE / AGL_SYS;
+     * pass 1 fills secondary blend/depth/ROAA variants up to the RAM-tiered budget. */
+    PipeManifestRec batch[16];
+    for (int pass = 0; pass < 2 && added < remain; pass++) {
+        for (size_t ri = 0; ri < sizeof role_order && added < remain; ri++) {
+            uint8_t want_role = role_order[ri];
+            for (uint32_t i = 0; i < nmeta && added < remain; i++) {
+                if (metas[i].archive_role != want_role) continue;
+                uint32_t em = pso_synth_emit_for_pair(&metas[i], &prof, &hints, batch, 16u);
+                if (pass == 0) {
+                    if (em > 0 && pipe_manifest_record_ex(pm, batch[0].vs_spv_hash, batch[0].fs_spv_hash,
+                                                          batch[0].vs_nwords, batch[0].fs_nwords,
+                                                          batch[0].baked, prof.baked_size, 0u, batch[0].flags))
+                        added++;
+                } else {
+                    for (uint32_t j = 1; j < em && added < remain; j++) {
+                        if (pipe_manifest_record_ex(pm, batch[j].vs_spv_hash, batch[j].fs_spv_hash,
+                                                    batch[j].vs_nwords, batch[j].fs_nwords,
+                                                    batch[j].baked, prof.baked_size, 0u, batch[j].flags))
+                            added++;
+                    }
+                }
+            }
+        }
+    }
+    PC_LOG("[precompile] Tier-2 PSO synth: %u pairs -> %u canonical records added (existing=%u budget=%u fp16=%d roaa=%d eds3_dc=%d fres=%u)\n",
+           nmeta, added, existing, budget, prof.fp16_scene ? 1 : 0, prof.classic_roaa ? 1 : 0,
+           prof.eds3_depth_clamp ? 1 : 0, hints.fres_scanned);
+    return added;
+}
+
 static void run_pipeline_stage(void) {
     PipeManifest *pm = vk_pipe_manifest_global();
     if (!pm || atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) return;
+
+    if (g_pc.need_synth) pc_populate_tier2_manifest(pm);
 
     bool all_recs = g_pc.env.pcache_empty || g_pc.force_run;
     uint32_t need = pipe_manifest_count_uncompiled(pm, all_recs);
@@ -1271,6 +1665,21 @@ static void run_pipeline_stage(void) {
     if (!recs || !indices) { free(recs); free(indices); return; }
 
     uint32_t got = pipe_manifest_snapshot_uncompiled(pm, all_recs, recs, indices, need);
+    /* Prioritize Tier-1 live harvested records ahead of Tier-2 synthesized records. */
+    if (got > 1u) {
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < got; i++) {
+            bool is_live = (recs[i].flags & PM_FLAG_TIER_MASK) != PM_FLAG_TIER_SYNTH;
+            if (is_live) {
+                if (w != i) {
+                    PipeManifestRec tr = recs[w]; recs[w] = recs[i]; recs[i] = tr;
+                    uint32_t ti = indices[w]; indices[w] = indices[i]; indices[i] = ti;
+                }
+                w++;
+            }
+        }
+    }
+
     atomic_store_explicit(&g_pc.pipes_total, got, memory_order_release);
     atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_PIPELINES, memory_order_release);
     if (got == 0) { free(recs); free(indices); return; }
@@ -1281,9 +1690,12 @@ static void run_pipeline_stage(void) {
     ctx.indices = indices;
     ctx.total = got;
     ctx.batch_sz = pc_batch_size();
-    pthread_mutex_init(&ctx.save_lock, NULL);
+    ctx.stage_t0_ns = t0;
+    ctx.pcache_soft_cap = g_pc.env.pcache_save_limit ? (g_pc.env.pcache_save_limit * 90u) / 100u : 0;
+    atomic_store_explicit(&ctx.last_save_ns, t0, memory_order_relaxed);
+    pthread_mutex_init(&ctx.merge_lock, NULL);
 
-    /* Use up to 4 concurrent batch builders in foreground (1 in background). */
+    /* Use up to 4 concurrent lock-free batch builders in foreground (1 in background). */
     int nworkers = atomic_load_explicit(&g_pc.bg_mode, memory_order_acquire) ? 1 : 4;
     if ((uint32_t)nworkers * ctx.batch_sz > got) {
         nworkers = (int)((got + ctx.batch_sz - 1u) / ctx.batch_sz);
@@ -1307,10 +1719,13 @@ static void run_pipeline_stage(void) {
     size_t wrote = 0;
     if (ok_n > 0) vk_pipeline_cache_save_checked(&wrote);
     vk_pipe_manifest_flush();
-    PC_LOG("[precompile] Stage 2 pipelines: %u/%u built (%u failed), vk_pipelines=%.2f MiB in %.2f s (batch=%u, peak_rss=%u MiB)\n",
+    uint32_t wmb_x10 = (uint32_t)((wrote * 10ull + (1ull << 19)) >> 20);
+    atomic_store_explicit(&g_pc.cache_mb_x10, wmb_x10, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.eta_sec, 0u, memory_order_relaxed);
+    PC_LOG("[precompile] Stage 2 pipelines: %u/%u built (%u failed), vk_pipelines=%.2f MiB in %.2f s (batch=%u, workers=%d, peak_rss=%u MiB)\n",
            ok_n, got, fail_n, wrote / 1048576.0, (pc_now_ns() - t0) / 1e9,
-           ctx.batch_sz, atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed));
-    pthread_mutex_destroy(&ctx.save_lock);
+           ctx.batch_sz, spawned, atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed));
+    pthread_mutex_destroy(&ctx.merge_lock);
     free(recs);
     free(indices);
 }
@@ -1337,7 +1752,7 @@ static void *precompile_coord_fn(void *arg) {
     pc_update_rss();
 
     /* [prepare-id begin] */
-    if (g_pc.need_shaders && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
+    if ((g_pc.need_shaders || g_pc.need_synth) && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
         atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_SCANNING, memory_order_release);
 
         ModInfo mods[MODS_MAX];
@@ -1360,7 +1775,28 @@ static void *precompile_coord_fn(void *arg) {
             romfs_image_files(aoc_fd, rom_target_cb, &list, why, sizeof why);
         }
 
-        /* ---- Stage 1a: Core world shaders (Bootup_Graphics.pack + TitleBG.pack/tera_resource) ---- */
+        /* Sample up to 24 small Model sbfres archives on-device for zero-IP material state hints. */
+        if (g_pc.need_synth && rom_fd >= 0 && list.nsample_fres > 0) {
+            PsoMaterialHints mh = {0};
+            for (uint32_t fi = 0; fi < list.nsample_fres && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire); fi++) {
+                uint8_t *fb = pread_alloc_range(rom_fd, list.sample_fres[fi].off, list.sample_fres[fi].size);
+                if (!fb) continue;
+                size_t dsz = 0;
+                uint8_t *dec = yaz0_decompress(fb, (size_t)list.sample_fres[fi].size, &dsz);
+                if (dec) {
+                    pso_synth_scan_fres_hints(dec, dsz, &mh);
+                    free(dec);
+                } else {
+                    pso_synth_scan_fres_hints(fb, (size_t)list.sample_fres[fi].size, &mh);
+                }
+                free(fb);
+            }
+            pthread_mutex_lock(&g_pc.synth_lock);
+            g_pc.mat_hints = mh;
+            pthread_mutex_unlock(&g_pc.synth_lock);
+        }
+
+        /* ---- Stage 1a: Core world + resident Bootup.pack + TitleBG shaders ---- */
         RomfsPairSet core_set;
         romfs_pair_set_init(&core_set);
         if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
@@ -1377,29 +1813,40 @@ static void *precompile_coord_fn(void *arg) {
                 bsz = bg ? (size_t)list.bootup.size : 0;
             }
             if (bg) {
-                romfs_scan_blob(bg, bsz, 3, &core_set);
+                romfs_scan_blob_role(bg, bsz, 3, PSO_ROLE_UNKNOWN, &core_set);
                 free(bg);
             }
         }
+        /* Bootup.pack: Effect/GameResident.sesetlist (Link warp/runes/combat VFX) + Layout/Common.sblarc (HUD/UI). */
         if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
-            size_t tsz = 0;
-            uint8_t *tera = NULL;
+            if (is_dir) {
+                char p[640];
+                snprintf(p, sizeof p, "%s/Pack/Bootup.pack", rom_path);
+                int bfd = open(p, O_RDONLY);
+                struct stat st;
+                if (bfd >= 0 && fstat(bfd, &st) == 0) {
+                    scan_bootup_main_targeted(bfd, 0, (uint64_t)st.st_size, mods, nmods, &core_set);
+                    close(bfd);
+                } else if (bfd >= 0) close(bfd);
+            } else if (list.has_bootup_main) {
+                int sfd = list.bootup_main.from_aoc ? aoc_fd : rom_fd;
+                scan_bootup_main_targeted(sfd, list.bootup_main.off, list.bootup_main.size, mods, nmods, &core_set);
+            }
+        }
+        /* TitleBG.pack: tera_resource (terrain) + embedded Effect sesetlist. */
+        if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
             if (is_dir) {
                 char p[640];
                 snprintf(p, sizeof p, "%s/Pack/TitleBG.pack", rom_path);
                 int tfd = open(p, O_RDONLY);
                 struct stat st;
                 if (tfd >= 0 && fstat(tfd, &st) == 0) {
-                    tera = read_titlebg_tera_resource(tfd, 0, (uint64_t)st.st_size, mods, nmods, &tsz);
+                    scan_titlebg_targeted(tfd, 0, (uint64_t)st.st_size, mods, nmods, &core_set);
                     close(tfd);
                 } else if (tfd >= 0) close(tfd);
             } else if (list.has_titlebg) {
                 int sfd = list.titlebg.from_aoc ? aoc_fd : rom_fd;
-                tera = read_titlebg_tera_resource(sfd, list.titlebg.off, list.titlebg.size, mods, nmods, &tsz);
-            }
-            if (tera) {
-                romfs_scan_blob(tera, tsz, 3, &core_set);
-                free(tera);
+                scan_titlebg_targeted(sfd, list.titlebg.off, list.titlebg.size, mods, nmods, &core_set);
             }
         }
 
@@ -1409,13 +1856,12 @@ static void *precompile_coord_fn(void *arg) {
 
         atomic_store_explicit(&g_pc.shaders_total, core_set.npairs, memory_order_release);
         atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_CORE_SHADERS, memory_order_release);
-        run_shader_stage(&core_set, "Stage 1a (Core world shaders)");
+        run_shader_stage(&core_set, "Stage 1a (Core + Bootup + TitleBG shaders)");
         romfs_pair_set_free(&core_set);
 
         /* ---- Stage 1b: Effect sesetlist archives (strictly AFTER Stage 1a core packs) ---- */
         if (g_pc.effects_on && list.neffects > 0 && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
             atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_EFFECT_SHADERS, memory_order_release);
-            /* Stream in chunks of 96 Effect archives to keep peak RSS low. */
             const uint32_t chunk = 96u;
             for (uint32_t base_i = 0; base_i < list.neffects && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire); base_i += chunk) {
                 RomfsPairSet eff_set;
@@ -1431,7 +1877,7 @@ static void *precompile_coord_fn(void *arg) {
                         esz = eb ? (size_t)list.effects[ei].size : 0;
                     }
                     if (eb) {
-                        romfs_scan_blob(eb, esz, 2, &eff_set);
+                        romfs_scan_blob_role(eb, esz, 2, PSO_ROLE_EFFECT, &eff_set);
                         free(eb);
                     }
                 }
@@ -1455,10 +1901,11 @@ static void *precompile_coord_fn(void *arg) {
         PC_LOG("[precompile] a graphics setting changed: the shaders for it are prepared at the next start\n");
     }
 
-    /* ---- Stage 2: Batched PipeKey Prewarm ---- */
-    if (g_pc.need_pipes && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
+    /* ---- Stage 2: Tier-1 + Tier-2 Lock-Free Batched PipeKey Prewarm ---- */
+    if ((g_pc.need_pipes || g_pc.need_synth) && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
         run_pipeline_stage();
     }
+    pc_clear_synth_metas();
 
     if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) && g_pc.shaders_current &&
         !atomic_load_explicit(&g_pc.low_space, memory_order_acquire) && !atomic_load_explicit(&g_pc.stale, memory_order_acquire)) {
@@ -1471,11 +1918,13 @@ static void *precompile_coord_fn(void *arg) {
         st.pipelines_done = atomic_load_explicit(&g_pc.pipes_done, memory_order_relaxed);
         mkdir("cache", 0755);
         precompile_state_save(pc_state_path(), &st);
-        PC_LOG("[precompile] COMPLETE in %.2f s: shaders=%u/%u (cached=%u), pipes=%u/%u, peak_rss=%u MiB\n",
+        PC_LOG("[precompile] COMPLETE in %.2f s: shaders=%u/%u (cached=%u), pipes=%u/%u (failed=%u), cache=%.1f MiB, peak_rss=%u MiB\n",
                (pc_now_ns() - atomic_load_explicit(&g_pc.start_ns, memory_order_relaxed)) / 1e9,
                st.shaders_done, atomic_load_explicit(&g_pc.shaders_total, memory_order_relaxed),
                atomic_load_explicit(&g_pc.shaders_cached, memory_order_relaxed),
                st.pipelines_done, atomic_load_explicit(&g_pc.pipes_total, memory_order_relaxed),
+               atomic_load_explicit(&g_pc.pipes_failed, memory_order_relaxed),
+               atomic_load_explicit(&g_pc.cache_mb_x10, memory_order_relaxed) / 10.0,
                atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed));
     }
 
@@ -1495,7 +1944,7 @@ static void pc_start_maintenance_locked(const VkPrecompileEnv *env) {
     g_pc.coord_running = pthread_create(&g_pc.coord_th, NULL, maintain_fn, NULL) == 0;
 }
 
-bool vk_precompile_begin(const char *root) {
+static bool vk_precompile_begin_impl(const char *root, bool manual) {
     uint64_t t0 = pc_now_ns();
     pthread_mutex_lock(&g_pc.lock);
     if (g_pc.coord_running) {
@@ -1516,6 +1965,7 @@ bool vk_precompile_begin(const char *root) {
     uint64_t romfs_fp = compute_romfs_fingerprint(root, &env, effects_on);
 
     PipeManifest *pm = vk_pipe_manifest_global();
+    uint32_t total_pipes = pm ? pipe_manifest_count(pm) : 0;
     uint32_t uncompiled_pipes = pm ? pipe_manifest_count_uncompiled(pm, env.pcache_empty || force) : 0;
 
     int spv_n = 0, fp16_n = 0, smeta_n = 0;
@@ -1531,7 +1981,7 @@ bool vk_precompile_begin(const char *root) {
     uint32_t tagged = shader_pack_count_smeta_tag(pk, env.pack_tag);
     bool pack_populated = spv_n > 0 && tagged > 0 && tagged >= saved.pack_smeta;
     bool shaders_up_to_date = have_state && pack_populated;
-    if (shaders_up_to_date && at > 0) precompile_state_save(pc_state_path(), &saved);  /* (back to it: the last used again) */
+    if (shaders_up_to_date && at > 0) precompile_state_save(pc_state_path(), &saved);
 
     bool need_shaders = force || !shaders_up_to_date;
     uint64_t avail = shader_pack_free_bytes(pk);
@@ -1539,20 +1989,32 @@ bool vk_precompile_begin(const char *root) {
         PC_LOG("[precompile] only %llu MiB of storage free: the shaders come while playing\n", (unsigned long long)(avail >> 20));
         need_shaders = false;
     }
-    bool need_pipes = (uncompiled_pipes > 0);
 
-    if (!force && have_state &&
+    bool synth_on = pc_synth_enabled();
+    bool need_synth = synth_on && (manual || force || total_pipes == 0u ||
+                                   (env.pcache_empty && total_pipes < 1000u));
+    bool need_pipes = (uncompiled_pipes > 0u) || need_synth;
+
+    uint8_t reason = PRECOMPILE_REASON_NONE;
+    if (manual) reason = PRECOMPILE_REASON_MANUAL;
+    else if (!have_state) reason = PRECOMPILE_REASON_FIRST_TIME;
+    else if (saved.driver_epoch != env.driver_epoch) {
+        reason = env.pcache_empty ? PRECOMPILE_REASON_DRIVER_CHANGED : PRECOMPILE_REASON_PROFILE_CHANGED;
+    } else if (env.pcache_empty || total_pipes == 0u) {
+        reason = PRECOMPILE_REASON_FIRST_TIME;
+    }
+
+    if (!manual && !force && !need_synth && have_state &&
         precompile_state_matches(&saved, romfs_fp, env.driver_epoch, env.pcache_empty, uncompiled_pipes) &&
         pack_populated) {
         double ms = (pc_now_ns() - t0) / 1e6;
-        PC_LOG("[precompile] fast-skip in %.2f ms (fp=%016llx epoch=%08x spv=%d smeta=%d uncompiled_pipes=0)\n",
-               ms, (unsigned long long)romfs_fp, env.driver_epoch, spv_n, smeta_n);
+        PC_LOG("[precompile] fast-skip in %.2f ms (fp=%016llx epoch=%08x spv=%d smeta=%d pipes=%u uncompiled_pipes=0)\n",
+               ms, (unsigned long long)romfs_fp, env.driver_epoch, spv_n, smeta_n, total_pipes);
         pc_start_maintenance_locked(&env);
         pthread_mutex_unlock(&g_pc.lock);
         return false;
     }
-    if (!need_shaders && !need_pipes) {
-        /* Update state file cleanly if driver_epoch changed with 0 uncompiled pipes (e.g. empty manifest). */
+    if (!manual && !need_shaders && !need_pipes) {
         if (shaders_up_to_date) {
             saved.driver_epoch = env.driver_epoch;
             precompile_state_save(pc_state_path(), &saved);
@@ -1564,17 +2026,27 @@ bool vk_precompile_begin(const char *root) {
         return false;
     }
 
+    pc_clear_synth_metas();
     snprintf(g_pc.root, sizeof g_pc.root, "%s", root ? root : "extracted");
     g_pc.env = env;
     g_pc.romfs_fp = romfs_fp;
     g_pc.effects_on = effects_on;
-    g_pc.force_run = force;
+    g_pc.force_run = force || (manual && env.pcache_empty);
+    g_pc.manual_run = manual;
     g_pc.need_shaders = need_shaders;
+    g_pc.need_synth = need_synth;
     g_pc.need_pipes = need_pipes;
     g_pc.shaders_current = need_shaders || shaders_up_to_date;
+    g_pc.reason = reason;
+    vk_driver_banner_str(g_pc.driver_label, sizeof g_pc.driver_label);
+    pc_format_profile_label(&env, g_pc.profile_label, sizeof g_pc.profile_label);
+
     atomic_store_explicit(&g_pc.low_space, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.stale, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.start_ns, t0, memory_order_release);
+
+    size_t cur_bytes = vk_pipeline_cache_current_bytes();
+    uint32_t mb_x10 = (uint32_t)((cur_bytes * 10ull + (1ull << 19)) >> 20);
 
     atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_SCANNING, memory_order_relaxed);
     atomic_store_explicit(&g_pc.shaders_done, 0, memory_order_relaxed);
@@ -1583,6 +2055,9 @@ bool vk_precompile_begin(const char *root) {
     atomic_store_explicit(&g_pc.pipes_done, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.pipes_total, uncompiled_pipes, memory_order_relaxed);
     atomic_store_explicit(&g_pc.pipes_cached, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.pipes_failed, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.cache_mb_x10, mb_x10, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.eta_sec, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.peak_rss_mb, pc_read_rss_mb(), memory_order_relaxed);
     atomic_store_explicit(&g_pc.bg_mode, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.abort_flag, 0, memory_order_relaxed);
@@ -1594,10 +2069,65 @@ bool vk_precompile_begin(const char *root) {
     }
     g_pc.coord_running = true;
     pthread_mutex_unlock(&g_pc.lock);
-    PC_LOG("[precompile] started (need_shaders=%d need_pipes=%u force=%d effects=%d fp=%016llx epoch=%08x)\n",
-           need_shaders ? 1 : 0, uncompiled_pipes, force ? 1 : 0, effects_on ? 1 : 0,
-           (unsigned long long)romfs_fp, env.driver_epoch);
+    PC_LOG("[precompile] started (manual=%d need_shaders=%d need_synth=%d need_pipes=%u force=%d effects=%d reason=%u fp=%016llx epoch=%08x driver='%s' profile='%s')\n",
+           manual ? 1 : 0, need_shaders ? 1 : 0, need_synth ? 1 : 0, uncompiled_pipes, force ? 1 : 0,
+           effects_on ? 1 : 0, reason, (unsigned long long)romfs_fp, env.driver_epoch,
+           g_pc.driver_label, g_pc.profile_label);
     return true;
+}
+
+bool vk_precompile_begin(const char *root) {
+    return vk_precompile_begin_impl(root, false);
+}
+
+bool vk_precompile_begin_manual(const char *root) {
+    return vk_precompile_begin_impl(root, true);
+}
+
+void vk_precompile_get_status(const char *root, PrecompileStatus *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    VkPrecompileEnv env = {0};
+    vk_exec_get_precompile_env(&env);
+    vk_driver_banner_str(out->driver_label, sizeof out->driver_label);
+    pc_format_profile_label(&env, out->profile_label, sizeof out->profile_label);
+
+    PipeManifest *pm = vk_pipe_manifest_global();
+    uint32_t total_pipes = pm ? pipe_manifest_count(pm) : 0;
+    uint32_t uncompiled = pm ? pipe_manifest_count_uncompiled(pm, env.pcache_empty) : 0;
+    int spv_n = 0, fp16_n = 0, smeta_n = 0;
+    vk_shader_pack_counts(&spv_n, &fp16_n, &smeta_n);
+    size_t cbytes = vk_pipeline_cache_current_bytes();
+    out->psos_cached = total_pipes > uncompiled ? (total_pipes - uncompiled) : 0u;
+    out->shaders_cached = spv_n > 0 ? (uint32_t)spv_n : 0u;
+    out->cache_mb_x10 = (uint32_t)((cbytes * 10ull + (1ull << 19)) >> 20);
+
+    bool effects_on = pc_effects_enabled();
+    uint64_t romfs_fp = compute_romfs_fingerprint(root, &env, effects_on);
+    PrecompileState states[PRECOMPILE_STATE_MAX], saved = {0};
+    int nstates = precompile_state_load_all(pc_state_path(), states, PRECOMPILE_STATE_MAX), at = 0;
+    while (at < nstates && states[at].romfs_fp != romfs_fp) at++;
+    bool have_state = at < nstates;
+    if (have_state) saved = states[at];
+
+    ShaderPack *pk = vk_shader_pack_global();
+    uint32_t tagged = shader_pack_count_smeta_tag(pk, env.pack_tag);
+    bool pack_ok = spv_n > 0 && tagged > 0 && tagged >= saved.pack_smeta;
+    bool state_ok = have_state && pack_ok &&
+                    precompile_state_matches(&saved, romfs_fp, env.driver_epoch, env.pcache_empty, uncompiled);
+
+    if (state_ok && (total_pipes > 0u || !pc_synth_enabled())) {
+        out->ready = true;
+        out->update_needed = false;
+        out->reason = PRECOMPILE_REASON_NONE;
+    } else {
+        out->ready = false;
+        out->update_needed = true;
+        if (!have_state) out->reason = PRECOMPILE_REASON_FIRST_TIME;
+        else if (saved.driver_epoch != env.driver_epoch)
+            out->reason = env.pcache_empty ? PRECOMPILE_REASON_DRIVER_CHANGED : PRECOMPILE_REASON_PROFILE_CHANGED;
+        else out->reason = PRECOMPILE_REASON_FIRST_TIME;
+    }
 }
 
 void vk_precompile_get_progress(PrecompileProgress *out) {
@@ -1610,12 +2140,18 @@ void vk_precompile_get_progress(PrecompileProgress *out) {
     out->pipes_done = atomic_load_explicit(&g_pc.pipes_done, memory_order_relaxed);
     out->pipes_total = atomic_load_explicit(&g_pc.pipes_total, memory_order_relaxed);
     out->pipes_cached = atomic_load_explicit(&g_pc.pipes_cached, memory_order_relaxed);
+    out->pipes_failed = atomic_load_explicit(&g_pc.pipes_failed, memory_order_relaxed);
+    out->cache_mb_x10 = atomic_load_explicit(&g_pc.cache_mb_x10, memory_order_relaxed);
+    out->eta_sec = atomic_load_explicit(&g_pc.eta_sec, memory_order_relaxed);
     out->peak_rss_mb = atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed);
+    out->reason = g_pc.reason;
     out->background = atomic_load_explicit(&g_pc.bg_mode, memory_order_acquire) != 0;
     out->done = atomic_load_explicit(&g_pc.done_flag, memory_order_acquire) != 0;
     out->active = !out->done && out->stage != PRECOMPILE_STAGE_IDLE;
     uint64_t sns = atomic_load_explicit(&g_pc.start_ns, memory_order_acquire);
     if (sns) out->elapsed_ms = (uint32_t)((pc_now_ns() - sns) / 1000000ull);
+    snprintf(out->driver_label, sizeof out->driver_label, "%s", g_pc.driver_label);
+    snprintf(out->profile_label, sizeof out->profile_label, "%s", g_pc.profile_label);
 }
 
 void vk_precompile_detach_to_background(void) {
@@ -1675,6 +2211,8 @@ void vk_precompile_run_headless(const char *root) {
 
 bool vk_precompile_enabled(bool headless) { (void)headless; return false; }
 bool vk_precompile_begin(const char *root) { (void)root; return false; }
+bool vk_precompile_begin_manual(const char *root) { (void)root; return false; }
+void vk_precompile_get_status(const char *root, PrecompileStatus *out) { (void)root; if (out) memset(out, 0, sizeof *out); }
 void vk_precompile_get_progress(PrecompileProgress *out) { if (out) memset(out, 0, sizeof *out); }
 void vk_precompile_detach_to_background(void) {}
 void vk_precompile_stop_and_drain(void) {}

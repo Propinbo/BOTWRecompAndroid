@@ -15,7 +15,7 @@ extern "C" {
 #endif
 
 #define PIPE_MANIFEST_MAGIC   "BOTWPM01"
-#define PIPE_MANIFEST_VERSION 1u
+#define PIPE_MANIFEST_VERSION 2u
 #define PIPE_MANIFEST_MAX_CAP 16384u
 #define PIPE_MANIFEST_BAKED_MAX 768u
 
@@ -88,7 +88,10 @@ bool pipe_manifest_open(PipeManifest *m, const char *path, const PipeManifestEnv
 void pipe_manifest_close(PipeManifest *m);
 bool pipe_manifest_save(PipeManifest *m);
 
-/* Records a pipeline observed live (or imported). Returns true if newly inserted. */
+/* Records a pipeline observed live (or synthesized). Returns true if newly inserted. */
+bool pipe_manifest_record_ex(PipeManifest *m, uint64_t vs_spv_hash, uint64_t fs_spv_hash,
+                             uint32_t vs_nwords, uint32_t fs_nwords, const void *baked, uint32_t baked_size,
+                             uint32_t compiled_epoch, uint32_t flags);
 bool pipe_manifest_record(PipeManifest *m, uint64_t vs_spv_hash, uint64_t fs_spv_hash,
                           uint32_t vs_nwords, uint32_t fs_nwords, const void *baked, uint32_t baked_size,
                           uint32_t compiled_epoch);
@@ -109,6 +112,8 @@ void pipe_manifest_mark_compiled(PipeManifest *m, const uint32_t *indices, uint3
 /* Global Vulkan runtime singleton helpers. */
 bool vk_pipe_manifest_init(const PipeManifestEnv *env);
 PipeManifest *vk_pipe_manifest_global(void);
+void vk_pipe_manifest_record_live_ex(uint64_t vs_spv_hash, uint64_t fs_spv_hash, uint32_t vs_nwords,
+                                     uint32_t fs_nwords, const void *baked, uint32_t baked_size, uint32_t flags);
 void vk_pipe_manifest_record_live(uint64_t vs_spv_hash, uint64_t fs_spv_hash, uint32_t vs_nwords,
                                   uint32_t fs_nwords, const void *baked, uint32_t baked_size);
 void vk_pipe_manifest_flush(void);

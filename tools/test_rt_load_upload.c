@@ -67,10 +67,17 @@ bool shader_pack_store(ShaderPack *p, uint8_t kind, uint8_t stage, uint64_t key_
 void shader_pack_get_stats(ShaderPack *p, ShaderPackStats *out) { (void)p; if (out) memset(out, 0, sizeof *out); }
 bool vk_pipe_manifest_init(const PipeManifestEnv *env) { (void)env; return false; }
 PipeManifest *vk_pipe_manifest_global(void) { return NULL; }
+void vk_pipe_manifest_record_live_ex(uint64_t vs_spv_hash, uint64_t fs_spv_hash, uint32_t vs_nwords,
+                                     uint32_t fs_nwords, const void *baked, uint32_t baked_size, uint32_t flags) {
+    (void)vs_spv_hash; (void)fs_spv_hash; (void)vs_nwords; (void)fs_nwords; (void)baked; (void)baked_size; (void)flags;
+}
 void vk_pipe_manifest_record_live(uint64_t vs_spv_hash, uint64_t fs_spv_hash, uint32_t vs_nwords,
                                   uint32_t fs_nwords, const void *baked, uint32_t baked_size) {
     (void)vs_spv_hash; (void)fs_spv_hash; (void)vs_nwords; (void)fs_nwords; (void)baked; (void)baked_size;
 }
+size_t vk_pipeline_cache_save_limit(void) { return 192u * 1024u * 1024u; }
+size_t vk_pipeline_cache_current_bytes(void) { return 0; }
+void vk_driver_banner_str(char *out, size_t cap) { if (out && cap) out[0] = 0; }
 void vk_pipe_manifest_flush(void) {}
 uint32_t pipe_manifest_count(PipeManifest *m) { (void)m; return 0; }
 uint32_t pipe_manifest_count_uncompiled(PipeManifest *m, bool pcache_empty) { (void)m; (void)pcache_empty; return 0; }
@@ -90,6 +97,9 @@ bool vk_driver_is_radv(void) { return false; }
 bool vk_driver_is_turnip(void) { return mock_turnip; }
 static uint32_t mock_mali_calls = 0;
 bool vk_driver_is_mali(void) { mock_mali_calls++; return g_vk.props.vendorID == 0x13B5; }
+bool vk_gpu_is_mali_g1_ultra(void) { return g_vk.props.vendorID == 0x13B5 && g_vk.props.deviceID == 0xe8800010u; }
+void vk_async_note_block_wait_ns(uint64_t ns) { (void)ns; }
+int settings_eff_color_gamut(void) { return 0; }
 int vk_driver_arm_major(void) { return g_vk.props.vendorID == 0x13B5 ? 49 : 0; }
 bool vk_turnip_path_on(int s) { (void)s; return mock_turnip; }
 bool vk_turnip_heap_on(int s) { (void)s; return false; }

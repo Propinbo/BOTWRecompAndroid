@@ -98,7 +98,10 @@ static uint32_t prewarm_vk_flags(void) {
                       (g_vk.divisor ? 8u : 0u) |
                       (g_vk.dyn_vi ? 16u : 0u) |
                       (g_vk.classic_roaa ? 32u : 0u) |
-                      (g_vk.roaa_color ? 64u : 0u));
+                      (g_vk.roaa_color ? 64u : 0u) |
+                      (g_vk.eds3_depth_clamp ? 128u : 0u) |
+                      (g_vk.eds3_blend ? 256u : 0u) |
+                      (g_vk.eds3_poly_a2c ? 512u : 0u));
 }
 
 static bool prewarm_supported(void) {

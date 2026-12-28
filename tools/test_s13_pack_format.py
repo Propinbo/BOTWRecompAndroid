@@ -6,17 +6,17 @@ import re
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 REQUIRED_I18N_KEYS = [
-    "Preparing shaders",
+    "Precompile Shaders",
     "Scanning shader archives...",
     "Compiling core shaders...",
     "Compiling effect shaders...",
-    "Warming graphics pipelines...",
+    "Compiling graphics pipelines...",
     "Shaders:",
-    "Pipelines:",
-    "Skip / Run in Background",
+    "Compiled:",
+    "Run in Background",
 ]
 
-LOCALES = ["de", "es", "fr", "it", "ja", "ko", "nl", "pt", "ru", "zh_hans", "zh_hant"]
+LOCALES = ["de", "es", "fr", "id", "it", "ja", "ko", "nl", "pt", "ru", "zh_hans", "zh_hant"]
 
 
 def check_i18n():

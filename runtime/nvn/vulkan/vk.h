@@ -67,6 +67,15 @@ typedef struct {
                                   // 2's) baked into pipelines (exec.c PipeKey.fx)
     bool eds2;                    // extended dynamic state 2 in use; without it, depth bias and primitive restart are
                                   // pipeline state (exec.c PipeKey.prim_restart)
+    bool eds3_depth_clamp;        // VK_EXT_extended_dynamic_state3 DepthClampEnable + core depthClamp (VUID-07449)
+    bool eds3_blend;              // VK_EXT_extended_dynamic_state3 ColorBlendEnable/Equation/WriteMask (Turnip)
+    bool eds3_poly_a2c;           // VK_EXT_extended_dynamic_state3 PolygonMode + AlphaToCoverageEnable (Turnip)
+    PFN_vkCmdSetDepthClampEnableEXT cmd_set_depth_clamp_enable;
+    PFN_vkCmdSetPolygonModeEXT cmd_set_polygon_mode;
+    PFN_vkCmdSetAlphaToCoverageEnableEXT cmd_set_a2c_enable;
+    PFN_vkCmdSetColorBlendEnableEXT cmd_set_color_blend_enable;
+    PFN_vkCmdSetColorBlendEquationEXT cmd_set_color_blend_equation;
+    PFN_vkCmdSetColorWriteMaskEXT cmd_set_color_write_mask;
     bool dyn_vi;                  // VK_EXT_vertex_input_dynamic_state in use: vertex attributes/bindings set dynamically
     bool vb_compact;              // (not dyn_vi) vertex bindings numbered without gaps (exec.c vb_slot): Huawei Maleoon, and drivers with 16 bindings (no ZERO_BINDING)
     bool classic_roaa;            // classic VkRenderPass multi-subpass + EXT_rasterization_order_attachment_access
@@ -133,6 +142,9 @@ void vk_rp_collect(uint64_t done_seq);
 bool vk_pipeline_cache_save_checked(size_t *out_written);
 void vk_pcache_flush_if_grown(void);
 size_t vk_pipeline_cache_loaded_bytes(void);
+size_t vk_pipeline_cache_save_limit(void);
+size_t vk_pipeline_cache_current_bytes(void);
+void vk_driver_banner_str(char *out, size_t cap);
 
 // ---- submissions (exec.c)
 // Work is recorded into the current command buffer; uploads go into a separate one that runs first.

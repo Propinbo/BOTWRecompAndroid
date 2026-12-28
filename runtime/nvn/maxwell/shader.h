@@ -178,6 +178,11 @@ uint32_t maxwell_screen_linear_mask(const uint8_t *blob, size_t max_size);
 ShaderInfo *maxwell_translate_bounded(const uint8_t *code, size_t max_size, size_t const_size, int stage, const ShaderKey *key);
 // Fast static pre-filter for romfs shader archives (rejects bad SPH, SULD/SUST, TLDS.2D.MS, TLD.MS).
 bool maxwell_precheck_supported(const uint8_t *blob, size_t max_size, int stage);
+// Static VS bytecode analyzer: infers generic attributes consumed strictly as integer values (e.g. skinned bone
+// indices -> attr_kind[a] = 2). Returns true if any attribute 0..31 is inferred non-float.
+bool maxwell_infer_attr_kind(const uint8_t *blob, size_t max_size, uint8_t out_attr_kind[32]);
+// Static FS bytecode analyzer: returns bitmask of color outputs (0..7) written purely by integer ALU ops.
+uint8_t maxwell_infer_int_out_mask(const uint8_t *blob, size_t max_size);
 // Initialize one-time translator environment flags before launching multi-threaded pre-translation workers.
 void maxwell_init_env(void);
 void maxwell_free(ShaderInfo *s);

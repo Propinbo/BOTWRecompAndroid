@@ -652,6 +652,8 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
     VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 optional = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
@@ -664,6 +666,7 @@ static void create_device(void) {
     QUERY_OPTIONAL(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, vids_have);
     QUERY_OPTIONAL(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME, roaa_have);
     QUERY_OPTIONAL(VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME, smf_have);
+    QUERY_OPTIONAL(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, eds3_have);
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
 #endif
@@ -818,6 +821,7 @@ static void create_device(void) {
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     bool have_roaa_ext = has_ext(ep, ne, VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME);
     bool have_smf_ext = has_ext(ep, ne, VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME);
+    bool have_eds3_ext = has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
     bool have_rp2 = g_vk.api >= VK_API_VERSION_1_2 || has_ext(ep, ne, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
 #endif
     bool have_hdr_metadata = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
@@ -1223,6 +1227,48 @@ static void create_device(void) {
     if (g_vk.api >= VK_API_VERSION_1_3)
         f13.pipelineCreationCacheControl = pcc_enable_v13;
     LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
+
+    /* VK_EXT_extended_dynamic_state3 (VUID-07449): enable DepthClampEnable only when BOTH
+     * extendedDynamicState3DepthClampEnable and core depthClamp are supported; gate Turnip-only
+     * blend/polygon/a2c bits strictly per individual feature bit. */
+    const char *eds3_env = getenv("LARECOMP_EDS3");
+    bool no_eds3 = env_on("LARECOMP_NO_EDS3") || (eds3_env && *eds3_env && atoi(eds3_env) == 0);
+    bool want_eds3_dc = !no_eds3 && g_vk.eds && have_eds3_ext &&
+                        eds3_have.extendedDynamicState3DepthClampEnable && have.features.depthClamp &&
+                        (driver.driverID == VK_DRIVER_ID_MESA_TURNIP ||
+                         (driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY && vk_arm_driver_major(driver.driverInfo) >= 49) ||
+                         (eds3_env && *eds3_env && atoi(eds3_env) != 0));
+    bool want_eds3_blend = !no_eds3 && g_vk.eds && have_eds3_ext &&
+                           driver.driverID == VK_DRIVER_ID_MESA_TURNIP &&
+                           env_on("LARECOMP_EDS3_BLEND") &&
+                           eds3_have.extendedDynamicState3ColorBlendEnable &&
+                           eds3_have.extendedDynamicState3ColorBlendEquation &&
+                           eds3_have.extendedDynamicState3ColorWriteMask;
+    bool want_eds3_pa = !no_eds3 && g_vk.eds && have_eds3_ext &&
+                        driver.driverID == VK_DRIVER_ID_MESA_TURNIP &&
+                        env_on("LARECOMP_EDS3_BLEND") &&
+                        eds3_have.extendedDynamicState3PolygonMode &&
+                        eds3_have.extendedDynamicState3AlphaToCoverageEnable;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+        .extendedDynamicState3DepthClampEnable = want_eds3_dc ? VK_TRUE : VK_FALSE,
+        .extendedDynamicState3PolygonMode = want_eds3_pa ? VK_TRUE : VK_FALSE,
+        .extendedDynamicState3AlphaToCoverageEnable = want_eds3_pa ? VK_TRUE : VK_FALSE,
+        .extendedDynamicState3ColorBlendEnable = want_eds3_blend ? VK_TRUE : VK_FALSE,
+        .extendedDynamicState3ColorBlendEquation = want_eds3_blend ? VK_TRUE : VK_FALSE,
+        .extendedDynamicState3ColorWriteMask = want_eds3_blend ? VK_TRUE : VK_FALSE,
+    };
+    g_vk.eds3_depth_clamp = want_eds3_dc;
+    g_vk.eds3_blend = want_eds3_blend;
+    g_vk.eds3_poly_a2c = want_eds3_pa;
+    if ((want_eds3_dc || want_eds3_blend || want_eds3_pa) && n_ext < sizeof ext / sizeof ext[0]) {
+        ext[n_ext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+        eds3_f.pNext = f.pNext;
+        f.pNext = &eds3_f;
+    }
+    static char s_driver_banner[160];
+    snprintf(s_driver_banner, sizeof s_driver_banner, "%s (%s)",
+             g_vk.props.deviceName, driver.driverInfo[0] ? driver.driverInfo : driver.driverName);
 #endif
     if (have_hdr_metadata && n_ext < sizeof ext / sizeof ext[0]) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     float prio = 1.0f;
@@ -1249,6 +1295,34 @@ static void create_device(void) {
         g_vk.dyn_vi = false;
         LOG("[vk-cap] dynamic vertex input disabled: vkCmdSetVertexInputEXT missing from driver\n");
     }
+    if (g_vk.eds3_depth_clamp) {
+        g_vk.cmd_set_depth_clamp_enable =
+            (PFN_vkCmdSetDepthClampEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetDepthClampEnableEXT");
+        if (!g_vk.cmd_set_depth_clamp_enable) {
+            g_vk.eds3_depth_clamp = false;
+            LOG("[vk-cap] EDS3 DepthClampEnable disabled: vkCmdSetDepthClampEnableEXT missing\n");
+        }
+    }
+    if (g_vk.eds3_blend) {
+        g_vk.cmd_set_color_blend_enable =
+            (PFN_vkCmdSetColorBlendEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorBlendEnableEXT");
+        g_vk.cmd_set_color_blend_equation =
+            (PFN_vkCmdSetColorBlendEquationEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorBlendEquationEXT");
+        g_vk.cmd_set_color_write_mask =
+            (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorWriteMaskEXT");
+        if (!g_vk.cmd_set_color_blend_enable || !g_vk.cmd_set_color_blend_equation || !g_vk.cmd_set_color_write_mask)
+            g_vk.eds3_blend = false;
+    }
+    if (g_vk.eds3_poly_a2c) {
+        g_vk.cmd_set_polygon_mode =
+            (PFN_vkCmdSetPolygonModeEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetPolygonModeEXT");
+        g_vk.cmd_set_a2c_enable =
+            (PFN_vkCmdSetAlphaToCoverageEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetAlphaToCoverageEnableEXT");
+        if (!g_vk.cmd_set_polygon_mode || !g_vk.cmd_set_a2c_enable)
+            g_vk.eds3_poly_a2c = false;
+    }
+    LOG("[vk-cap] EDS3 dynamic state: depth_clamp=%d blend=%d poly_a2c=%d\n",
+        g_vk.eds3_depth_clamp ? 1 : 0, g_vk.eds3_blend ? 1 : 0, g_vk.eds3_poly_a2c ? 1 : 0);
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
 #endif
     g_vk.ext_hdr_metadata = have_hdr_metadata && vkSetHdrMetadataEXT != NULL;
@@ -1429,8 +1503,32 @@ bool vk_pipeline_cache_save_checked(size_t *out_written) {
     if (out_written) *out_written = wrote;
     return wrote != 0;
 }
+size_t vk_pipeline_cache_save_limit(void) { return pcache_save_limit(); }
+size_t vk_pipeline_cache_current_bytes(void) {
+    if (!g_vk.dev || !g_vk.pcache) return 0;
+    size_t sz = 0;
+    return (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS) ? sz : 0;
+}
 
 // ================================================================== swapchain
+void vk_driver_banner_str(char *out, size_t cap) {
+    if (!out || !cap) return;
+    if (!g_vk.phys) { snprintf(out, cap, "Vulkan"); return; }
+#ifdef __ANDROID__
+    if (g_vk.is_turnip) {
+        snprintf(out, cap, "%s (Mesa Turnip)", g_vk.props.deviceName);
+    } else if (vk_driver_is_mali()) {
+        int maj = (int)((g_vk.props.driverVersion >> 22) & 0x3FFu);
+        int min = (int)((g_vk.props.driverVersion >> 12) & 0x3FFu);
+        if (maj > 0) snprintf(out, cap, "%s (r%dp%d)", g_vk.props.deviceName, maj, min);
+        else snprintf(out, cap, "%s", g_vk.props.deviceName);
+    } else {
+        snprintf(out, cap, "%s", g_vk.props.deviceName);
+    }
+#else
+    snprintf(out, cap, "%s", g_vk.props.deviceName);
+#endif
+}
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
 #ifdef __ANDROID__
 static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120 or Mali 120 Hz pacer: made again when that changes)

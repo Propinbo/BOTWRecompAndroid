@@ -9,6 +9,7 @@
 
 #include "pack_crc32c.h"
 #include "pipe_manifest.h"
+#include "pso_synth.h"
 
 #if defined(__ANDROID__) && !defined(LARECOMP_STANDALONE_TEST)
 #include "../../rt.h"
@@ -129,16 +130,17 @@ bool pipe_manifest_open(PipeManifest *m, const char *path, const PipeManifestEnv
         PipeManifestHdr hdr;
         bool ok = fread(&hdr, sizeof hdr, 1, f) == 1 &&
                   memcmp(hdr.magic, PIPE_MANIFEST_MAGIC, 8) == 0 &&
-                  hdr.version == PIPE_MANIFEST_VERSION &&
+                  (hdr.version == 1u || hdr.version == PIPE_MANIFEST_VERSION) &&
                   hdr.baked_size == env->baked_size &&
                   hdr.count <= PIPE_MANIFEST_MAX_CAP &&
                   vk_pack_crc32c(&hdr, offsetof(PipeManifestHdr, header_crc)) == hdr.header_crc &&
-                  hdr.game_version == env->game_version &&
-                  hdr.vk_flags == env->vk_flags;
+                  hdr.game_version == env->game_version;
         if (ok && hdr.count > 0) {
-            /* Keep records across driver updates (re-prewarmed automatically because compiled_epoch != cur_epoch!)
-             * as long as game_version + vk_flags + baked_size match. */
-            bool same_driver_cfg = (hdr.driver_epoch == m->cur_epoch &&
+            /* Keep records across driver updates and video-profile switches (SDR <-> SDR-P3 <-> HDR10 / EDS3)
+             * by re-hydrating logical HDR RT roles and resetting compiled_epoch so delta re-bake refreshes them. */
+            bool same_driver_cfg = (hdr.version == PIPE_MANIFEST_VERSION &&
+                                    hdr.driver_epoch == m->cur_epoch &&
+                                    hdr.vk_flags == env->vk_flags &&
                                     hdr.vendor_id == env->vendor_id &&
                                     hdr.device_id == env->device_id &&
                                     hdr.driver_version == env->driver_version &&
@@ -146,9 +148,14 @@ bool pipe_manifest_open(PipeManifest *m, const char *path, const PipeManifestEnv
                                     hdr.reserved_flags == env->reserved_flags &&
                                     hdr.trsw_perf == env->trsw_perf &&
                                     memcmp(hdr.cache_uuid, env->cache_uuid, 16) == 0);
+            bool want_fp16 = (env->reserved_flags & 4u) != 0;
+            bool want_roaa = (env->vk_flags & 32u) != 0;
+            bool want_eds3_dc = (env->vk_flags & 128u) != 0;
+            /* Compatible across EDS3/HDR/ROAA toggles as long as dyn_vi (bit 16) & eds (bit 2) & eds2 (bit 4) match. */
+            bool core_compat = ((hdr.vk_flags & (1u | 2u | 4u | 8u | 16u)) == (env->vk_flags & (1u | 2u | 4u | 8u | 16u)));
             size_t rec_disk_sz = offsetof(PipeManifestRec, baked) + env->baked_size;
             size_t pay_sz = (size_t)hdr.count * rec_disk_sz;
-            uint8_t *buf = (uint8_t *)malloc(pay_sz);
+            uint8_t *buf = core_compat ? (uint8_t *)malloc(pay_sz) : NULL;
             if (buf && fread(buf, 1, pay_sz, f) == pay_sz &&
                 vk_pack_crc32c(buf, pay_sz) == hdr.payload_crc) {
                 for (uint32_t i = 0; i < hdr.count; i++) {
@@ -156,7 +163,10 @@ bool pipe_manifest_open(PipeManifest *m, const char *path, const PipeManifestEnv
                     memset(&r, 0, sizeof r);
                     memcpy(&r, buf + (size_t)i * rec_disk_sz, rec_disk_sz);
                     if (!r.vs_spv_hash || !r.fs_spv_hash) continue;
-                    if (!same_driver_cfg) r.compiled_epoch = 0; /* force re-prewarm after driver/config change */
+                    if (!same_driver_cfg) {
+                        pso_synth_rehydrate_record(&r, want_fp16, want_roaa, want_eds3_dc, env->baked_size);
+                        r.compiled_epoch = 0; /* force re-prewarm after driver/config change */
+                    }
                     pm_append_locked(m, &r);
                 }
                 m->saved_count = m->count;
@@ -283,9 +293,9 @@ bool pipe_manifest_save(PipeManifest *m) {
     return true;
 }
 
-bool pipe_manifest_record(PipeManifest *m, uint64_t vs_spv_hash, uint64_t fs_spv_hash,
-                          uint32_t vs_nwords, uint32_t fs_nwords, const void *baked, uint32_t baked_size,
-                          uint32_t compiled_epoch) {
+bool pipe_manifest_record_ex(PipeManifest *m, uint64_t vs_spv_hash, uint64_t fs_spv_hash,
+                             uint32_t vs_nwords, uint32_t fs_nwords, const void *baked, uint32_t baked_size,
+                             uint32_t compiled_epoch, uint32_t flags) {
     if (!m || !atomic_load_explicit(&m->open_ok, memory_order_acquire) || !vs_spv_hash || !fs_spv_hash ||
         !baked || baked_size != m->env.baked_size)
         return false;
@@ -296,6 +306,7 @@ bool pipe_manifest_record(PipeManifest *m, uint64_t vs_spv_hash, uint64_t fs_spv
     r.vs_nwords = vs_nwords;
     r.fs_nwords = fs_nwords;
     r.compiled_epoch = compiled_epoch;
+    r.flags = flags;
     memcpy(r.baked, baked, baked_size);
 
     pthread_mutex_lock(&m->lock);
@@ -306,6 +317,13 @@ bool pipe_manifest_record(PipeManifest *m, uint64_t vs_spv_hash, uint64_t fs_spv
     }
     pthread_mutex_unlock(&m->lock);
     return added;
+}
+
+bool pipe_manifest_record(PipeManifest *m, uint64_t vs_spv_hash, uint64_t fs_spv_hash,
+                          uint32_t vs_nwords, uint32_t fs_nwords, const void *baked, uint32_t baked_size,
+                          uint32_t compiled_epoch) {
+    return pipe_manifest_record_ex(m, vs_spv_hash, fs_spv_hash, vs_nwords, fs_nwords,
+                                   baked, baked_size, compiled_epoch, PM_FLAG_TIER_LIVE);
 }
 
 uint32_t pipe_manifest_count(PipeManifest *m) {
@@ -387,12 +405,17 @@ PipeManifest *vk_pipe_manifest_global(void) {
     return atomic_load_explicit(&g_pipe_manifest.open_ok, memory_order_acquire) ? &g_pipe_manifest : NULL;
 }
 
-void vk_pipe_manifest_record_live(uint64_t vs_spv_hash, uint64_t fs_spv_hash, uint32_t vs_nwords,
-                                  uint32_t fs_nwords, const void *baked, uint32_t baked_size) {
+void vk_pipe_manifest_record_live_ex(uint64_t vs_spv_hash, uint64_t fs_spv_hash, uint32_t vs_nwords,
+                                     uint32_t fs_nwords, const void *baked, uint32_t baked_size, uint32_t flags) {
     if (!atomic_load_explicit(&g_pipe_manifest.open_ok, memory_order_acquire)) return;
     /* Guardrail #2: live-built pipelines are already in active g_vk.pcache -> stamp cur_epoch! */
-    pipe_manifest_record(&g_pipe_manifest, vs_spv_hash, fs_spv_hash, vs_nwords, fs_nwords,
-                         baked, baked_size, g_pipe_manifest.cur_epoch);
+    pipe_manifest_record_ex(&g_pipe_manifest, vs_spv_hash, fs_spv_hash, vs_nwords, fs_nwords,
+                            baked, baked_size, g_pipe_manifest.cur_epoch, flags | PM_FLAG_TIER_LIVE);
+}
+
+void vk_pipe_manifest_record_live(uint64_t vs_spv_hash, uint64_t fs_spv_hash, uint32_t vs_nwords,
+                                  uint32_t fs_nwords, const void *baked, uint32_t baked_size) {
+    vk_pipe_manifest_record_live_ex(vs_spv_hash, fs_spv_hash, vs_nwords, fs_nwords, baked, baked_size, 0);
 }
 
 void vk_pipe_manifest_flush(void) {

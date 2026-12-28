@@ -4221,6 +4221,164 @@ bool maxwell_precheck_supported(const uint8_t *blob, size_t max_size, int stage)
     return saw_inst;
 }
 
+static bool mw_op_is_int_consumer(uint64_t w) {
+    uint32_t hi16 = (uint32_t)(w >> 48);
+    /* I2F (reg/imm/cbuf), XMAD, IMAD, ISCADD, IADD/IADD3, SHL/SHR, BFE, LOP/LOP3, ISETP */
+    if ((w & 0xfef8000000000000ull) == 0x38b8000000000000ull ||
+        (w & 0xfef8000000000000ull) == 0x5cb8000000000000ull) return true; /* I2F */
+    if ((w & 0xf800000000000000ull) == 0x3000000000000000ull &&
+        (hi16 >= 0x3400u && hi16 <= 0x37ffu)) return true; /* XMAD imm */
+    if ((w & 0xfe00000000000000ull) == 0x4e00000000000000ull ||
+        (w & 0xff00000000000000ull) == 0x5b00000000000000ull) return true; /* XMAD cbuf/reg */
+    if ((w & 0xffc0000000000000ull) == 0x3800000000000000ull ||
+        (w & 0xffc0000000000000ull) == 0x5c00000000000000ull) {
+        uint32_t sub = (uint32_t)((w >> 48) & 0x3ffu);
+        /* BFE, IADD, ISCADD, SHL, SHR, LOP, ISETP */
+        if (sub == 0x000u || sub == 0x010u || sub == 0x018u || sub == 0x028u || sub == 0x029u ||
+            sub == 0x040u || sub == 0x048u || sub == 0x060u || sub == 0x068u) return true;
+    }
+    if ((w & 0xffe0000000000000ull) == 0x5be0000000000000ull) return true; /* LOP3 */
+    return false;
+}
+
+static bool mw_op_is_float_consumer(uint64_t w) {
+    uint32_t top8 = (uint32_t)(w >> 56);
+    /* FADD/FMUL/FFMA/FSETP/F2I/MUFU */
+    if (top8 == 0x38u || top8 == 0x5cu) {
+        uint32_t sub = (uint32_t)((w >> 48) & 0xfffu);
+        if ((sub >= 0x858u && sub <= 0x87fu) || (sub >= 0xc58u && sub <= 0xc7fu) ||
+            (sub == 0x8b0u || sub == 0xcb0u)) return true;
+    }
+    if (top8 == 0x49u || top8 == 0x4cu || top8 == 0x59u || top8 == 0x50u ||
+        (w & 0xfc00000000000000ull) == 0x3000000000000000ull) return true;
+    return false;
+}
+
+bool maxwell_infer_attr_kind(const uint8_t *blob, size_t max_size, uint8_t out_attr_kind[32]) {
+    if (!out_attr_kind) return false;
+    memset(out_attr_kind, 0, 32);
+    if (!blob || max_size <= 0x88u) return false;
+    uint32_t magic = 0, w0 = 0;
+    memcpy(&magic, blob, 4);
+    memcpy(&w0, blob + 0x30, 4);
+    if (magic != 0x12345678u || ((w0 & 0x1Fu) != 1u) || (((w0 >> 10) & 0xFu) != 1u)) return false;
+
+    int8_t reg_attr[256];
+    memset(reg_attr, -1, sizeof reg_attr);
+    uint32_t int_used = 0, float_used = 0;
+
+    const uint8_t *code = blob + 0x80u;
+    size_t nw = (max_size - 0x80u) / 8u;
+    if (nw > 4096u) nw = 4096u;
+    bool saw = false;
+    for (size_t i = 0; i < nw; i++) {
+        if ((i & 3u) == 0u) continue;
+        uint64_t w;
+        memcpy(&w, code + i * 8u, 8);
+        if (w == 0 && i > 4u) break;
+        if ((w & 0xfff0000000000000ull) == 0xe240000000000000ull && sbits(w, 20, 24) == -8 && saw) break;
+        saw = true;
+
+        int d = (int)bits(w, 0, 8);
+        int ra = (int)bits(w, 8, 8);
+        int rb = (int)bits(w, 20, 8);
+
+        if (opm64(w, 0xefd8000000000000ull, 0xfff8000000000000ull)) {  /* ALD */
+            int n = 1 + (int)bits(w, 47, 2);
+            uint32_t addr = (uint32_t)bits(w, 20, 10);
+            if (ra == RZ) {
+                for (int k = 0; k < n && d + k < 255; k++) {
+                    uint32_t ca = addr + 4u * (uint32_t)k;
+                    if (ca >= 0x80u && ca < 0x280u) reg_attr[d + k] = (int8_t)((ca - 0x80u) >> 4);
+                    else reg_attr[d + k] = -1;
+                }
+            }
+            continue;
+        }
+        /* MOV reg -> propagate attribute taint */
+        if (opm64(w, 0x5c98000000000000ull, 0xffff000000000000ull)) {
+            if (d < 255) reg_attr[d] = (rb < 255) ? reg_attr[rb] : -1;
+            continue;
+        }
+        bool is_int = mw_op_is_int_consumer(w);
+        bool is_flt = !is_int && mw_op_is_float_consumer(w);
+        int srcs[2] = {ra, rb};
+        for (int s = 0; s < 2; s++) {
+            int r = srcs[s];
+            if (r >= 0 && r < 255 && reg_attr[r] >= 0) {
+                uint32_t bit = 1u << (uint32_t)reg_attr[r];
+                if (is_int) int_used |= bit;
+                else if (is_flt) float_used |= bit;
+            }
+        }
+        if (d < 255 && !opm64(w, 0xeff0000000000000ull, 0xfff8000000000000ull))
+            reg_attr[d] = -1;
+    }
+
+    uint32_t pure_int = int_used & ~float_used;
+    if (!pure_int) return false;
+    for (int a = 0; a < 32; a++)
+        if (pure_int & (1u << a)) out_attr_kind[a] = 2u; /* UINT (R8G8B8A8_UINT bone indices) */
+    return true;
+}
+
+uint8_t maxwell_infer_int_out_mask(const uint8_t *blob, size_t max_size) {
+    if (!blob || max_size <= 0x88u) return 0;
+    uint32_t magic = 0, w0 = 0, omap = 0;
+    memcpy(&magic, blob, 4);
+    memcpy(&w0, blob + 0x30, 4);
+    memcpy(&omap, blob + 0x30 + 0x48, 4);
+    if (magic != 0x12345678u || ((w0 & 0x1Fu) != 2u) || (((w0 >> 10) & 0xFu) != 5u) || !omap) return 0;
+
+    uint8_t reg_kind[256]; /* 0=unknown, 1=int, 2=float */
+    memset(reg_kind, 0, sizeof reg_kind);
+    const uint8_t *code = blob + 0x80u;
+    size_t nw = (max_size - 0x80u) / 8u;
+    if (nw > 4096u) nw = 4096u;
+    bool saw = false;
+    for (size_t i = 0; i < nw; i++) {
+        if ((i & 3u) == 0u) continue;
+        uint64_t w;
+        memcpy(&w, code + i * 8u, 8);
+        if (w == 0 && i > 4u) break;
+        if ((w & 0xfff0000000000000ull) == 0xe240000000000000ull && sbits(w, 20, 24) == -8 && saw) break;
+        saw = true;
+        int d = (int)bits(w, 0, 8);
+        if (d >= 255) continue;
+        if (opm64(w, 0x5c98000000000000ull, 0xffff000000000000ull)) {
+            int rb = (int)bits(w, 20, 8);
+            reg_kind[d] = (rb < 255) ? reg_kind[rb] : 0;
+        } else if (opm64(w, 0x38b8000000000000ull, 0xfef8000000000000ull) ||
+                   opm64(w, 0x5cb8000000000000ull, 0xfef8000000000000ull)) {
+            reg_kind[d] = 2u; /* I2F produces float */
+        } else if (opm64(w, 0x38b0000000000000ull, 0xfef8000000000000ull) ||
+                   opm64(w, 0x5cb0000000000000ull, 0xfef8000000000000ull) ||
+                   mw_op_is_int_consumer(w)) {
+            reg_kind[d] = 1u; /* F2I or integer ALU produces int */
+        } else if (mw_op_is_float_consumer(w) ||
+                   opm64(w, 0xd000000000000000ull, 0xf600000000000000ull)) {
+            reg_kind[d] = 2u;
+        }
+    }
+    uint8_t mask = 0;
+    int r = 0;
+    for (int rt = 0; rt < 8; rt++) {
+        uint32_t m = (omap >> (rt * 4)) & 0xFu;
+        if (!m) continue;
+        bool any_int = false, any_flt = false;
+        for (int c = 0; c < 4; c++) {
+            if (!(m & (1u << c))) continue;
+            if (r < 255) {
+                if (reg_kind[r] == 1u) any_int = true;
+                else if (reg_kind[r] == 2u) any_flt = true;
+            }
+            r++;
+        }
+        if (any_int && !any_flt) mask |= (uint8_t)(1u << rt);
+    }
+    return mask;
+}
+
 void maxwell_free(ShaderInfo *s) {
     if (!s) return;
     free(s->msl);

@@ -46,6 +46,14 @@ typedef struct {
 } PrecompileState;
 _Static_assert(sizeof(PrecompileState) == 64, "PrecompileState must stay 64 bytes");
 
+typedef enum {
+    PRECOMPILE_REASON_NONE = 0,
+    PRECOMPILE_REASON_FIRST_TIME = 1,
+    PRECOMPILE_REASON_DRIVER_CHANGED = 2,
+    PRECOMPILE_REASON_PROFILE_CHANGED = 3,
+    PRECOMPILE_REASON_MANUAL = 4,
+} PrecompileReason;
+
 typedef struct {
     PrecompileStage stage;
     uint32_t shaders_done;
@@ -54,12 +62,29 @@ typedef struct {
     uint32_t pipes_done;
     uint32_t pipes_total;
     uint32_t pipes_cached;
+    uint32_t pipes_failed;
+    uint32_t cache_mb_x10;
+    uint32_t eta_sec;
     uint32_t elapsed_ms;
     uint32_t peak_rss_mb;
+    uint8_t reason;
     bool active;
     bool background;
     bool done;
+    char driver_label[96];
+    char profile_label[48];
 } PrecompileProgress;
+
+typedef struct {
+    bool ready;
+    bool update_needed;
+    uint8_t reason;
+    uint32_t psos_cached;
+    uint32_t shaders_cached;
+    uint32_t cache_mb_x10;
+    char driver_label[96];
+    char profile_label[48];
+} PrecompileStatus;
 
 typedef struct {
     uint32_t vs_tf;
@@ -76,8 +101,18 @@ typedef struct {
     int32_t game_version;
     uint32_t driver_epoch;
     uint32_t pack_tag;
+    size_t pcache_save_limit;
     bool pcache_empty;
     bool pipe_cache_ctrl;
+    bool mali_g1_emulate_linear;
+    bool fp16_scene;
+    bool classic_roaa;
+    bool dyn_vi;
+    bool eds;
+    bool eds2;
+    bool eds3_depth_clamp;
+    bool eds3_blend;
+    bool eds3_poly_a2c;
 } VkPrecompileEnv;
 
 /* ---- Standalone archive & state API (unit-testable without Vulkan) ---- */
@@ -96,6 +131,8 @@ typedef struct {
     uint32_t fs_idx;
     uint64_t pair_h1;
     uint64_t pair_h2;
+    uint8_t role; /* PsoArchiveRole */
+    uint8_t pad[7];
 } RomfsShaderPair;
 
 typedef struct {
@@ -124,6 +161,7 @@ void romfs_pair_set_free(RomfsPairSet *s);
 uint32_t romfs_scan_bnsh(const uint8_t *data, size_t size, RomfsPairSet *s);
 uint32_t romfs_scan_bahs(const uint8_t *data, size_t size, RomfsPairSet *s);
 uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsPairSet *s);
+uint32_t romfs_scan_blob_role(const uint8_t *data, size_t size, int max_depth, uint8_t role, RomfsPairSet *s);
 
 int precompile_state_load_all(const char *path, PrecompileState *out, int max);
 bool precompile_state_load(const char *path, PrecompileState *out);  /* the last used */
@@ -138,6 +176,8 @@ bool precompile_state_matches(const PrecompileState *st, uint64_t romfs_fp, uint
 /* ---- Vulkan runtime coordinator API ---- */
 bool vk_precompile_enabled(bool headless);
 bool vk_precompile_begin(const char *root);
+bool vk_precompile_begin_manual(const char *root);
+void vk_precompile_get_status(const char *root, PrecompileStatus *out);
 void vk_precompile_get_progress(PrecompileProgress *out);
 void vk_precompile_detach_to_background(void);
 void vk_precompile_stop_and_drain(void);
