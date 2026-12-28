@@ -67,6 +67,7 @@ void *ui_metal_device(void);
 #else
 // runtime/nvn/vulkan: window frames and ImGui plumbing
 bool vk_frame_begin(const float clear[4]);
+void vk_frame_size(uint32_t *w, uint32_t *h);
 void vk_frame_end(const char *shot_path);
 void *vk_frame_cmd(void);
 bool vk_rendering_active(void);
@@ -2970,9 +2971,17 @@ extern "C" void launcher_run(const char *root) {
             next_frame = (on_time ? next_frame : now) + period;
             static const float clear_col[4] = {0.04f, 0.05f, 0.06f, 1};
             if (!vk_frame_begin(clear_col)) { SDL_Delay(16); continue; }
+            vk_imgui_backend_init();
             ImGui_ImplVulkan_NewFrame();
 #endif
             ImGui_ImplSDL3_NewFrame();
+#ifdef __ANDROID__
+            if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f) {
+                uint32_t fw = 0, fh = 0;
+                vk_frame_size(&fw, &fh);
+                if (fw && fh) io.DisplayFramebufferScale = ImVec2((float)fw / io.DisplaySize.x, (float)fh / io.DisplaySize.y);
+            }
+#endif
             // the backend (manual mode, no gamepads of its own) clears HasGamepad every frame, and ImGui then drops the
             // controller presses launcher_pad_event fed in and turns gamepad navigation off: set it again while a
             // controller is connected
@@ -3563,6 +3572,13 @@ extern "C" void launcher_run(const char *root) {
             vk_imgui_backend_init();
             ImGui_ImplVulkan_NewFrame();
             ImGui_ImplSDL3_NewFrame();
+#ifdef __ANDROID__
+            if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f) {
+                uint32_t fw = 0, fh = 0;
+                vk_frame_size(&fw, &fh);
+                if (fw && fh) io.DisplayFramebufferScale = ImVec2((float)fw / io.DisplaySize.x, (float)fh / io.DisplaySize.y);
+            }
+#endif
             ImGui::NewFrame();
 
             ImVec2 ds = io.DisplaySize;

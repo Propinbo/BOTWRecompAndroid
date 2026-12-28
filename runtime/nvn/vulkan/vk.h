@@ -51,6 +51,15 @@ typedef struct {
     VkCommandPool pool;        // render thread only
     bool custom_border, divisor, host_import, shader_int64;
     VkDivisorCaps divisor_caps;  // (vk_divisor.h: KHR / EXT / none, max divisor, non-zero firstInstance)
+    bool rt_format_list;
+    VkDescriptorSetLayout bc4_dsl;
+    VkPipelineLayout bc4_layout;
+    VkPipeline bc4_pipe;
+    VkSampler bc4_sampler;
+    VkBuffer bc4_buf;
+    VmaAllocation bc4_mem;
+    uint64_t bc4_buf_size;
+    bool bc4_init_tried;
     bool lsfg_features, null_descriptors;  // (frame generation, lsfg/: what its shaders need, device.c)
     bool dyn_render;              // VK_KHR_dynamic_rendering in use; without it, classic render passes (rpcompat.c)
     bool sync2;                   // synchronization2 in use; without it, Vulkan 1.0 barriers (device.c sync1_*)
@@ -86,6 +95,12 @@ typedef struct {
     uint32_t sc_count;
     VkImage sc_images[VK_MAX_SWAP_IMAGES];
     VkImageView sc_views[VK_MAX_SWAP_IMAGES];
+    bool aniso, hdr_active, wcg_sdr_active, shader_float16;
+    uint8_t hdr_swapchain_kind;
+    int direct_prerot_mode;  // 0: off/offscreen, 1: ROTATE_270 (0x8), 2: ROTATE_90 (0x2)
+    float max_aniso, hdr_applied_paper_white, hdr_applied_peak;
+    bool ext_hdr_metadata, ext_swapchain_colorspace;
+    VkColorSpaceKHR sc_colorspace;
 } VkG;
 extern VkG g_vk;
 void vk_shader_build_report(const char *where);
@@ -152,7 +167,7 @@ void vk_readback_ready(uint64_t size);  // after the copy's submission is done, 
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout);
 
 // ---- textures (textures.c)
-enum { RS_NONE = 0, RS_SCENE = 1, RS_OUT = 2 };  // render-target scale groups (textures.c)
+enum { RS_NONE = 0, RS_SCENE = 1, RS_OUT = 2, RS_SHADOW = 3, RS_HALF = 4, RS_QUARTER_SSAO = 5 };  // render-target scale groups (textures.c)
 typedef struct TexBackend {
     VkImage image;
     VmaAllocation mem;
@@ -165,6 +180,10 @@ typedef struct TexBackend {
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint32_t wgen, full_wgen;  // page write tracking generations (sampled/periodic and last full-hash check)
     uint8_t skip;   // guest levels left out at the top (half-size textures on low RAM: textures.c create_image)
+    uint64_t wt_clean_gen;  // O(1) plat_wt_dirty_gen() snapshot when all pages are PROT_READ clean
+    uint32_t wt_vc_epoch;   // vc_epoch matching wt_clean_gen (invalidated on any vc_mark_gpu)
+    uint32_t hash_gen;      // monotonic upload generation (__atomic builtins) to ignore stale worker hashes
+    uint8_t check_queued;   // (textures.c tcheck_lock) non-zero while a job for this texture is queued or in-flight
     uint64_t discarded;  // (low RAM) guest bytes currently discarded via MADV_DONTNEED (0 if none; textures.c)
     uint64_t disc_hash;  // (discarded) the full hash of its memory right after: still that one = unchanged
     bool scalable, presented;
@@ -183,6 +202,7 @@ typedef struct TexBackend {
     struct BcShadow *bc_shadow;  // (bc_vf) drawn into through a view of the block's size: the blocks (textures.c)
     VkFormat view_alt;  // (a render target made without MUTABLE_FORMAT: textures.c rt_formats) the one other format its
     bool fixed_fmt;     // views may have - its sRGB / UNORM twin, or none
+    bool hdr_fp16_rt, promoted_linear_rt, linear_srgb, hdr_fp16_failed;
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
@@ -214,6 +234,11 @@ VkImageView vk_dummy_view(int textype);
 // views[i] when has_view[i]; outside any pass, before anything reads them; waits for the GPU).
 VkImageView vk_bc_shadow_view(NvnTexture *t, const NvnTextureView *v, VkFormat *fmt, uint32_t *w, uint32_t *h);
 void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *views, const uint8_t *has_view, int ntargets);
+void vk_bc_shadows_destroy(void);
+VkSpan vk_bc_decode_copy(const TexBackend *b, const uint8_t *src, uint64_t row, uint64_t img, uint32_t wb, uint32_t hb, uint32_t nz,
+                         uint32_t bsize);
+int vk_pages_changed_fast(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
+                          uint64_t *wt_gen_io, uint32_t *vc_epoch_io, uint64_t *o1_skips_out);
 #endif
 VkFormat vk_sampled_format(NvnTexture *t, const NvnTextureView *v, bool has_view);
 bool vk_view_is_identity_swizzle(const NvnTexture *t, const NvnTextureView *v, bool has_view);
@@ -225,6 +250,17 @@ VkSampler vk_sampler(NvnSamplerDesc *d);
 VkSampler vk_sampler_plain(NvnSamplerDesc *d);  // (the same without depth comparison: for non-shadow lookups)
 VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare);
 VkSampler vk_default_sampler(bool linear);
+VkSampler vk_sampler_for_tex(NvnSamplerDesc *d, bool compare, bool force_nearest, bool world3d_ok);
+void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode);
+#ifdef __ANDROID__
+void audio_on_background(bool on);
+void audio_on_resume(void);
+void audio_on_device_removed(void);
+#endif
+void vk_imgui_backend_refresh(void);
+void vk_device_wait_idle_safe(void);
+void renderer_set_shadow_scale(float s);
+void renderer_set_ssao_scale(float half_sx, float half_sy, float q_sx, float q_sy);
 void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect);
 // Destruction once every submission that may use the object has completed.
 void vk_defer_image(VkImage img, VmaAllocation mem);
@@ -241,6 +277,7 @@ VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear,
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 #ifdef __ANDROID__
 bool vk_driver_is_mali(void);
+bool vk_gpu_is_mali_g1_ultra(void);
 
 // The game's 16-bit depth (NVN D16, format 0x32) kept as D32 or X8_D24 (textures.c depth16): 4 bytes a texel here, 2 in
 // the game's memory - converted on the way in and out (uploads, copies to and from buffers)
@@ -271,4 +308,16 @@ bool vk_slot_async_default(void);
 uint64_t vk_fp_host(const char *where);
 void vk_fp_put(uint64_t v);
 void vk_fp_thread(const char *name);
+#endif
+
+#ifdef __ANDROID__
+bool vk_mali_40fps_pacer_env_on(void);
+bool vk_mali_120hz_pacer_live(void);
+uint64_t vk_mali_pacer_step_ns(void);
+void vk_mali_pacer_recenter(void);
+uint64_t vk_adpf_target_ns(void);
+uint64_t vk_late_latch_wait_ns(void);
+void vk_late_latch_reset(void);
+void vk_async_note_block_wait_ns(uint64_t ns);
+int vk_between_target(void);
 #endif

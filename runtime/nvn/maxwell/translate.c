@@ -618,6 +618,7 @@ static void write_tex_result(Ctx *c, int slot, const char *call, uint32_t mask, 
 
 static int mw_env_vs_snap = 1, mw_env_fs_snap = 0, mw_env_gather_snap = 1;
 static int mw_env_clamp_step = 1, mw_env_unorm_round = 1, mw_env_annotate = 0;
+static int mw_env_early_zs_alpha = 0;
 #ifndef _WIN32
 static pthread_once_t mw_env_once = PTHREAD_ONCE_INIT;
 #else
@@ -630,6 +631,8 @@ static void mw_env_init_impl(void) {
     mw_env_clamp_step = getenv("LARECOMP_NO_STEP_CLAMP") == NULL;
     mw_env_unorm_round = getenv("LARECOMP_NO_UNORM_ROUND") == NULL;
     mw_env_annotate = getenv("LARECOMP_SAVE_MSL") != NULL;
+    const char *ez = getenv("LARECOMP_EARLY_ZS_ALPHA");
+    mw_env_early_zs_alpha = ez && atoi(ez) != 0;
 }
 void maxwell_init_env(void) {
 #ifndef _WIN32
@@ -3172,9 +3175,12 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         // (Android's copy mode: the miss log's store, even never run, made the depth test late - every hidden pixel
         // shaded, the lit pass ~2x slower; with no discard, depth write or store of its own the shader's depth test
         // is early anyway - and with a discard too when the draw writes no depth / stencil: the alpha-tested lit
-        // shaders, after the depth prepass)
-        if (GMISS_ON(stage) && info->uses_gmem_map && !c->uses_gmem_store && !c->omap_depth &&
-            (!info->uses_discard || (key && key->no_ds_write)))
+        // shaders, after the depth prepass. Note: Vulkan spec 28.10 makes EarlyFragmentTests count occlusion queries
+        // before discard; BOTW's NVN SAMPLES_PASSED is CPU-stubbed in exec.c with zero vkCmdBeginQuery occlusion
+        // queries, so opt-in LARECOMP_EARLY_ZS_ALPHA=1 is safe to A/B against Mali kinstr_prfcnt.)
+        if (((GMISS_ON(stage) && info->uses_gmem_map) ||
+             (mw_env_early_zs_alpha && info->uses_discard && (key && key->no_ds_write))) &&
+            !c->uses_gmem_store && !c->omap_depth && (!info->uses_discard || (key && key->no_ds_write)))
             sp(&s, "layout(early_fragment_tests) in;\n");
     } else {
         sp(&s, "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n");

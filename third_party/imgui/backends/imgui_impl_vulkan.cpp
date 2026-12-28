@@ -87,6 +87,7 @@
 #include "imgui.h"
 #ifndef IMGUI_DISABLE
 #include "imgui_impl_vulkan.h"
+#include "../../../runtime/nvn/vulkan/prerot_math.h"
 #include <stdio.h>
 #ifndef IM_MAX
 #define IM_MAX(A, B)    (((A) >= (B)) ? (A) : (B))
@@ -240,6 +241,7 @@ struct ImGui_ImplVulkan_Data
     VkDescriptorSetLayout       DescriptorSetLayout;
     VkPipelineLayout            PipelineLayout;
     VkPipeline                  Pipeline;
+    VkFormat                    PipelineColorFormat;
     VkShaderModule              ShaderModuleVert;
     VkShaderModule              ShaderModuleFrag;
     VkDescriptorPool            DescriptorPool;
@@ -466,8 +468,9 @@ static void ImGui_ImplVulkan_SetupRenderState(ImDrawData* draw_data, VkPipeline 
         VkViewport viewport;
         viewport.x = 0;
         viewport.y = 0;
-        viewport.width = (float)fb_width;
-        viewport.height = (float)fb_height;
+        int pre_rot = bd->VulkanInitInfo.PreRotateMode;
+        viewport.width = (float)(pre_rot ? fb_height : fb_width);
+        viewport.height = (float)(pre_rot ? fb_width : fb_height);
         viewport.minDepth = 0.0f;
         viewport.maxDepth = 1.0f;
         vkCmdSetViewport(command_buffer, 0, 1, &viewport);
@@ -592,20 +595,13 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
                 ImVec2 clip_min((pcmd->ClipRect.x - clip_off.x) * clip_scale.x, (pcmd->ClipRect.y - clip_off.y) * clip_scale.y);
                 ImVec2 clip_max((pcmd->ClipRect.z - clip_off.x) * clip_scale.x, (pcmd->ClipRect.w - clip_off.y) * clip_scale.y);
 
-                // Clamp to viewport as vkCmdSetScissor() won't accept values that are off bounds
-                if (clip_min.x < 0.0f) { clip_min.x = 0.0f; }
-                if (clip_min.y < 0.0f) { clip_min.y = 0.0f; }
-                if (clip_max.x > fb_width) { clip_max.x = (float)fb_width; }
-                if (clip_max.y > fb_height) { clip_max.y = (float)fb_height; }
-                if (clip_max.x <= clip_min.x || clip_max.y <= clip_min.y)
-                    continue;
-
-                // Apply scissor/clipping rectangle
+                // Apply scissor/clipping rectangle (rotated cleanly for ROTATE_90 / ROTATE_270 direct pre-rotation)
                 VkRect2D scissor;
-                scissor.offset.x = (int32_t)(clip_min.x);
-                scissor.offset.y = (int32_t)(clip_min.y);
-                scissor.extent.width = (uint32_t)(clip_max.x - clip_min.x);
-                scissor.extent.height = (uint32_t)(clip_max.y - clip_min.y);
+                if (!vk_prerot_scissor(v->PreRotateMode, fb_width, fb_height,
+                                       clip_min.x, clip_min.y, clip_max.x, clip_max.y,
+                                       &scissor.offset.x, &scissor.offset.y,
+                                       &scissor.extent.width, &scissor.extent.height))
+                    continue;
                 vkCmdSetScissor(command_buffer, 0, 1, &scissor);
 
                 // Bind DescriptorSet with font or user texture
@@ -628,7 +624,7 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
     // If you use VK_DYNAMIC_STATE_VIEWPORT or VK_DYNAMIC_STATE_SCISSOR you are responsible for setting the values before rendering.
     // In theory we should aim to backup/restore those values but I am not sure this is possible.
     // We perform a call to vkCmdSetScissor() to set back a full viewport which is likely to fix things for 99% users but technically this is not perfect. (See github #4644)
-    VkRect2D scissor = { { 0, 0 }, { (uint32_t)fb_width, (uint32_t)fb_height } };
+    VkRect2D scissor = { { 0, 0 }, { (uint32_t)(v->PreRotateMode ? fb_height : fb_width), (uint32_t)(v->PreRotateMode ? fb_width : fb_height) } };
     vkCmdSetScissor(command_buffer, 0, 1, &scissor);
 }
 
@@ -854,21 +850,35 @@ static void ImGui_ImplVulkan_CreateShaderModules(VkDevice device, const VkAlloca
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     if (bd->ShaderModuleVert == VK_NULL_HANDLE)
     {
-        VkShaderModuleCreateInfo vert_info = {};
-        vert_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        vert_info.codeSize = sizeof(__glsl_shader_vert_spv);
-        vert_info.pCode = (uint32_t*)__glsl_shader_vert_spv;
-        VkResult err = vkCreateShaderModule(device, &vert_info, allocator, &bd->ShaderModuleVert);
-        check_vk_result(err);
+        if (bd->VulkanInitInfo.CustomShaderModuleVert != VK_NULL_HANDLE)
+        {
+            bd->ShaderModuleVert = bd->VulkanInitInfo.CustomShaderModuleVert;
+        }
+        else
+        {
+            VkShaderModuleCreateInfo vert_info = {};
+            vert_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            vert_info.codeSize = sizeof(__glsl_shader_vert_spv);
+            vert_info.pCode = (uint32_t*)__glsl_shader_vert_spv;
+            VkResult err = vkCreateShaderModule(device, &vert_info, allocator, &bd->ShaderModuleVert);
+            check_vk_result(err);
+        }
     }
     if (bd->ShaderModuleFrag == VK_NULL_HANDLE)
     {
-        VkShaderModuleCreateInfo frag_info = {};
-        frag_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        frag_info.codeSize = sizeof(__glsl_shader_frag_spv);
-        frag_info.pCode = (uint32_t*)__glsl_shader_frag_spv;
-        VkResult err = vkCreateShaderModule(device, &frag_info, allocator, &bd->ShaderModuleFrag);
-        check_vk_result(err);
+        if (bd->VulkanInitInfo.CustomShaderModuleFrag != VK_NULL_HANDLE)
+        {
+            bd->ShaderModuleFrag = bd->VulkanInitInfo.CustomShaderModuleFrag;
+        }
+        else
+        {
+            VkShaderModuleCreateInfo frag_info = {};
+            frag_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            frag_info.codeSize = sizeof(__glsl_shader_frag_spv);
+            frag_info.pCode = (uint32_t*)__glsl_shader_frag_spv;
+            VkResult err = vkCreateShaderModule(device, &frag_info, allocator, &bd->ShaderModuleFrag);
+            check_vk_result(err);
+        }
     }
 }
 
@@ -877,6 +887,9 @@ static void ImGui_ImplVulkan_CreatePipeline(VkDevice device, const VkAllocationC
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     ImGui_ImplVulkan_CreateShaderModules(device, allocator);
 
+    float hdr_paper_white = bd->VulkanInitInfo.HdrPaperWhiteNits > 0.0f ? bd->VulkanInitInfo.HdrPaperWhiteNits : 203.0f;
+    VkSpecializationMapEntry hdr_spec_map = { 0, 0, sizeof(float) };
+    VkSpecializationInfo hdr_spec_info = { 1, &hdr_spec_map, sizeof(float), &hdr_paper_white };
     VkPipelineShaderStageCreateInfo stage[2] = {};
     stage[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stage[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -886,6 +899,8 @@ static void ImGui_ImplVulkan_CreatePipeline(VkDevice device, const VkAllocationC
     stage[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stage[1].module = bd->ShaderModuleFrag;
     stage[1].pName = "main";
+    if (bd->VulkanInitInfo.CustomShaderModuleFrag != VK_NULL_HANDLE)
+        stage[1].pSpecializationInfo = &hdr_spec_info;
 
     VkVertexInputBindingDescription binding_desc[1] = {};
     binding_desc[0].stride = sizeof(ImDrawVert);
@@ -1073,8 +1088,8 @@ void    ImGui_ImplVulkan_DestroyDeviceObjects()
     if (bd->TexCommandBuffer)     { vkFreeCommandBuffers(v->Device, bd->TexCommandPool, 1, &bd->TexCommandBuffer); bd->TexCommandBuffer = VK_NULL_HANDLE; }
     if (bd->TexCommandPool)       { vkDestroyCommandPool(v->Device, bd->TexCommandPool, v->Allocator); bd->TexCommandPool = VK_NULL_HANDLE; }
     if (bd->TexSampler)           { vkDestroySampler(v->Device, bd->TexSampler, v->Allocator); bd->TexSampler = VK_NULL_HANDLE; }
-    if (bd->ShaderModuleVert)     { vkDestroyShaderModule(v->Device, bd->ShaderModuleVert, v->Allocator); bd->ShaderModuleVert = VK_NULL_HANDLE; }
-    if (bd->ShaderModuleFrag)     { vkDestroyShaderModule(v->Device, bd->ShaderModuleFrag, v->Allocator); bd->ShaderModuleFrag = VK_NULL_HANDLE; }
+    if (bd->ShaderModuleVert)     { if (bd->ShaderModuleVert != v->CustomShaderModuleVert) vkDestroyShaderModule(v->Device, bd->ShaderModuleVert, v->Allocator); bd->ShaderModuleVert = VK_NULL_HANDLE; }
+    if (bd->ShaderModuleFrag)     { if (bd->ShaderModuleFrag != v->CustomShaderModuleFrag) vkDestroyShaderModule(v->Device, bd->ShaderModuleFrag, v->Allocator); bd->ShaderModuleFrag = VK_NULL_HANDLE; }
     if (bd->DescriptorSetLayout)  { vkDestroyDescriptorSetLayout(v->Device, bd->DescriptorSetLayout, v->Allocator); bd->DescriptorSetLayout = VK_NULL_HANDLE; }
     if (bd->PipelineLayout)       { vkDestroyPipelineLayout(v->Device, bd->PipelineLayout, v->Allocator); bd->PipelineLayout = VK_NULL_HANDLE; }
     if (bd->Pipeline)             { vkDestroyPipeline(v->Device, bd->Pipeline, v->Allocator); bd->Pipeline = VK_NULL_HANDLE; }
@@ -1174,6 +1189,15 @@ bool    ImGui_ImplVulkan_Init(ImGui_ImplVulkan_InitInfo* info)
         IM_ASSERT(info->RenderPass != VK_NULL_HANDLE);
 
     bd->VulkanInitInfo = *info;
+#ifdef IMGUI_IMPL_VULKAN_HAS_DYNAMIC_RENDERING
+    if (bd->VulkanInitInfo.UseDynamicRendering &&
+        bd->VulkanInitInfo.PipelineRenderingCreateInfo.colorAttachmentCount >= 1 &&
+        bd->VulkanInitInfo.PipelineRenderingCreateInfo.pColorAttachmentFormats != nullptr)
+    {
+        bd->PipelineColorFormat = bd->VulkanInitInfo.PipelineRenderingCreateInfo.pColorAttachmentFormats[0];
+        bd->VulkanInitInfo.PipelineRenderingCreateInfo.pColorAttachmentFormats = &bd->PipelineColorFormat;
+    }
+#endif
 
     ImGui_ImplVulkan_CreateDeviceObjects();
 
@@ -1214,6 +1238,51 @@ void ImGui_ImplVulkan_SetMinImageCount(uint32_t min_image_count)
     check_vk_result(err);
     ImGui_ImplVulkan_DestroyWindowRenderBuffers(v->Device, &bd->MainWindowRenderBuffers, v->Allocator);
     bd->VulkanInitInfo.MinImageCount = min_image_count;
+}
+
+void ImGui_ImplVulkan_RebuildPipeline(VkRenderPass render_pass, VkFormat color_format, VkShaderModule custom_frag_module, float hdr_paper_white_nits, VkShaderModule custom_vert_module, int pre_rotate_mode)
+{
+    ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
+    IM_ASSERT(bd != nullptr && "Context or backend not initialized! Did you call ImGui_ImplVulkan_Init()?");
+    ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
+    // Caller must ensure the device/queue is idle before rebuilding (imgui_glue.cpp calls vk_device_wait_idle_safe).
+
+    if (bd->Pipeline)
+    {
+        vkDestroyPipeline(v->Device, bd->Pipeline, v->Allocator);
+        bd->Pipeline = VK_NULL_HANDLE;
+    }
+    if (bd->ShaderModuleVert)
+    {
+        if (bd->ShaderModuleVert != v->CustomShaderModuleVert)
+            vkDestroyShaderModule(v->Device, bd->ShaderModuleVert, v->Allocator);
+        bd->ShaderModuleVert = VK_NULL_HANDLE;
+    }
+    if (bd->ShaderModuleFrag)
+    {
+        if (bd->ShaderModuleFrag != v->CustomShaderModuleFrag)
+            vkDestroyShaderModule(v->Device, bd->ShaderModuleFrag, v->Allocator);
+        bd->ShaderModuleFrag = VK_NULL_HANDLE;
+    }
+
+    v->CustomShaderModuleVert = custom_vert_module;
+    v->CustomShaderModuleFrag = custom_frag_module;
+    v->HdrPaperWhiteNits = hdr_paper_white_nits;
+    v->PreRotateMode = pre_rotate_mode;
+    if (!v->UseDynamicRendering && render_pass != VK_NULL_HANDLE)
+        v->RenderPass = render_pass;
+#ifdef IMGUI_IMPL_VULKAN_HAS_DYNAMIC_RENDERING
+    if (v->UseDynamicRendering && color_format != VK_FORMAT_UNDEFINED)
+    {
+        bd->PipelineColorFormat = color_format;
+        v->PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+        v->PipelineRenderingCreateInfo.pNext = nullptr;
+        v->PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+        v->PipelineRenderingCreateInfo.pColorAttachmentFormats = &bd->PipelineColorFormat;
+    }
+#endif
+
+    ImGui_ImplVulkan_CreatePipeline(v->Device, v->Allocator, v->PipelineCache, v->RenderPass, v->MSAASamples, &bd->Pipeline, v->Subpass);
 }
 
 // Register a texture by creating a descriptor

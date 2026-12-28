@@ -23,6 +23,7 @@
 
 #include "../nvn.h"
 #include "../../platform.h"
+#include "../../platform/thread_name.h"
 #include "../../benchmark_perf.h"
 #include "../../rt.h"
 #include "vk.h"
@@ -32,14 +33,15 @@ static void snap_buf_put(uint8_t *b);  // (below: a list copy's buffer back to t
 typedef struct { int type; uint64_t a; void *p; uint64_t id; } Req;
 
 #define QN 4096  // requests in flight (a frame has a few dozen)
-static Req q[QN];
-static uint64_t q_head, q_tail;   // q_tail: next id to queue (ids start at 1), q_head: next to run
-static uint64_t q_done;           // the last id the render thread finished
-static int q_presents;            // PRESENT requests queued and not finished (the game's lead)
-static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
+// Separate producer (game thread) and consumer (render thread) hot cache lines.
+static _Alignas(64) Req q[QN];
+static _Alignas(64) uint64_t q_head, q_done;  // consumer-owned write cursor & last completed id
+static _Alignas(64) uint64_t q_tail;          // producer-owned write cursor
+static _Alignas(64) int q_presents;           // PRESENT requests queued and not finished (the game's lead)
+static _Alignas(64) pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t q_more = PTHREAD_COND_INITIALIZER, q_less = PTHREAD_COND_INITIALIZER;
-static pthread_mutex_t p_lock = PTHREAD_MUTEX_INITIALIZER;  // producers: an id, its list's fences and its push together
-pthread_t g_vk_render_thread;  // (also read by device.c renderer_present_count, many times a draw)
+static _Alignas(64) pthread_mutex_t p_lock = PTHREAD_MUTEX_INITIALIZER;  // producers: an id, its list's fences and its push together
+_Alignas(64) pthread_t g_vk_render_thread;  // (also read by device.c renderer_present_count, many times a draw)
 bool g_vk_render_started;
 static int on = -1;
 
@@ -48,9 +50,17 @@ static int on = -1;
 static int ahead = 1;
 
 // The render thread's work for its last frame (requests run between two presents, ns): the frame pacer's other half
-static uint64_t frame_work, last_frame_work, frame_cpu, last_frame_cpu;
+static _Alignas(64) uint64_t frame_work, frame_cpu, frame_sleep, frame_block_wait;  // render-thread accumulators
+static _Alignas(64) uint64_t last_frame_work, last_frame_cpu;                       // published atomics
 uint64_t vk_async_frame_work_ns(void) { return __atomic_load_n(&last_frame_work, __ATOMIC_RELAXED); }
 uint64_t vk_async_frame_cpu_ns(void) { return __atomic_load_n(&last_frame_cpu, __ATOMIC_RELAXED); }
+bool vk_async_is_render_thread(void);
+void vk_async_note_present_sleep_ns(uint64_t ns) {
+    if (ns && vk_async_is_render_thread()) frame_sleep += ns;
+}
+void vk_async_note_block_wait_ns(uint64_t ns) {
+    if (ns && vk_async_is_render_thread()) frame_block_wait += ns;
+}
 
 void kernel_blocking_begin(void);        // kernel.c: core 0 to the game's other threads while a guest thread waits here
 void kernel_blocking_end(void);
@@ -81,19 +91,32 @@ static uint64_t render_cpu_ns(void) {
 
 static void *render_main(void *arg) {
     (void)arg;
+    plat_set_thread_name("vk-render");
 #ifdef __ANDROID__
     vk_fp_thread("vk-render");  // (made from a game thread: its FPCR - device.c vk_fp_host)
 #endif
     extern void plat_thread_unpin(void);
     plat_thread_unpin();
 #ifdef __ANDROID__
+    extern int plat_cpu_affinity_mode(void);
+    extern uint32_t plat_cpu_affinity_epoch(void);
     extern void plat_render_thread_pin(void);
+    int aff_mode = plat_cpu_affinity_mode();
+    uint32_t aff_epoch = plat_cpu_affinity_epoch();
     plat_render_thread_pin();
 #endif
-    // Keep the established ADPF signal by default. CPU-only timing is an explicit experiment:
-    // excluding descheduling/waits can understate the work seen by Android's frequency governor.
+    // Keep the established ADPF signal by default on non-Mali GPUs. On Mali, strip blocking swapchain/fence
+    // waits from render_cpu so FIFO backpressure reports GPU load without falsely boosting big-cluster CPU clocks
+    // (LARECOMP_ADPF_STRIP_WAITS=0|1 overrides; LARECOMP_ADPF_CPU_TIME=1 uses CLOCK_THREAD_CPUTIME_ID).
     const char *timing = getenv("LARECOMP_ADPF_CPU_TIME");
     bool cpu_timing = timing && atoi(timing) != 0;
+#ifdef __ANDROID__
+    const char *strip_e = getenv("LARECOMP_ADPF_STRIP_WAITS");
+    extern bool vk_driver_is_mali(void);
+    bool strip_waits = (strip_e && *strip_e) ? (atoi(strip_e) != 0) : vk_driver_is_mali();
+#else
+    bool strip_waits = false;
+#endif
     pthread_mutex_lock(&q_lock);
     for (;;) {
         if (q_head == q_tail) vk_wd_set(WD_R_WAIT_GAME, 0);  // (freeze watchdog: where this thread is)
@@ -110,14 +133,36 @@ static void *render_main(void *arg) {
         if (r.type == REQ_EXEC || r.type == REQ_PRESENT) vk_tl(r.type == REQ_EXEC ? "render: list end" : "render: present end", r.id, 0);
         else if (r.type == REQ_FENCE) nvn_sync_set_seq(r.a, renderer_fence_seq());
         uint64_t elapsed = plat_now_ns() - t0;
-        frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : elapsed;
-        frame_work += elapsed;
+        uint64_t sleep_ns = frame_sleep <= elapsed ? frame_sleep : elapsed;
+        frame_sleep = 0;
+        uint64_t active_elapsed = elapsed - sleep_ns;
+        uint64_t block_ns = frame_block_wait <= active_elapsed ? frame_block_wait : active_elapsed;
+        frame_block_wait = 0;
+        uint64_t cpu_active = strip_waits ? (active_elapsed - block_ns) : active_elapsed;
+        frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : cpu_active;
+        frame_work += active_elapsed;
         if (r.type == REQ_PRESENT) {
             __atomic_store_n(&last_frame_work, frame_work, __ATOMIC_RELAXED);
             extern void plat_render_work(uint64_t work_ns, uint64_t target_ns);
             extern int fps_mode_now(void);
             __atomic_store_n(&last_frame_cpu, frame_cpu, __ATOMIC_RELAXED);
-            plat_render_work(frame_cpu, fps_mode_now() == 5 ? 8333333ull : 16666667ull);  // (ADPF: clocks for 60 fps on this thread too; 120 at 120)
+            plat_render_work(frame_cpu, vk_adpf_target_ns());  // mode-aware ADPF target matches exec thread
+            static int s_reapplied_name;
+            if (s_reapplied_name < 3) {
+                s_reapplied_name++;
+                plat_set_thread_name("vk-render");
+            }
+#ifdef __ANDROID__
+            {
+                int cur_mode = plat_cpu_affinity_mode();
+                uint32_t cur_epoch = plat_cpu_affinity_epoch();
+                if (cur_mode != aff_mode || cur_epoch != aff_epoch) {
+                    aff_mode = cur_mode;
+                    aff_epoch = cur_epoch;
+                    plat_render_thread_pin();
+                }
+            }
+#endif
             frame_work = frame_cpu = 0;
         }
         pthread_mutex_lock(&q_lock);
@@ -137,6 +182,7 @@ static uint64_t push(int type, uint64_t a, void *p) {
     }
     if (q_tail - q_head >= QN || (type == REQ_PRESENT && q_presents >= ahead)) {
         pthread_mutex_unlock(&q_lock);
+        uint64_t bt = bench_clock();
         WdMark wm = vk_wd_enter(WD_G_QUEUE_FULL, q_tail - q_head);
         kernel_blocking_begin();
         pthread_mutex_lock(&q_lock);
@@ -144,6 +190,9 @@ static uint64_t push(int type, uint64_t a, void *p) {
         pthread_mutex_unlock(&q_lock);
         kernel_blocking_end();
         vk_wd_leave(wm);
+#ifdef BP_ASYNC_QUEUE_NS
+        bench_elapsed(BP_ASYNC_QUEUE_NS, bt);
+#endif
         pthread_mutex_lock(&q_lock);
     }
     uint64_t id = ++q_tail;  // (ids 1, 2, ...: the request at index id - 1)
@@ -171,6 +220,7 @@ void vk_async_wait_id(uint64_t id) {
     bool done = q_done >= id;
     pthread_mutex_unlock(&q_lock);
     if (done) return;
+    uint64_t bt = bench_clock();
     WdMark wm = vk_wd_enter(WD_G_WAIT_ID, id);
     kernel_blocking_begin();
     pthread_mutex_lock(&q_lock);
@@ -178,6 +228,9 @@ void vk_async_wait_id(uint64_t id) {
     pthread_mutex_unlock(&q_lock);
     kernel_blocking_end();
     vk_wd_leave(wm);
+#ifdef BP_ASYNC_WAIT_NS
+    bench_elapsed(BP_ASYNC_WAIT_NS, bt);
+#endif
 }
 
 // Until every request queued so far has run (the render thread is idle after it).
@@ -188,6 +241,7 @@ void vk_async_drain(void) {
     bool done = q_done >= id;
     pthread_mutex_unlock(&q_lock);
     if (done) return;
+    uint64_t bt = bench_clock();
     WdMark wm = vk_wd_enter(WD_G_DRAIN, id);
     kernel_blocking_begin();
     pthread_mutex_lock(&q_lock);
@@ -195,6 +249,9 @@ void vk_async_drain(void) {
     pthread_mutex_unlock(&q_lock);
     kernel_blocking_end();
     vk_wd_leave(wm);
+#ifdef BP_ASYNC_DRAIN_NS
+    bench_elapsed(BP_ASYNC_DRAIN_NS, bt);
+#endif
 }
 
 // The freeze watchdog's look at the queue: no lock (the render thread may be stuck holding it), plain reads - a stale

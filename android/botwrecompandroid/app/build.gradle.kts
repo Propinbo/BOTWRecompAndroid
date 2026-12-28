@@ -38,6 +38,22 @@ android {
             cmake {
                 arguments += "-DQNN_SDK_ROOT=${qnn.replace('\\', '/')}"
                 arguments += "-DBOTW_GEN_DIR=${gen.get().asFile.resolve("inc").absolutePath.replace('\\', '/')}"
+                if (project.findProperty("larecompTabS11Silicon")?.toString()?.toBoolean() == true) {
+                    arguments += "-DLARECOMP_TABS11_SILICON=ON"
+                }
+                if (project.findProperty("larecompDimensity9500Silicon")?.toString()?.toBoolean() == true) {
+                    arguments += "-DLARECOMP_DIMENSITY9500_SILICON=ON"
+                }
+                if (project.findProperty("larecompPgoGenerate")?.toString()?.toBoolean() == true) {
+                    arguments += "-DLARECOMP_PGO_GENERATE=ON"
+                }
+                val pgoUse = project.findProperty("larecompPgoUse")?.toString()?.trim()
+                if (!pgoUse.isNullOrEmpty()) {
+                    arguments += "-DLARECOMP_PGO_USE=${pgoUse.replace('\\', '/')}"
+                }
+                if (project.findProperty("larecompPgoAllowStale")?.toString()?.toBoolean() == true) {
+                    arguments += "-DLARECOMP_PGO_ALLOW_STALE=ON"
+                }
             }
         }
     }

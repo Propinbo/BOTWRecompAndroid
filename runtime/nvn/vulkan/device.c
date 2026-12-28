@@ -19,15 +19,25 @@
 
 #include "../../benchmark_perf.h"
 #include "../../paths.h"
+#include "../../framepace.h"
+#include "../../platform/thread_name.h"
+#include "../../platform/pgo_hook.h"
+#include "mali_frame_pacer.h"
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
+#include "hdr_tonemap.h"
+#include "wide_gamut.h"
+#include "prerot_math.h"
 #include "s2nsr.h"
 #include "s2nfg.h"
 #include "dyn_vi.h"
 #include "warm_cache_fastpath.h"
 #include "timing_trace.h"
 #include "device_compat.h"
+#ifdef __ANDROID__
+#include "astc_pack.h"
+#endif
 #include "../output_scale.h"
 #include "../renderer.h"
 
@@ -112,6 +122,22 @@ static void create_instance(void) {
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "LARecomp",
                              .pEngineName = "LARecomp", .apiVersion = VK_API_VERSION_1_3};
+    uint32_t iec = 0;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &iec, NULL) == VK_SUCCESS && iec) {
+        VkExtensionProperties *iep = calloc(iec, sizeof *iep);
+        if (iep && vkEnumerateInstanceExtensionProperties(NULL, &iec, iep) == VK_SUCCESS) {
+            for (uint32_t j = 0; j < iec; j++) {
+                if (!strcmp(iep[j].extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
+                    bool dup = false;
+                    for (uint32_t k = 0; k < n_ext; k++) if (!strcmp(ext[k], VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) dup = true;
+                    if (!dup && n_ext < (uint32_t)(sizeof ext / sizeof ext[0])) ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
+                    g_vk.ext_swapchain_colorspace = true;
+                    break;
+                }
+            }
+        }
+        free(iep);
+    }
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
@@ -587,6 +613,8 @@ void vk_device_fault_probe(void) {
 // GPU) gives the vsync period and when earlier frames reached the screen; the pacer keeps each frame queued half a
 // vsync before one (backend_vsync_offset). LARECOMP_PACE_VSYNC=0: off, the extension not even enabled.
 static bool display_timing;
+bool vk_display_timing_on(void) { return display_timing; }
+static void android_update_auto_affinity(void);
 static bool g_driver_props;
 // Huawei Maleoon (vendor 0x19e5): classic render passes on Automatic. The 920C crashed in its vkCmdBeginRendering
 // on entering the world in all five #240 logs (0.5.3 with each 16-bit depth, 0.6.0 with copies instead of in-place
@@ -597,6 +625,8 @@ static bool dyn_render_maleoon_off(const char *no_dr_env, int setting) {
     bool v;
     return g_vk.props.vendorID == 0x19e5 && setting < 0 && !vk_compat_parse_env_bool(no_dr_env, &v);
 }
+#else
+bool vk_display_timing_on(void) { return false; }
 #endif
 
 static void create_device(void) {
@@ -790,7 +820,9 @@ static void create_device(void) {
     bool have_smf_ext = has_ext(ep, ne, VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME);
     bool have_rp2 = g_vk.api >= VK_API_VERSION_1_2 || has_ext(ep, ne, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
 #endif
+    bool have_hdr_metadata = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
     free(ep);
+    ep = NULL;
 
     // features the backend relies on (all present on current desktop drivers)
     VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -1011,6 +1043,8 @@ static void create_device(void) {
     b->dualSrcBlend = h->dualSrcBlend;
     b->fillModeNonSolid = h->fillModeNonSolid;
     b->samplerAnisotropy = h->samplerAnisotropy;
+    g_vk.aniso = h->samplerAnisotropy != VK_FALSE;
+    g_vk.max_aniso = g_vk.props.limits.maxSamplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
 #ifdef __ANDROID__
     b->textureCompressionASTC_LDR = h->textureCompressionASTC_LDR;  // (Adreno: the game's ASTC textures as they are)
@@ -1033,6 +1067,7 @@ static void create_device(void) {
     b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
 #ifdef __ANDROID__
     if (g_vk.api >= VK_API_VERSION_1_2) f12.shaderFloat16 = h12.shaderFloat16;
+    g_vk.shader_float16 = g_vk.api >= VK_API_VERSION_1_2 && h12.shaderFloat16 != VK_FALSE;
     // (and scalar block layout: Lossless.dll's SPIR-V isn't ours to check, so without it no frame generation)
     g_vk.lsfg_features = g_vk.api >= VK_API_VERSION_1_2 && h12.shaderFloat16 && h12.scalarBlockLayout &&
                          h->shaderStorageImageExtendedFormats &&
@@ -1189,6 +1224,7 @@ static void create_device(void) {
         f13.pipelineCreationCacheControl = pcc_enable_v13;
     LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
 #endif
+    if (have_hdr_metadata && n_ext < sizeof ext / sizeof ext[0]) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                   .queueCount = 1, .pQueuePriorities = &prio};
@@ -1215,6 +1251,7 @@ static void create_device(void) {
     }
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
 #endif
+    g_vk.ext_hdr_metadata = have_hdr_metadata && vkSetHdrMetadataEXT != NULL;
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
@@ -1291,6 +1328,7 @@ static void create_device(void) {
     g_pcache_loaded_bytes = sz;
 #ifdef __ANDROID__
     LOG("[vk-cache] %s: %zu KB\n", PCACHE_FILE, sz >> 10);
+    android_update_auto_affinity();
 #endif
     free(data);
 }
@@ -1335,7 +1373,9 @@ static size_t pcache_save(void) {
         return 0;
     }
     // (room for the pipelines made between the two calls: with sz bytes the driver answers VK_INCOMPLETE, no save)
-    sz += sz >> 4;
+    size_t headroom = sz >> 4;
+    if (headroom < 4u * 1024u * 1024u) headroom = 4u * 1024u * 1024u;
+    sz += headroom;
     size_t most = vk_backend_cache_read_limit(pcache_save_limit());
     if (sz > most) sz = most;
     void *data = malloc(sz);
@@ -1393,8 +1433,77 @@ bool vk_pipeline_cache_save_checked(size_t *out_written) {
 // ================================================================== swapchain
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
 #ifdef __ANDROID__
-static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120: made again when that changes)
-static bool want_fifo120(void) { return !getenv("LARECOMP_VK_PRESENT") && g_settings.present_fifo < 0 && fps_mode_now() == 5; }
+static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120 or Mali 120 Hz pacer: made again when that changes)
+static bool want_fifo120(void) {
+    if (getenv("LARECOMP_VK_PRESENT") || g_settings.present_fifo >= 0) return false;
+    return fps_mode_now() == 5 || (vk_mali_40fps_pacer_env_on() && framepace_wants_120hz());
+}
+static MaliFramePacer g_mali_pacer;
+static _Atomic uint32_t g_mali_pacer_recenter_gen;
+static uint32_t g_mali_pacer_applied_recenter_gen;
+static MaliPacerRefreshGuard g_pacer_refresh_guard;
+static _Atomic bool g_pacer_120hz_disengaged;
+static bool g_mali_pacer_logged;
+static bool sc_for_120hz_fifo;
+static _Atomic uint64_t g_mali_pacer_step_ns;
+static uint64_t vs_anchor, vs_period, vs_delay;
+static _Atomic uint64_t vs_period_ts_ns;
+static bool vs_fit;
+static uint8_t vs_recover_left;  // bounded fast-reprobe budget after transient 120 Hz -> LTPO 48 Hz drop
+bool vk_mali_40fps_pacer_env_on(void) {
+    static _Atomic int env = -2;
+    int e = atomic_load_explicit(&env, memory_order_relaxed);
+    if (e == -2) {
+        const char *v = getenv("LARECOMP_MALI_40FPS_PACER");
+        e = (!v || !*v) ? -1 : (atoi(v) != 0 ? 1 : 0);
+        atomic_store_explicit(&env, e, memory_order_relaxed);
+    }
+    return e >= 0 ? e > 0 : vk_driver_is_mali();
+}
+bool vk_mali_120hz_pacer_live(void) {
+    if (!vk_mali_40fps_pacer_env_on()) return false;
+    float dm_hz = plat_live_display_hz();
+    if (dm_hz >= 20.0f && (dm_hz < 108.0f || dm_hz > 132.0f)) return false;
+    return framepace_wants_120hz() && !atomic_load_explicit(&g_pacer_120hz_disengaged, memory_order_acquire);
+}
+uint64_t vk_mali_pacer_step_ns(void) {
+    return atomic_load_explicit(&g_mali_pacer_step_ns, memory_order_relaxed);
+}
+void vk_mali_pacer_recenter(void) {
+    atomic_fetch_add_explicit(&g_mali_pacer_recenter_gen, 1, memory_order_release);
+}
+static void reset_pacer_timing_state(void) {
+    if (g_mali_pacer.frames_paced > 0) {
+        LOG("[pace] mali pacer stats: frames=%llu shifts=%llu pullbacks=%llu late=%llu slip=%llu net=%d\n",
+            (unsigned long long)g_mali_pacer.frames_paced, (unsigned long long)g_mali_pacer.phase_shift_count,
+            (unsigned long long)g_mali_pacer.phase_pullback_count, (unsigned long long)g_mali_pacer.resync_late_count,
+            (unsigned long long)g_mali_pacer.slip_resync_count, g_mali_pacer.net_phase_steps);
+    }
+    mali_pacer_reset(&g_mali_pacer);
+    g_mali_pacer_applied_recenter_gen = atomic_load_explicit(&g_mali_pacer_recenter_gen, memory_order_acquire);
+    g_pacer_refresh_guard = (MaliPacerRefreshGuard){0};
+    atomic_store_explicit(&g_pacer_120hz_disengaged, false, memory_order_release);
+    g_mali_pacer_logged = false;
+    atomic_store_explicit(&g_mali_pacer_step_ns, 0, memory_order_relaxed);
+    __atomic_store_n(&vs_anchor, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vs_period, 0, __ATOMIC_RELAXED);
+    atomic_store_explicit(&vs_period_ts_ns, 0, memory_order_relaxed);
+    __atomic_store_n(&vs_delay, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vs_fit, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&vs_recover_left, 0, __ATOMIC_RELAXED);
+    vk_late_latch_reset();
+}
+static bool mali_40fps_pacer_active(void) {
+    extern int vk_framegen_status(const char **why);
+    float dm_hz = plat_live_display_hz();
+    if (dm_hz >= 20.0f && (dm_hz < 108.0f || dm_hz > 132.0f)) return false;
+    return vk_mali_40fps_pacer_env_on() && g_nmodules > 0 && g_game_version >= 182 &&
+           framepace_on() && framepace_wants_120hz() && vk_framegen_status(NULL) <= 0 &&
+           !atomic_load_explicit(&g_pacer_120hz_disengaged, memory_order_acquire);
+}
+RT_ON_RESET(mali_pacer_reboot_reset) {
+    reset_pacer_timing_state();
+}
 #endif
 static VkPresentModeKHR present_mode(void) {
     // MAILBOX by default: the game paces itself (vi.c's emulated 60 Hz vsync), and with FIFO every submission
@@ -1413,7 +1522,9 @@ static VkPresentModeKHR present_mode(void) {
     }
     // (Frame rate 120, Automatic: FIFO - its queue holds the frame the pacer runs ahead, nvn/objects.c; with MAILBOX a
     // frame queued is replaced by the next and a late one shows late)
-    g_sc_fifo120 = !e && g_settings.present_fifo < 0 && fps_mode_now() == 5;
+    bool want_mali40_fifo = vk_mali_40fps_pacer_env_on() && framepace_wants_120hz();
+    sc_for_120hz_fifo = !e && g_settings.present_fifo < 0 && want_mali40_fifo;
+    g_sc_fifo120 = (!e && g_settings.present_fifo < 0 && fps_mode_now() == 5) || sc_for_120hz_fifo;
     if (g_sc_fifo120) fifo = true;
 #endif
     VkPresentModeKHR want = fifo ? VK_PRESENT_MODE_FIFO_KHR
@@ -1496,6 +1607,148 @@ static void swapchain_surface_lost(VkSwapchainKHR old) {
 }
 #endif
 
+static int s_sc_built_want_mode = -1;
+static int s_sc_built_want_gamut = -1;
+#ifdef __ANDROID__
+static VkSurfaceTransformFlagBitsKHR s_sc_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#endif
+
+#ifdef __ANDROID__
+static float vk_hdr_desired_headroom(float pw) {
+    float want_peak = settings_eff_hdr_peak_nits();
+    return pw > 1.0f ? (want_peak / pw) : 1.0f;
+}
+
+static int vk_hdr_pw_profile_id(void) {
+    static int pw_profile = -1;
+    if (pw_profile < 0) {
+        const char *env = getenv("LARECOMP_HDR_PW_PROFILE");
+        if (env && !strcmp(env, "proxdr")) pw_profile = VK_HDR_PW_PROFILE_PROXDR;
+        else if (env && !strcmp(env, "default")) pw_profile = VK_HDR_PW_PROFILE_DEFAULT;
+        else {
+            char mfg[PROP_VALUE_MAX] = {0};
+            __system_property_get("ro.product.manufacturer", mfg);
+            if (!strcasecmp(mfg, "OPPO") || !strcasecmp(mfg, "OnePlus") || !strcasecmp(mfg, "realme"))
+                pw_profile = VK_HDR_PW_PROFILE_PROXDR;
+            else
+                pw_profile = VK_HDR_PW_PROFILE_DEFAULT;
+        }
+        LOG("[hdr] auto paper white profile: %s\n",
+            pw_profile == VK_HDR_PW_PROFILE_PROXDR ? "proxdr (203-275 nits)" : "default (140-225 nits)");
+    }
+    return pw_profile;
+}
+#endif
+
+static bool vk_hdr_metadata_env_enabled(void) {
+    static int md_en = -1;
+    if (md_en < 0) {
+        const char *e = getenv("LARECOMP_HDR_METADATA");
+        md_en = e ? (atoi(e) != 0) : 1;
+    }
+    return md_en != 0;
+}
+
+static float vk_hdr_effective_peak(float pw, int want_mode) {
+    float peak = settings_eff_hdr_peak_nits();
+#ifdef __ANDROID__
+    float ratio = plat_hdr_sdr_ratio();
+    float panel_max = plat_hdr_max_nits();
+    static int ignore_ratio = -1;
+    if (ignore_ratio < 0) {
+        const char *ign = getenv("LARECOMP_HDR_IGNORE_RATIO");
+        ignore_ratio = (ign && atoi(ign) != 0) ? 1 : 0;
+    }
+    if (panel_max > 0.0f && peak > panel_max) peak = panel_max;
+    float user_peak = peak;
+    if (!ignore_ratio && (want_mode == HDR_AUTO || want_mode == HDR_PQ10) && ratio > 1.05f) {
+        float ratio_peak = pw * ratio;
+        if (ratio_peak < peak) peak = ratio_peak;
+        float floor_nits = fmaxf(pw * 3.0f, 600.0f);
+        if (floor_nits > user_peak) floor_nits = user_peak;
+        if (peak < floor_nits) peak = floor_nits;
+    }
+    (void)want_mode;
+    if (peak < 280.0f) peak = 280.0f;
+#else
+    (void)pw; (void)want_mode;
+    if (peak < 600.0f) peak = 600.0f;
+#endif
+    if (peak > 1600.0f) peak = 1600.0f;
+    return peak;
+}
+
+static VkHdrAutoPwState g_hdr_auto_pw;
+static _Atomic uint32_t s_resume_fr_gen;
+static float s_hdr_applied_md_peak;
+
+static float vk_hdr_resolve_paper_white(bool force_snap) {
+    if (!settings_eff_hdr_paper_white_auto()) {
+        g_hdr_auto_pw.initialized = false;
+        return settings_eff_hdr_paper_white();
+    }
+#ifdef __ANDROID__
+    float norm = plat_display_brightness_norm();
+    if (norm < 0.0f) return settings_eff_hdr_paper_white();
+    static uint32_t last_res_gen, last_snap_gen;
+    uint32_t res_gen = atomic_load_explicit(&s_resume_fr_gen, memory_order_acquire);
+    uint32_t snap_gen = plat_display_brightness_snap_gen();
+    bool snap = force_snap || !g_hdr_auto_pw.initialized || (res_gen != last_res_gen) || (snap_gen != last_snap_gen);
+    last_res_gen = res_gen;
+    last_snap_gen = snap_gen;
+    int pw_profile = vk_hdr_pw_profile_id();
+    float pw = vk_hdr_auto_pw_update_profile(&g_hdr_auto_pw, norm, plat_now_ns(), snap, pw_profile);
+    static float last_logged_pw = -1.0f;
+    if (snap || fabsf(pw - last_logged_pw) >= 4.9f) {
+        LOG("[hdr] auto paper white -> %.0f nits (brightness=%.0f%%, snap=%d)\n",
+            pw, norm * 100.0f, snap ? 1 : 0);
+        last_logged_pw = pw;
+    }
+    return pw;
+#else
+    (void)force_snap;
+    return settings_eff_hdr_paper_white();
+#endif
+}
+
+static float vk_hdr_resolve_metadata_peak(float pw, float shader_peak) {
+#ifdef __ANDROID__
+    return vk_hdr_metadata_peak(pw, shader_peak, plat_hdr_sdr_ratio(), plat_display_brightness_norm(), vk_hdr_pw_profile_id());
+#else
+    (void)pw;
+    return shader_peak;
+#endif
+}
+
+static void vk_apply_hdr_metadata(float pw, float peak) {
+    g_vk.hdr_applied_paper_white = pw;
+    g_vk.hdr_applied_peak = peak;
+    float md_peak = vk_hdr_resolve_metadata_peak(pw, peak);
+    s_hdr_applied_md_peak = md_peak;
+#ifdef __ANDROID__
+    static bool s_win_hdr_on = false;
+    if (g_vk.hdr_active || s_win_hdr_on) {
+        float headroom = vk_hdr_desired_headroom(pw);
+        plat_set_window_hdr(g_vk.hdr_active, g_vk.hdr_active ? headroom : 0.0f);
+        s_win_hdr_on = g_vk.hdr_active;
+    }
+#endif
+    if (!g_vk.swapchain || !g_vk.hdr_active || !g_vk.ext_hdr_metadata || !vkSetHdrMetadataEXT || !vk_hdr_metadata_env_enabled())
+        return;
+    VkHdrMetadataEXT md = {
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .displayPrimaryRed = {0.708f, 0.292f},
+        .displayPrimaryGreen = {0.170f, 0.797f},
+        .displayPrimaryBlue = {0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = md_peak,
+        .minLuminance = 0.0001f,
+        .maxContentLightLevel = md_peak,
+        .maxFrameAverageLightLevel = pw,
+    };
+    vkSetHdrMetadataEXT(g_vk.dev, 1, &g_vk.swapchain, &md);
+}
+
 static void create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
 #ifdef __ANDROID__
@@ -1539,24 +1792,31 @@ static void create_swapchain(void) {
 #ifdef __ANDROID__
     VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, NULL));
     if (!nf) FATAL("Vulkan driver reports no display surface formats. Check the selected driver.\n");
-    VkSurfaceFormatKHR fmts[64];
-    if (nf > 64) nf = 64;
+    VkSurfaceFormatKHR fmts[128];
+    if (nf > 128) nf = 128;
     VkResult format_result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
     if ((format_result != VK_SUCCESS && format_result != VK_INCOMPLETE) || !nf)
         FATAL("Vulkan surface format query failed: %d.\n", format_result);
+    bool panel_hdr = plat_hdr_supported();
+    float sdr_ratio = plat_hdr_sdr_ratio();
 #else
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, NULL);
-    VkSurfaceFormatKHR fmts[64];
-    if (nf > 64) nf = 64;
+    VkSurfaceFormatKHR fmts[128];
+    if (nf > 128) nf = 128;
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
+    bool panel_hdr = true;
+    float sdr_ratio = 1.0f;
 #endif
-    // scanout shows the bytes the game wrote (see the raw views in the present pass): a UNORM swapchain like Metal's
-    VkSurfaceFormatKHR sf = fmts[0];
+    int want_hdr_mode = settings_eff_hdr_mode();
+    int want_gamut = settings_eff_color_gamut();
+    VkSurfaceFormatKHR sf = {0};
+    uint8_t hdr_kind = vk_select_display_surface_format(fmts, nf, want_hdr_mode, want_gamut,
+                                                        g_vk.ext_swapchain_colorspace, panel_hdr, &sf);
+    s_sc_built_want_mode = want_hdr_mode;
+    s_sc_built_want_gamut = want_gamut;
 #ifdef __ANDROID__
-    if (nf == 1 && sf.format == VK_FORMAT_UNDEFINED) sf.format = VK_FORMAT_B8G8R8A8_UNORM;
+    s_sc_transform = transform;
 #endif
-    for (uint32_t i = 0; i < nf; i++)
-        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;  // (asked for: the driver may make more, up to VK_MAX_SWAP_IMAGES)
@@ -1601,30 +1861,58 @@ static void create_swapchain(void) {
 #endif
     if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
     g_vk.sc_format = sf.format;
+    g_vk.sc_colorspace = sf.colorSpace;
+    g_vk.hdr_swapchain_kind = hdr_kind;
+    g_vk.hdr_active = (hdr_kind == VK_HDR_SC_HDR10_PQ || hdr_kind == VK_HDR_SC_SCRGB);
+    g_vk.wcg_sdr_active = (hdr_kind == VK_HDR_SC_SDR_P3);
     g_vk.sc_extent = ext;
+    float pw = vk_hdr_resolve_paper_white(true);
+    float peak = vk_hdr_effective_peak(pw, want_hdr_mode);
+    vk_apply_hdr_metadata(pw, peak);
+    vk_imgui_backend_refresh();
+    LOG("[vk-hdr] mode=%d gamut=%d active=%d wcg_sdr=%d kind=%u fmt=%d cs=%d paper_white=%.0f peak=%.0f md_peak=%.0f sdr_ratio=%.2f metadata=%d ext_cs=%d fmts=%u\n",
+        want_hdr_mode, want_gamut, g_vk.hdr_active ? 1 : 0, g_vk.wcg_sdr_active ? 1 : 0, (unsigned)hdr_kind,
+        (int)sf.format, (int)sf.colorSpace, pw, peak, s_hdr_applied_md_peak, sdr_ratio,
+        (g_vk.ext_hdr_metadata && vk_hdr_metadata_env_enabled()) ? 1 : 0, g_vk.ext_swapchain_colorspace ? 1 : 0, nf);
 #ifdef __ANDROID__
     VK_CHECK(vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, NULL));
     if (g_vk.sc_count > VK_MAX_SWAP_IMAGES)
         FATAL("Driver created %u swapchain images; renderer supports at most %d.\n", g_vk.sc_count, VK_MAX_SWAP_IMAGES);
     VK_CHECK(vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, g_vk.sc_images));
     if (prerot) {
-        for (uint32_t i = 0; i < g_vk.sc_count; i++) {
-            prerot_img[i] = g_vk.sc_images[i];
-            VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = prerot_img[i],
-                                        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
-                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-            VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &prerot_view[i]));
-            VkImageCreateInfo ci2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = sf.format,
-                                     .extent = {ext.width, ext.height, 1}, .mipLevels = 1, .arrayLayers = 1,
-                                     .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
-            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-            VK_CHECK(vmaCreateImage(g_vk.vma, &ci2, &ai, &g_vk.sc_images[i], &prerot_mem[i], NULL));
+        static int direct_e = -2;
+        if (direct_e == -2) {
+            const char *de = getenv("LARECOMP_DIRECT_PREROT");
+            direct_e = (de && *de) ? (atoi(de) != 0 ? 1 : 0) : (vk_gpu_is_mali_g1_ultra() ? 1 : 0);
         }
-        prerot_n = g_vk.sc_count;
-        LOG("[vk] pre-rotation: window images %ux%u (transform %#x, turn %d), drawn at %ux%u\n", real_ext.width,
-            real_ext.height, transform, prerot_mode, ext.width, ext.height);
+        bool use_direct = direct_e != 0;
+        if (use_direct) {
+            g_vk.direct_prerot_mode = prerot_mode;
+            prerot_n = 0;
+            LOG("[vk] direct pre-rotation: window images %ux%u (transform %#x, turn %d), logical %ux%u (0 offscreen blit)\n",
+                real_ext.width, real_ext.height, transform, prerot_mode, ext.width, ext.height);
+        } else {
+            g_vk.direct_prerot_mode = 0;
+            for (uint32_t i = 0; i < g_vk.sc_count; i++) {
+                prerot_img[i] = g_vk.sc_images[i];
+                VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = prerot_img[i],
+                                            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
+                                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &prerot_view[i]));
+                VkImageCreateInfo ci2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = sf.format,
+                                         .extent = {ext.width, ext.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+                VK_CHECK(vmaCreateImage(g_vk.vma, &ci2, &ai, &g_vk.sc_images[i], &prerot_mem[i], NULL));
+            }
+            prerot_n = g_vk.sc_count;
+            LOG("[vk] pre-rotation: window images %ux%u (transform %#x, turn %d), drawn at %ux%u\n", real_ext.width,
+                real_ext.height, transform, prerot_mode, ext.width, ext.height);
+        }
+    } else {
+        g_vk.direct_prerot_mode = 0;
     }
 #else
     g_vk.sc_count = VK_MAX_SWAP_IMAGES;
@@ -1636,7 +1924,11 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.sc_views[i]));
     }
+#ifdef __ANDROID__
+    LOG("[vk] swapchain ready: mode %d, asked %u, got %u images\n", ci.presentMode, count, g_vk.sc_count);
+#endif
 }
+
 
 static void recreate_swapchain(void) {
 #ifdef __ANDROID__
@@ -1668,66 +1960,124 @@ static void android_create_surface(struct ANativeWindow *aw) {
 // Frame rate 40 / 45 (#207, #216): between 30 and 60, at a rate the screen shows evenly - 40 fps is three vsyncs at
 // 120 Hz, 45 two at 90 Hz; at 60 Hz neither is (25 / 16.7 ms frames), so 30 there. The POCO F7 Ultra's system kept
 // its 120 Hz when asked for 45 fps content (2026-11-03): the screen's own rate decides, read once a second.
+static _Atomic uint32_t s_resume_fr_gen;
 static int between_for(float hz) { return hz > 110 ? 40 : hz > 80 ? 45 : hz > 50 ? 30 : 45; }
+double vk_display_hz(void);
 
 int vk_between_fps(void) {
-    static int fps = 45;
-    static uint64_t next;
+    if (vk_mali_120hz_pacer_live()) return 40;
+    static _Atomic int fps = 45;
+    static _Atomic uint64_t next;
+    static _Atomic uint32_t last_dm_gen;
     uint64_t now = SDL_GetTicksNS();
-    if (now >= next) {
-        next = now + 1000000000ull;
-        const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
-        float hz = m ? m->refresh_rate : 0;
-        int f = between_for(hz);
-        if (f != fps) LOG("[vk] Frame rate 40 / 45: %d fps on a %.0f Hz screen\n", f, hz);
-        fps = f;
+    uint64_t nxt = atomic_load_explicit(&next, memory_order_relaxed);
+    uint32_t dm_gen = plat_live_display_hz_gen();
+    uint32_t prev_gen = atomic_load_explicit(&last_dm_gen, memory_order_relaxed);
+    bool disengaged = atomic_load_explicit(&g_pacer_120hz_disengaged, memory_order_acquire);
+    if (now >= nxt || dm_gen != prev_gen || (disengaged && atomic_load_explicit(&fps, memory_order_relaxed) == 40)) {
+        atomic_store_explicit(&next, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&last_dm_gen, dm_gen, memory_order_relaxed);
+        float hz = (float)vk_display_hz();
+        int f = hz > 0.0f ? between_for(hz) : 30;
+        int prev = atomic_load_explicit(&fps, memory_order_relaxed);
+        if (f != prev) LOG("[vk] Frame rate 40 / 45: %d fps on a %.0f Hz screen\n", f, hz);
+        atomic_store_explicit(&fps, f, memory_order_relaxed);
+        return f;
     }
-    return fps;
+    return atomic_load_explicit(&fps, memory_order_relaxed);
 }
 
 // ... and the one the window asks for (android_frame_rate): from the fastest rate the screen offers, not the current
 // one - HyperOS keeps a game at 60 Hz on a 120 Hz screen until it asks for more, so from the current rate 40 / 45 fell
 // to 30 and never asked (POCO F7 Pro, 2026-11-15). The frame rate itself still follows the screen's rate
 // (vk_between_fps): 30 until the system switches, and on a system that won't.
-static int vk_between_target(void) {
-    static int fps;
-    if (!fps) {
-        extern float plat_max_refresh_hz(void);
-        float hz = plat_max_refresh_hz();
-        fps = hz > 0 ? between_for(hz) : -1;
+int vk_between_target(void) {
+    static _Atomic int s_fps;
+    int fps = atomic_load_explicit(&s_fps, memory_order_relaxed);
+    if (fps > 0) return fps;
+    extern float plat_max_refresh_hz(void);
+    float hz = plat_max_refresh_hz();
+    if (hz > 0.0f) {
+        fps = between_for(hz);
+        atomic_store_explicit(&s_fps, fps, memory_order_relaxed);
         LOG("[vk] Frame rate 40 / 45: the screen offers up to %.0f Hz\n", hz);
+        return fps;
     }
-    return fps > 0 ? fps : vk_between_fps();
+    const SDL_DisplayMode *m = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : NULL;
+    return m && m->refresh_rate > 0 ? between_for(m->refresh_rate) : 30;
 }
 
-// (hle/benchmark.c) the screen's refresh rate now
+// (hle/benchmark.c) the screen's live refresh rate now
 double vk_display_hz(void) {
-    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+    float dm_hz = plat_live_display_hz();
+    uint64_t dm_ns = plat_live_display_hz_ns();
+    uint64_t vp = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+    uint64_t vp_ns = atomic_load_explicit(&vs_period_ts_ns, memory_order_relaxed);
+    if (dm_hz >= 20.0f && (vp == 0 || dm_ns > vp_ns + 50000000ull)) return (double)dm_hz;
+    if (vp >= 4000000ull && vp <= 50000000ull) return 1e9 / (double)vp;
+    if (dm_hz >= 20.0f) return (double)dm_hz;
+    const SDL_DisplayMode *m = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : NULL;
     return m ? m->refresh_rate : 0;
 }
 
 // ... and while it's set the window says so (40 or 45 fps content): a system that can switch to a rate where it's even
 // may (a 120 Hz screen that offers 90 for 45). Frame rate 20 or 30: 60 Hz. Otherwise the system's own choice again.
 // Asked again for a new window (from the background).
+
+void vk_android_on_resume(void) {
+    atomic_fetch_add_explicit(&s_resume_fr_gen, 1, memory_order_release);
+    plat_cpu_reapply_affinity();
+#ifdef __ELF__
+    extern void audio_on_resume(void) __attribute__((weak));
+    if (audio_on_resume) audio_on_resume();
+#endif
+    LOG("[android] resume: reset 120Hz/pacer/affinity/ADPF/audio\n");
+}
+
+static void android_update_auto_affinity(void) {
+    if (!g_vk.phys) return;
+    extern bool vk_adreno_8xx(const char *name);
+    int fm = fps_mode_now(), env_fps = framepace_env_target_fps();
+    bool mali_high_fps = vk_driver_is_mali() && (fm == 4 || fm == 2 || env_fps == 40 || env_fps == 60);
+    bool oryon_turnip = vk_driver_is_turnip() && plat_cpu_is_dual_6plus2() && vk_adreno_8xx(g_vk.props.deviceName);
+    // Empirical SM-X730 (Dimensity 9400+ 4+3+1 shared-L3) A/B showed mode 1 (shared big cluster cpu4-7,
+    // workers isolated on cpu0-3) beats mode 2 on both Kakariko (96.55% <=3V) and Zora (91.66% <=3V).
+    plat_cpu_set_auto_affinity(mali_high_fps ? 1 : oryon_turnip ? 3 : 0);
+}
+
 static void android_frame_rate(struct ANativeWindow *aw) {
+    android_update_auto_affinity();
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
-    float want = fps_mode_now() == 4 && vk_between_target() != 30 ? (float)vk_between_target() : 0.0f;
-    // (Frame rate 120: the screen's 120 Hz - HyperOS keeps a game at 60 Hz until it asks, and FIFO then held the frames
-    // to 60; hle/framepace.c framepace_120_ok offers 120 only where the screen has it)
-    if (fps_mode_now() == 5) want = 120.0f;
-    // (Frame rate 30 or 20, fixed: 60 Hz, which shows both evenly. The POCO F7 Ultra drew 3.64 W with its screen at 120 Hz
-    // against 3.47 at 60, off the charger, Hateno at 30 fps, 2026-12-27. The system decides: HyperOS takes the request and
-    // stays at 120 - 60 and 120 both show 60 evenly - on that phone (HyperOS 4) and on a Redmi Note 12 Pro+ (HyperOS 2);
-    // no other brand tried. 60, not 30: a screen that goes down to 30 Hz would show the touches late. LARECOMP_HZ30=0: not
-    // asked, as before; LARECOMP_AB=<n>:hz30: not asked on side B)
-    if (fps_mode_now() == 1 || fps_mode_now() == 3) {
+    static float asked_pref_hz = -1;
+    static float cached_max_hz;
+    static uint32_t last_fr_gen;
+    uint32_t fr_gen = atomic_load_explicit(&s_resume_fr_gen, memory_order_acquire);
+    if (fr_gen != last_fr_gen) {
+        last_fr_gen = fr_gen;
+        asked_aw = NULL;
+        asked = -1;
+        asked_pref_hz = -1;
+        cached_max_hz = 0.0f;
+        reset_pacer_timing_state();
+    }
+    bool wants_120 = framepace_wants_120hz();
+    bool fg = false;
+    bool mali_60_cfg = vk_driver_is_mali() && (fps_mode_now() == 2 || framepace_env_target_fps() == 60);
+    if (mali_60_cfg && cached_max_hz <= 0.0f) {
+        cached_max_hz = plat_max_refresh_hz();
+    }
+    bool lock_120_display = wants_120 || (mali_60_cfg && cached_max_hz >= 115.0f);
+    float want = lock_120_display ? 120.0f
+               : fps_mode_now() == 5 ? 120.0f
+               : (fps_mode_now() == 4 && vk_between_target() != 30) ? (float)vk_between_target() : 0.0f;
+    // (Frame rate 30 or 20, fixed: 60 Hz, which shows both evenly. LARECOMP_HZ30=0: not asked.)
+    if (!lock_120_display && (fps_mode_now() == 1 || fps_mode_now() == 3)) {
         extern int vk_ab(const char *what);
         static int hz30 = -1;
         if (hz30 < 0) hz30 = !getenv("LARECOMP_HZ30") || atoi(getenv("LARECOMP_HZ30")) != 0;
         if (hz30 && vk_ab("hz30") != 1) want = 60.0f;
     }
-    bool fg = false;
     {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
         // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh
         // between its frames, nothing was generated (ROG Phone 8, 165 Hz screen; lsfg_present.c's refresh cap). The
@@ -1738,7 +2088,15 @@ static void android_frame_rate(struct ANativeWindow *aw) {
             int base = fps_mode_fps();  // (120 x 2 fits no phone screen: none generated, the menu says so)
             int mult = vk_nfg_on() ? 2 : g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
             want = (float)(base * mult), fg = true;
+            lock_120_display = false;
         }
+    }
+    if (lock_120_display && !fg) {
+        if (aw != asked_aw || asked_pref_hz != 120.0f) {
+            if (plat_set_preferred_display_hz(120.0f)) asked_pref_hz = 120.0f;
+        }
+    } else if (asked_pref_hz > 0.0f) {
+        if (plat_set_preferred_display_hz(0.0f)) asked_pref_hz = 0.0f;
     }
     if (aw == asked_aw && want == asked) return;
     // (libnativewindow's, looked up, not linked. Android 12+: with the change strategy ALWAYS - the plain call changes
@@ -1752,11 +2110,12 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         set_rate = lib ? (int (*)(struct ANativeWindow *, float, int8_t))dlsym(lib, "ANativeWindow_setFrameRate") : NULL;
         set_rate2 = lib ? (int (*)(struct ANativeWindow *, float, int8_t, int8_t))dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy") : NULL;
     }
-    int8_t compat = want > 0 && !fg ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE  // (generated: at least that rate)
-                                    : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
+    // Always request 120 Hz (NEVER 40 Hz!) with FIXED_SOURCE when locking LTPO panels for 40 (1:3) or 60 (1:2) FPS.
+    int8_t compat = (want > 0 && !fg) ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                                      : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
     int r = set_rate2 ? set_rate2(aw, want, compat, 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */)
           : set_rate ? set_rate(aw, want, compat) : -1;
-    if (want != asked) LOG("[vk] the window asks for %.0f fps content (%d)\n", want, r);
+    if (want != asked) LOG("[vk] the window asks for %.0f fps content (compat %d, rc %d)\n", want, compat, r);
     asked_aw = aw, asked = want;
 }
 
@@ -1765,7 +2124,7 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     if (!aw) { surface_lost = true; return false; }
     android_frame_rate(aw);
     if (aw == surface_aw && !surface_lost && g_vk.swapchain && want_fifo120() != g_sc_fifo120) {
-        LOG("[vk] Frame rate 120 %s: the swapchain made again (%s)\n", want_fifo120() ? "on" : "off",
+        LOG("[vk] 120 Hz FIFO pacing %s: the swapchain made again (%s)\n", want_fifo120() ? "on" : "off",
             want_fifo120() ? "FIFO" : "the usual present mode");
         recreate_swapchain();
     }
@@ -1852,6 +2211,29 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     int sw = w, sh = h;
     bool b_flip = false;
 #endif
+    {
+        int want_hdr_mode = settings_eff_hdr_mode();
+        int want_gamut = settings_eff_color_gamut();
+        bool gamut_sc_changed = (!g_vk.hdr_active && s_sc_built_want_gamut >= 0 &&
+                                 ((want_gamut != 0) != (s_sc_built_want_gamut != 0)));
+        if (g_vk.swapchain && ((s_sc_built_want_mode >= 0 && want_hdr_mode != s_sc_built_want_mode) || gamut_sc_changed)) {
+            recreate_swapchain();
+        } else if (g_vk.swapchain && g_vk.hdr_active) {
+            float pw = vk_hdr_resolve_paper_white(false);
+            float peak = vk_hdr_effective_peak(pw, want_hdr_mode);
+            float md_peak = vk_hdr_resolve_metadata_peak(pw, peak);
+            if (fabsf(pw - g_vk.hdr_applied_paper_white) >= 0.5f || fabsf(peak - g_vk.hdr_applied_peak) >= 1.0f ||
+                fabsf(md_peak - s_hdr_applied_md_peak) >= 5.0f) {
+                float prev_pw = g_vk.hdr_applied_paper_white;
+                vk_apply_hdr_metadata(pw, peak);
+                if (fabsf(pw - prev_pw) >= 0.5f) vk_imgui_backend_refresh();
+#ifdef __ANDROID__
+                LOG("[vk-hdr] headroom update: pw=%.0f peak=%.0f md_peak=%.0f sdr_ratio=%.2f\n",
+                    pw, peak, md_peak, plat_hdr_sdr_ratio());
+#endif
+            }
+        }
+    }
     if (!g_vk.swapchain || b_flip || (uint32_t)sw != g_vk.sc_extent.width || (uint32_t)sh != g_vk.sc_extent.height)
         recreate_swapchain();
     if (!g_vk.swapchain) return false;
@@ -1877,11 +2259,14 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     const uint64_t acquire_ns = 1000000000ull;
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_ACQUIRE, 0);  // (freeze watchdog)
-    if (render_start) s->acquire = plat_now_ns();
+    uint64_t acq_t0 = plat_now_ns();
+    if (render_start) s->acquire = acq_t0;
 #endif
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
-    if (render_start) s->acquired = plat_now_ns();
+    uint64_t acq_t1 = plat_now_ns();
+    if (acq_t1 > acq_t0) vk_async_note_block_wait_ns(acq_t1 - acq_t0);
+    if (render_start) s->acquired = acq_t1;
     vk_wd_leave(wd_mark);
 #endif
     if (r == VK_TIMEOUT || r == VK_NOT_READY) {
@@ -1895,9 +2280,12 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
 #ifdef __ANDROID__
         s->render = 0;  // A retry would combine multiple acquires with swapchain reconstruction.
         wd_mark = vk_wd_enter(WD_R_ACQUIRE, 1);
+        acq_t0 = plat_now_ns();
 #endif
         r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
+        acq_t1 = plat_now_ns();
+        if (acq_t1 > acq_t0) vk_async_note_block_wait_ns(acq_t1 - acq_t0);
         vk_wd_leave(wd_mark);
 #endif
         if (r == VK_TIMEOUT || r == VK_NOT_READY) { LOG("[vk] still no window image: frame skipped\n"); return false; }
@@ -1915,7 +2303,8 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                     .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                                     .clearValue.color.float32 = {clear[0], clear[1], clear[2], clear[3]}};
-    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
+    VkExtent2D draw_ext = g_vk.direct_prerot_mode ? (VkExtent2D){g_vk.sc_extent.height, g_vk.sc_extent.width} : g_vk.sc_extent;
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, draw_ext}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) {
 #ifdef __ANDROID__
@@ -1925,8 +2314,8 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
         vk_frame_end(NULL);
         return false;
     }
-    VkViewport vp = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
-    VkRect2D sc = {{0, 0}, g_vk.sc_extent};
+    VkViewport vp = {0, 0, (float)draw_ext.width, (float)draw_ext.height, 0, 1};
+    VkRect2D sc = {{0, 0}, draw_ext};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
     cur_frame.ok = true;
@@ -1948,21 +2337,51 @@ void vk_frame_resume(void) {
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                     .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
+    VkExtent2D draw_ext = g_vk.direct_prerot_mode ? (VkExtent2D){g_vk.sc_extent.height, g_vk.sc_extent.width} : g_vk.sc_extent;
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, draw_ext}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
-    VkViewport vp = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
-    VkRect2D sc = {{0, 0}, g_vk.sc_extent};
+    VkViewport vp = {0, 0, (float)draw_ext.width, (float)draw_ext.height, 0, 1};
+    VkRect2D sc = {{0, 0}, draw_ext};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
 }
 
 VkExtent2D vk_frame_extent(void) { return g_vk.sc_extent; }
+void vk_frame_size(uint32_t *w, uint32_t *h) {
+    if (w) *w = g_vk.sc_extent.width;
+    if (h) *h = g_vk.sc_extent.height;
+}
 void *vk_frame_cmd(void) { return (void *)vk_cmd(); }
 
+static float fp16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t out;
+    if (e == 0) {
+        if (m == 0) out = s;
+        else {
+            e = 127 - 14;
+            while ((m & 0x400u) == 0) { m <<= 1; e--; }
+            m &= 0x3FFu;
+            out = s | (e << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        out = s | 0x7F800000u | (m << 13);
+    } else {
+        out = s | ((e + (127 - 15)) << 23) | (m << 13);
+    }
+    float f;
+    memcpy(&f, &out, sizeof f);
+    return f;
+}
+
 static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
-    uint32_t w = g_vk.sc_extent.width, h = g_vk.sc_extent.height;
-    *out = vk_readback((uint64_t)w * h * 4);
+    uint32_t w = g_vk.direct_prerot_mode ? g_vk.sc_extent.height : g_vk.sc_extent.width;
+    uint32_t h = g_vk.direct_prerot_mode ? g_vk.sc_extent.width : g_vk.sc_extent.height;
+    uint64_t bpp = g_vk.sc_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
+    *out = vk_readback((uint64_t)w * h * bpp);
     image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy rg = {.bufferOffset = out->off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                             .imageExtent = {w, h, 1}};
@@ -1975,10 +2394,51 @@ static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
 // (when the latest timed frame reached the screen), the vsync period, and the time from the game's hand-over of a
 // frame to its queueBuffer (the median of the last 9: after a load the render thread's backlog runs to tens of ms,
 // and an average of it kept moving for seconds after), ns. vs_fit: the latest frame reached the screen on the grid.
-static uint64_t vs_anchor, vs_period, vs_delay;
-static bool vs_fit;
 static uint32_t present_id;
 static uint64_t present_asked;  // when the game's thread handed over the frame being presented (vk_present_now)
+
+static void poll_past_presents(uint64_t p) {
+    VkPastPresentationTimingGOOGLE past[16];
+    uint64_t a = 0, a_margin = 0;
+    uint32_t a_id = 0;
+    VkResult pr = VK_SUCCESS;
+    int iters = 0;
+    do {
+        uint32_t n = (uint32_t)(sizeof past / sizeof past[0]);
+        pr = vkGetPastPresentationTimingGOOGLE(g_vk.dev, g_vk.swapchain, &n, past);
+        if (pr < 0) break;
+        if (g_benchmark) {
+            for (uint32_t i = 0; i < n; i++) bench_present_actual(past[i].presentID, past[i].actualPresentTime);
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            if (past[i].actualPresentTime > a) {
+                a = past[i].actualPresentTime;
+                a_id = past[i].presentID;
+                a_margin = past[i].presentMargin;
+            }
+        }
+    } while (pr == VK_INCOMPLETE && ++iters < 16);
+    uint64_t cur_anchor = __atomic_load_n(&vs_anchor, __ATOMIC_RELAXED);
+    if (a <= cur_anchor) return;
+    if (mali_40fps_pacer_active()) {
+        uint64_t shifts_before = g_mali_pacer.phase_shift_count;
+        uint64_t pb_before = g_mali_pacer.phase_pullback_count;
+        mali_pacer_observe_present_ex(&g_mali_pacer, a_id, a, a_margin, p, true);
+        if (g_mali_pacer.phase_shift_count > shifts_before || g_mali_pacer.phase_pullback_count > pb_before) {
+            static uint64_t logged_shifts;
+            if (logged_shifts++ < 24)
+                LOG("[pace] mali 120Hz phase %s (shifts=%llu, net=%d, pullbacks=%llu)\n",
+                    g_mali_pacer.phase_shift_count > shifts_before ? "escape +1 VSync" : "pullback -1 VSync",
+                    (unsigned long long)g_mali_pacer.phase_shift_count, g_mali_pacer.net_phase_steps,
+                    (unsigned long long)g_mali_pacer.phase_pullback_count);
+        }
+    }
+    if (cur_anchor && p) {
+        uint64_t r = (a - cur_anchor) % p;
+        __atomic_store_n(&vs_fit, (r < p - r ? r : p - r) < p / 8, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&vs_anchor, a, __ATOMIC_RELAXED);
+}
 
 static void vsync_update(uint64_t queued) {
     uint64_t asked = present_asked, d = asked && queued > asked ? queued - asked : 0;
@@ -1996,27 +2456,50 @@ static void vsync_update(uint64_t queued) {
         }
         __atomic_store_n(&vs_delay, s[n / 2], __ATOMIC_RELAXED);
     }
-    uint64_t p = vs_period;
-    if (present_id % 32 == 1 || !p || !vs_fit) {  // (about once a second: the panel's rate may change)
+    uint64_t p = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+    uint8_t rec = __atomic_load_n(&vs_recover_left, __ATOMIC_RELAXED);
+    static uint32_t last_dm_gen;
+    uint32_t dm_gen = plat_live_display_hz_gen();
+    bool dm_changed = dm_gen != last_dm_gen;
+    if (present_id % 16 == 1 || !p || !__atomic_load_n(&vs_fit, __ATOMIC_RELAXED) || rec > 0 || dm_changed) {
+        last_dm_gen = dm_gen;
         VkRefreshCycleDurationGOOGLE rc;
         if (vkGetRefreshCycleDurationGOOGLE(g_vk.dev, g_vk.swapchain, &rc) == VK_SUCCESS)
             p = rc.refreshDuration >= 4000000 && rc.refreshDuration <= 50000000 ? rc.refreshDuration : 0;
-        uint64_t was = vs_period;  // (the period is measured: it moves by microseconds)
+        uint64_t was = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);  // (the period is measured: it moves by microseconds)
         if (!p != !was || (p > was ? p - was : was - p) > was / 100) LOG("[pace] display vsync %.3f ms\n", p / 1e6);
         __atomic_store_n(&vs_period, p, __ATOMIC_RELAXED);
+        atomic_store_explicit(&vs_period_ts_ns, plat_now_ns(), memory_order_relaxed);
+        if (mali_pacer_valid_period(p, true)) {
+            rec = 0;
+        } else if (mali_pacer_valid_period(was, true) && p && !mali_pacer_valid_period(p, true)) {
+            rec = 12;
+        } else if (rec > 0) {
+            rec--;
+        }
+        __atomic_store_n(&vs_recover_left, rec, __ATOMIC_RELAXED);
+        if (vk_mali_40fps_pacer_env_on() && framepace_wants_120hz()) {
+            bool was_dis = g_pacer_refresh_guard.disengaged;
+            bool ok120 = mali_pacer_refresh_guard_update(&g_pacer_refresh_guard, p, plat_live_display_hz());
+            atomic_store_explicit(&g_pacer_120hz_disengaged, !ok120, memory_order_release);
+            if (!was_dis && !ok120) {
+                mali_pacer_reset(&g_mali_pacer);
+                g_mali_pacer_logged = false;
+                atomic_store_explicit(&g_mali_pacer_step_ns, 0, memory_order_relaxed);
+                vk_late_latch_reset();
+                LOG("[pace] live refresh dropped to %.1f Hz: disengaging 120Hz 1:3 pacer (graceful fallback)\n",
+                    vk_display_hz());
+            } else if (was_dis && ok120) {
+                mali_pacer_reset(&g_mali_pacer);
+                g_mali_pacer_logged = false;
+                LOG("[pace] live refresh restored to %.1f Hz: re-engaging 120Hz 1:3 pacer\n", vk_display_hz());
+            }
+        }
+#ifdef __ELF__
+    { extern void bench_trace_note_refresh(double, uint64_t) __attribute__((weak)); if (bench_trace_note_refresh) if (g_benchmark) bench_trace_note_refresh(vk_display_hz(), p); }
+#endif
     }
-    VkPastPresentationTimingGOOGLE past[8];
-    uint32_t n = 8;
-    if (vkGetPastPresentationTimingGOOGLE(g_vk.dev, g_vk.swapchain, &n, past) < 0) n = 0;  // (INCOMPLETE: the newest 8)
-    if (g_benchmark) for (uint32_t i = 0; i < n; i++) bench_present_actual(past[i].presentID, past[i].actualPresentTime);
-    uint64_t a = 0;
-    for (uint32_t i = 0; i < n; i++) if (past[i].actualPresentTime > a) a = past[i].actualPresentTime;
-    if (a <= vs_anchor) return;
-    if (vs_anchor && p) {
-        uint64_t r = (a - vs_anchor) % p;
-        __atomic_store_n(&vs_fit, (r < p - r ? r : p - r) < p / 8, __ATOMIC_RELAXED);
-    }
-    __atomic_store_n(&vs_anchor, a, __ATOMIC_RELAXED);
+    poll_past_presents(p);
 }
 
 bool backend_vsync_offset(uint64_t t, uint64_t grid, int64_t *off, uint64_t *period) {
@@ -2135,6 +2618,20 @@ static bool late_give(uint32_t img, uint64_t hold) {
 void vk_queue_lock(bool lock) { (void)lock; }
 #endif
 
+void vk_device_wait_idle_safe(void) {
+    if (!g_vk.dev) return;
+#ifdef __ANDROID__
+    late_flush();
+    WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 0);
+#endif
+    vk_queue_lock(true);
+    vkDeviceWaitIdle(g_vk.dev);
+    vk_queue_lock(false);
+#ifdef __ANDROID__
+    vk_wd_leave(wd_mark);
+#endif
+}
+
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
 void vk_frame_end(const char *shot_path) {
     if (!cur_frame.ok) return;
@@ -2145,10 +2642,25 @@ void vk_frame_end(const char *shot_path) {
     VkCommandBuffer cb = vk_cmd();
     vk_end_rendering(cb);
     VkSpan shot = {0};
-    if (shot_path) save_window_image(cb, &shot);
+    uint32_t shot_w = 0, shot_h = 0;
+    VkFormat shot_fmt = VK_FORMAT_UNDEFINED;
+    VkColorSpaceKHR shot_cs = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    uint8_t shot_hdr_kind = VK_HDR_SC_NONE;
+    int shot_rot = 0;
+    float shot_pw = 140.0f;
+    if (shot_path) {
+        shot_w = g_vk.sc_extent.width;
+        shot_h = g_vk.sc_extent.height;
+        shot_fmt = g_vk.sc_format;
+        shot_cs = g_vk.sc_colorspace;
+        shot_hdr_kind = g_vk.hdr_swapchain_kind;
+        shot_rot = g_vk.direct_prerot_mode;
+        shot_pw = g_vk.hdr_applied_paper_white > 1.0f ? g_vk.hdr_applied_paper_white : 140.0f;
+        save_window_image(cb, &shot);
+    }
     uint32_t img = cur_frame.image;
 #ifdef __ANDROID__
-    if (prerot && img < prerot_n) {
+    if (prerot && !g_vk.direct_prerot_mode && img < prerot_n) {
         image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         image_barrier(cb, prerot_img[img], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = prerot_view[img],
@@ -2195,6 +2707,50 @@ void vk_frame_end(const char *shot_path) {
         if (display_timing) when.desiredPresentTime = g_present_at;
         else if (g_present_at > plat_now_ns()) plat_sleep_until_ns(g_present_at);
         g_present_at = 0;
+    } else if (mali_40fps_pacer_active()) {
+        uint32_t rgen = atomic_load_explicit(&g_mali_pacer_recenter_gen, memory_order_acquire);
+        if (rgen != g_mali_pacer_applied_recenter_gen) {
+            g_mali_pacer_applied_recenter_gen = rgen;
+            mali_pacer_recenter(&g_mali_pacer);
+        }
+        uint64_t vp = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+        if (display_timing) poll_past_presents(vp);
+        static int s_pacer_gpu_hyst = -1;
+        if (s_pacer_gpu_hyst < 0) {
+            const char *e = getenv("LARECOMP_MALI_PACER_GPU_HYST");
+            s_pacer_gpu_hyst = (e && *e) ? (atoi(e) != 0) : (vk_gpu_is_mali_g1_ultra() ? 1 : 0);
+        }
+        if (s_pacer_gpu_hyst) {
+            extern double vk_frame_gpu_ms(void);
+            mali_pacer_note_gpu_ms(&g_mali_pacer, vk_frame_gpu_ms());
+        }
+        uint64_t desired = mali_pacer_next_present_ex(&g_mali_pacer, plat_now_ns(), vp, framepace_target(),
+                                                      display_timing, when.presentID, framepace_wants_120hz());
+        uint64_t step_ns = g_mali_pacer.vsync_period_ns && g_mali_pacer.last_divisor
+                               ? (uint64_t)g_mali_pacer.last_divisor * g_mali_pacer.vsync_period_ns : 0;
+        atomic_store_explicit(&g_mali_pacer_step_ns, step_ns, memory_order_relaxed);
+        if (!g_mali_pacer_logged) {
+            g_mali_pacer_logged = true;
+            LOG("[pace] mali 120Hz 1:3/1:4 pacer active (display_timing=%d, vsync=%.3f ms, div=%u)\n",
+                display_timing, g_mali_pacer.vsync_period_ns / 1e6, g_mali_pacer.last_divisor);
+        }
+        if (desired) {
+            if (display_timing) {
+                when.desiredPresentTime = desired;
+            } else {
+                uint64_t st0 = plat_now_ns();
+                if (desired > st0) {
+                    WdMark sleep_wd = vk_wd_enter(WD_R_QUEUE_PRESENT, present_id);
+                    plat_sleep_until_ns(desired);
+                    vk_wd_leave(sleep_wd);
+                    uint64_t st1 = plat_now_ns();
+                    extern void vk_async_note_present_sleep_ns(uint64_t ns);
+                    if (st1 > st0) vk_async_note_present_sleep_ns(st1 - st0);
+                }
+            }
+        }
+    } else if (atomic_load_explicit(&g_mali_pacer_step_ns, memory_order_relaxed) != 0) {
+        atomic_store_explicit(&g_mali_pacer_step_ns, 0, memory_order_relaxed);
     }
     uint64_t queued = plat_now_ns();
 #endif
@@ -2205,8 +2761,10 @@ void vk_frame_end(const char *shot_path) {
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
     vk_queue_lock(false);
 #ifdef __ANDROID__
+    uint64_t pres_ret_ns = plat_now_ns();
+    if (pres_ret_ns > queued) vk_async_note_block_wait_ns(pres_ret_ns - queued);
     if (s) {
-        s->returned = plat_now_ns();
+        s->returned = pres_ret_ns;
         s->present = queued;
     }
     vk_wd_leave(wd_mark);
@@ -2214,21 +2772,153 @@ void vk_frame_end(const char *shot_path) {
         bench_present_queue_stages(when.presentID, present_asked, s);
     if (display_timing && r >= 0) vsync_update(queued);
     if (trace_start) vk_timing_trace_wait(VK_TIMING_PRESENT, SDL_GetTicksNS() - trace_start);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();  // (SUBOPTIMAL: every frame of an unrotated swapchain)
-    else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost = true;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();
+    else if (r == VK_SUBOPTIMAL_KHR && prerot) {
+        // Live 180-degree landscape flip (ROTATE_90 <-> ROTATE_270) keeps logical WxH unchanged and reports
+        // SUBOPTIMAL; recreate when currentTransform actually changes so HWC direct scanout stays engaged.
+        static uint32_t s_subopt_check;
+        if ((++s_subopt_check & 15u) == 1u) {
+            VkSurfaceCapabilitiesKHR cur_caps;
+            if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &cur_caps) == VK_SUCCESS &&
+                cur_caps.currentTransform != s_sc_transform)
+                recreate_swapchain();
+        }
+    } else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost = true;
 #else
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
 #endif
     cur_frame.ok = false;
     if (shot_path) {
         vk_wait_seq(seq);
-        uint32_t w = g_vk.sc_extent.width, h = g_vk.sc_extent.height;
-        vk_readback_ready((uint64_t)w * h * 4);
-        uint8_t *px = shot.ptr;
-        bool bgr = g_vk.sc_format == VK_FORMAT_B8G8R8A8_UNORM || g_vk.sc_format == VK_FORMAT_B8G8R8A8_SRGB;
-        for (uint64_t i = 0; bgr && i < (uint64_t)w * h; i++) { uint8_t t = px[i * 4]; px[i * 4] = px[i * 4 + 2]; px[i * 4 + 2] = t; }
-        for (uint64_t i = 0; i < (uint64_t)w * h; i++) px[i * 4 + 3] = 255;
-        vk_save_png(shot_path, px, w, h);
+        uint32_t w = shot_w, h = shot_h;
+        uint64_t npix = (uint64_t)w * h;
+        uint64_t bpp = shot_fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
+        vk_readback_ready(npix * bpp);
+        if (shot_hdr_kind == VK_HDR_SC_SDR_P3) {
+            uint8_t *rgba8 = malloc(npix * 4);
+            if (rgba8) {
+                bool is_10bit = (shot_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || shot_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+                bool bgr = (shot_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || shot_fmt == VK_FORMAT_B8G8R8A8_UNORM || shot_fmt == VK_FORMAT_B8G8R8A8_SRGB);
+                uint64_t outside_709 = 0;
+                for (uint64_t i = 0; i < npix; i++) {
+                    uint64_t si = shot_rot ? vk_prerot_src_pixel_index(shot_rot, w, h, (uint32_t)(i % w), (uint32_t)(i / w)) : i;
+                    float pr, pg, pb;
+                    if (is_10bit) {
+                        uint32_t v = ((const uint32_t *)shot.ptr)[si];
+                        uint32_t c0 = v & 0x3FFu, c1 = (v >> 10) & 0x3FFu, c2 = (v >> 20) & 0x3FFu;
+                        pr = vk_hdr_srgb_to_linear((float)(bgr ? c2 : c0) / 1023.0f);
+                        pg = vk_hdr_srgb_to_linear((float)c1 / 1023.0f);
+                        pb = vk_hdr_srgb_to_linear((float)(bgr ? c0 : c2) / 1023.0f);
+                    } else {
+                        const uint8_t *p = (const uint8_t *)shot.ptr + si * 4;
+                        pr = vk_hdr_srgb_to_linear((float)p[bgr ? 2 : 0] / 255.0f);
+                        pg = vk_hdr_srgb_to_linear((float)p[1] / 255.0f);
+                        pb = vk_hdr_srgb_to_linear((float)p[bgr ? 0 : 2] / 255.0f);
+                    }
+                    float c7[3];
+                    vk_wcg_p3_to_rec709(pr, pg, pb, c7);
+                    if (c7[0] < -0.005f || c7[1] < -0.005f || c7[2] < -0.005f ||
+                        c7[0] > 1.005f || c7[1] > 1.005f || c7[2] > 1.005f) outside_709++;
+                    rgba8[i * 4 + 0] = vk_hdr_linear_to_srgb_u8(c7[0]);
+                    rgba8[i * 4 + 1] = vk_hdr_linear_to_srgb_u8(c7[1]);
+                    rgba8[i * 4 + 2] = vk_hdr_linear_to_srgb_u8(c7[2]);
+                    rgba8[i * 4 + 3] = 255;
+                }
+                LOG("[wcg-shot] fmt=%d cs=%d pct_outside_709=%.2f%%\n",
+                    (int)shot_fmt, (int)shot_cs, npix ? 100.0 * (double)outside_709 / (double)npix : 0.0);
+                vk_save_png(shot_path, rgba8, w, h);
+                free(rgba8);
+            }
+        } else if (shot_hdr_kind != VK_HDR_SC_NONE) {
+            uint8_t *rgba8 = malloc(npix * 4);
+            if (rgba8) {
+                float pw = shot_pw;
+                float peak_nits = 0.0f;
+                double sum_nits = 0.0;
+                uint64_t gt_pw = 0;
+                uint32_t hist[2001] = {0};
+                bool bgr10 = shot_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+                for (uint64_t i = 0; i < npix; i++) {
+                    uint64_t si = shot_rot ? vk_prerot_src_pixel_index(shot_rot, w, h, (uint32_t)(i % w), (uint32_t)(i / w)) : i;
+                    float r709 = 0.0f, g709 = 0.0f, b709 = 0.0f, l_nits = 0.0f;
+                    if (shot_fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                        const uint16_t *p = (const uint16_t *)shot.ptr + si * 4;
+#ifdef __ANDROID__
+                        float sc_nits = pw;
+#else
+                        float sc_nits = 80.0f;
+#endif
+                        float r0 = fp16_to_f32(p[0]), g0 = fp16_to_f32(p[1]), b0 = fp16_to_f32(p[2]);
+                        float rr = (!isfinite(r0) ? (isnan(r0) ? 0.0f : 65504.0f) : fmaxf(r0, 0.0f)) * sc_nits;
+                        float gg = (!isfinite(g0) ? (isnan(g0) ? 0.0f : 65504.0f) : fmaxf(g0, 0.0f)) * sc_nits;
+                        float bb = (!isfinite(b0) ? (isnan(b0) ? 0.0f : 65504.0f) : fmaxf(b0, 0.0f)) * sc_nits;
+                        l_nits = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
+                        float m_nits = fmaxf(rr, fmaxf(gg, bb));
+                        if (m_nits > l_nits) l_nits = 0.5f * (l_nits + m_nits);
+                        r709 = rr / pw; g709 = gg / pw; b709 = bb / pw;
+                    } else {
+                        uint32_t v = ((const uint32_t *)shot.ptr)[si];
+                        uint32_t c0 = v & 0x3FFu, c1 = (v >> 10) & 0x3FFu, c2 = (v >> 20) & 0x3FFu;
+                        float r20 = vk_hdr_pq_eotf((float)(bgr10 ? c2 : c0) / 1023.0f) * 10000.0f;
+                        float g20 = vk_hdr_pq_eotf((float)c1 / 1023.0f) * 10000.0f;
+                        float b20 = vk_hdr_pq_eotf((float)(bgr10 ? c0 : c2) / 1023.0f) * 10000.0f;
+                        l_nits = 0.2627f * r20 + 0.6780f * g20 + 0.0593f * b20;
+                        float m_nits = fmaxf(r20, fmaxf(g20, b20));
+                        if (m_nits > l_nits) l_nits = 0.5f * (l_nits + m_nits);
+                        r709 = (1.6604910f * r20 - 0.5876411f * g20 - 0.0728499f * b20) / pw;
+                        g709 = (-0.1245505f * r20 + 1.1328999f * g20 - 0.0083494f * b20) / pw;
+                        b709 = (-0.0181508f * r20 - 0.1005789f * g20 + 1.1187297f * b20) / pw;
+                    }
+                    if (!isfinite(l_nits) || l_nits < 0.0f) l_nits = 0.0f;
+                    if (l_nits > peak_nits) peak_nits = l_nits;
+                    if (l_nits > pw * 1.05f) gt_pw++;
+                    sum_nits += l_nits;
+                    int bin = l_nits >= 2000.0f ? 2000 : (int)l_nits;
+                    hist[bin]++;
+                    float mx = fmaxf(r709, fmaxf(g709, b709));
+                    if (mx > 0.8f) {
+                        float scale = (0.8f + 0.2f * ((mx - 0.8f) / ((mx - 0.8f) + 1.0f))) / mx;
+                        r709 *= scale; g709 *= scale; b709 *= scale;
+                    }
+                    rgba8[i * 4 + 0] = vk_hdr_linear_to_srgb_u8(r709);
+                    rgba8[i * 4 + 1] = vk_hdr_linear_to_srgb_u8(g709);
+                    rgba8[i * 4 + 2] = vk_hdr_linear_to_srgb_u8(b709);
+                    rgba8[i * 4 + 3] = 255;
+                }
+                uint64_t target = (npix * 99) / 100, acc = 0;
+                int p99_nits = 0;
+                for (int b_i = 0; b_i <= 2000; b_i++) {
+                    acc += hist[b_i];
+                    if (acc >= target) { p99_nits = b_i; break; }
+                }
+                LOG("[hdr-shot] fmt=%d cs=%d peak_nits=%.1f p99_nits=%d mean_nits=%.1f pct_gt_pw=%.2f%%\n",
+                    (int)shot_fmt, (int)shot_cs, peak_nits, p99_nits,
+                    npix ? sum_nits / (double)npix : 0.0, npix ? 100.0 * (double)gt_pw / (double)npix : 0.0);
+                vk_save_png(shot_path, rgba8, w, h);
+                free(rgba8);
+            }
+        } else {
+            uint8_t *px = shot.ptr;
+            bool bgr = shot_fmt == VK_FORMAT_B8G8R8A8_UNORM || shot_fmt == VK_FORMAT_B8G8R8A8_SRGB;
+            if (shot_rot) {
+                uint8_t *rot_out = malloc(npix * 4);
+                if (rot_out) {
+                    for (uint64_t i = 0; i < npix; i++) {
+                        uint64_t si = vk_prerot_src_pixel_index(shot_rot, w, h, (uint32_t)(i % w), (uint32_t)(i / w));
+                        rot_out[i * 4 + 0] = px[si * 4 + (bgr ? 2 : 0)];
+                        rot_out[i * 4 + 1] = px[si * 4 + 1];
+                        rot_out[i * 4 + 2] = px[si * 4 + (bgr ? 0 : 2)];
+                        rot_out[i * 4 + 3] = 255;
+                    }
+                    vk_save_png(shot_path, rot_out, w, h);
+                    free(rot_out);
+                }
+            } else {
+                for (uint64_t i = 0; bgr && i < npix; i++) { uint8_t t = px[i * 4]; px[i * 4] = px[i * 4 + 2]; px[i * 4 + 2] = t; }
+                for (uint64_t i = 0; i < npix; i++) px[i * 4 + 3] = 255;
+                vk_save_png(shot_path, px, w, h);
+            }
+        }
     }
 }
 
@@ -2457,6 +3147,21 @@ void backend_present(NvnTexture *t) {
         widescreen_set_factor((float)shape);
         renderer_set_scale((float)sx, (float)sy);
         renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
+        renderer_set_shadow_scale((float)settings_eff_shadow_scale());
+        {
+            float ssao_s = settings_eff_ssao_scale();
+            if (ssao_s > 1.01f) {
+                float max_hsx = (float)os.sx * 1920.0f / 800.0f;
+                float max_hsy = (float)os.sy * 1080.0f / 450.0f;
+                float hsx = fminf((float)os.scene_sx * ssao_s, max_hsx);
+                float hsy = fminf((float)os.scene_sy * ssao_s, max_hsy);
+                if (hsx > 16384.0f / 800.0f) hsx = 16384.0f / 800.0f;
+                if (hsy > 16384.0f / 450.0f) hsy = 16384.0f / 450.0f;
+                renderer_set_ssao_scale(hsx, hsy, hsx * 2.0f, hsy * 2.0f);
+            } else {
+                renderer_set_ssao_scale((float)os.scene_sx, (float)os.scene_sy, 1.0f, 1.0f);
+            }
+        }
         VkCommandBuffer cb = vk_cmd();
         float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
         memcpy(g_shot_crop, crop, sizeof crop);
@@ -2475,7 +3180,24 @@ void backend_present(NvnTexture *t) {
         static long win_shot = -1;
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
+#ifdef __ANDROID__
+        char bench_shot[1200] = "";
+        extern bool benchmark_take_shot_path(char *dst, size_t cap);
+        extern void benchmark_shot_done(bool ok);
+        bool is_bench_shot = g_benchmark && benchmark_take_shot_path(bench_shot, sizeof bench_shot);
+        const char *end_shot = is_bench_shot ? (swapchain_readback ? bench_shot : NULL) : (shot ? "build/window.png" : NULL);
+        vk_frame_end(end_shot);
+        if (is_bench_shot) {
+            bool end_ok = swapchain_readback ? access(bench_shot, F_OK) == 0 : false;
+            if (!swapchain_readback) {
+                renderer_save_texture_tex(b, bench_shot);
+                end_ok = access(bench_shot, F_OK) == 0;
+            }
+            benchmark_shot_done(end_ok);
+        }
+#else
         vk_frame_end(shot ? "build/window.png" : NULL);
+#endif
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
 #ifdef __ANDROID__
         if (after) vk_nfg_record();  // (its GPU work, behind the game's frame)
@@ -2807,6 +3529,13 @@ void vk_shaders_init(void);
 
 // exit() from any thread: let the GPU finish, keep the pipeline cache, then end the process without the DLL
 // teardown (driver / validation-layer threads can stall it for minutes while the game's threads still run).
+#ifdef __ANDROID__
+bool vk_astc_pack_bg_watch(void *user, SDL_Event *e) {
+    (void)user;
+    if (e && e->type == SDL_EVENT_DID_ENTER_BACKGROUND) vk_astc_pack_drain_and_flush();
+    return true;
+}
+#endif
 static void quick_exit_handler(void) {
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
@@ -2828,8 +3557,13 @@ static void quick_exit_handler(void) {
         vk_pipeline_cache_save();
     }
     if (trace) LOG("[vk] exit: terminating\n");
+#ifdef __ANDROID__
+    vk_astc_pack_drain_and_flush();
+    vk_astc_pack_report("exit");
+#endif
     fflush(stdout);
     fflush(stderr);
+    pgo_hook_flush_on_exit();
 #if defined(_WIN32) || defined(__linux__)
     plat_terminate();
 #endif
@@ -2914,8 +3648,18 @@ unsigned vk_background_count(void) { return g_background_count; }
 static void pcache_save_background(void);
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true), pcache_save_background();
-    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) g_background_count++, nvn_background(false);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+        g_background_count++;
+        nvn_background(true);
+        audio_on_background(true);
+        pcache_save_background();
+    } else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) {
+        g_background_count++;
+        nvn_background(false);
+        audio_on_background(false);
+    } else if (e->type == SDL_EVENT_AUDIO_DEVICE_REMOVED) {
+        audio_on_device_removed();
+    }
     return true;
 }
 #endif
@@ -2928,6 +3672,12 @@ void ui_window_init(void) {
     SDL_AddEventWatch(background_watch, NULL);
 #endif
     settings_load();
+#ifdef __ANDROID__
+    {
+        extern bool vk_astc_pack_bg_watch(void *user, SDL_Event *e);
+        SDL_AddEventWatch(vk_astc_pack_bg_watch, NULL);
+    }
+#endif
 #ifdef __ANDROID__
     {   // Driver compatibility (the start screen's Settings > Prelaunch): applied before the driver loads
         extern void android_log_file(bool on);
@@ -3228,6 +3978,19 @@ bool vk_driver_is_mali(void) {
     return cur >= 0 ? cur > 0 : g_vk.props.vendorID == 0x13B5;
 }
 
+// Explicit Mali-G1-Ultra (MT6993 / deviceID 0xe8800010) predicate so G1-Ultra r54p1+ driver guardrails never
+// alter validated Mali-G925 (r49p1) or Adreno/Turnip behavior.
+bool vk_gpu_is_mali_g1_ultra(void) {
+    static _Atomic int g1 = -1;
+    int cur = atomic_load_explicit(&g1, memory_order_relaxed);
+    if (cur < 0 && g_vk.phys) {
+        cur = (vk_driver_is_mali() &&
+               (g_vk.props.deviceID == 0xe8800010u || strstr(g_vk.props.deviceName, "Mali-G1") != NULL)) ? 1 : 0;
+        atomic_store_explicit(&g1, cur, memory_order_relaxed);
+    }
+    return cur > 0;
+}
+
 // Texture slots queued for the render thread (objects.c SlotReg): every device, low-RAM and Mali first, then the rest.
 bool vk_slot_async_default(void) { return true; }
 #endif
@@ -3311,6 +4074,9 @@ static void pcs_save_if_grown(bool now) {
 }
 static void *pcache_saver(void *a) {
     (void)a;
+#ifdef __ANDROID__
+    plat_set_thread_name("vk-pcache");
+#endif
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
     for (;;) {
         pthread_mutex_lock(&pcs_lock);
