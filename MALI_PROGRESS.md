@@ -4,6 +4,7 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-28). Query sele
 
 ## Table of Contents
 
+- [2026-12-28] oppo-plg110-stage-s16-aot-pso — Stage S16 `upstream/main` (`45c203c`) Rebase (`#861` v2 Pack + 12 Locales), Universal Start-Screen AOT Vulkan PSO Precompiler, `EDS3` Collapse, `No-Vanish` Guard & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-28] pr-wave-2a-plain-bugfixes — Phase 2 Wave 2A Single-Concern Plain Bugfix PRs (`#866`, `#867`, `#868`), 9-Lens Review Hardening, `PLG110` Verification & Clean Closure of `#853`–`#856` (DONE)
 - [2026-12-28] pr-852-merged-and-upstream-sync — PR `#852` Merge Audit, `#861` v2 Shader Pack Review, `#853`–`#856` Split Assessment, `pr-bulk-1` Cleanup & `main` Sync (`45c203c`) (DONE)
 - [2026-12-27] oppo-plg110-stage-s15-wcg-and-opt — Stage S15 Wide Color Gamut (`HDR10` + `10-bit SDR Display P3`), Bidirectional Direct Pre-Rotate, `FP16` Post-Shaders, 64-bit `CRC32C` WT & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
@@ -22,6 +23,34 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-28). Query sele
 - [2026-12-13] sm-x730-stage-s6-v071-lecture-visuals — SM-X730 Stage S6 (`v0.7.1-beta`), Visual Pack, Lecture Auto-Suspend & Fresh `ThinLTO+PGO` Deploy (COMPLETE)
 - [2026-12-10] sm-x730-s5-main-hdrfix — SM-X730 Upstream Main Rebase (`v0.6.4-beta`), HDR10/PQ-SGSR1 Visual Fixes, SFU Opt & Eco PGO Redeploy (COMPLETE)
 - Historical Archive Digest (2026-10-30 to 2026-12-08)
+
+---
+
+## [2026-12-28] oppo-plg110-stage-s16-aot-pso — Stage S16 `upstream/main` (`45c203c`) Rebase (`#861` v2 Pack + 12 Locales), Universal Start-Screen AOT Vulkan PSO Precompiler, `EDS3` Collapse, `No-Vanish` Guard & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
+
+- **Rebase & Universal Start-Screen AOT PSO Architecture ([REPORT.md](.mali/silicon-9500/s16_aot_pso_plan/REPORT.md), [CODE_REVIEW.md](.mali/silicon-9500/s16_aot_pso_plan/CODE_REVIEW.md)):**
+  - Created isolated worktree `.mali/worktrees/s16-findx9pro-aot-pso` (`feat/s16-findx9pro-aot-pso`) atop `upstream/main` `45c203c` with verified Windows NTFS junction (`android/deps/out`), leaving Wave 2A (`pr-2a-{1..3}`), `pr-bulk-{2..5}`, and `s15-findx9pro-wcg-opt` (`ec13255`) untouched.
+  - **S16.0 (`d67e6ed`):** Cleanly rebased Stage S15 (`ec13255`) onto `45c203c`, adopting `#861` `SHADER_PACK_VERSION=2` (`spv_codec.h` + `zlib`), `#858` `LARECOMP_PCACHE_MAX_MB`, `#860`, `#862`, and 12th locale `i18n_id.inc` (completed all WCG/HDR/precompile strings across all 12 locales).
+  - **S16.1–S16.3 (`96f2770` -> `a5cd6b3`):** Implemented Zero-IP 3-Tier Start-Screen AOT Vulkan PSO Precompiler (`pso_synth.{c,h}`, `romfs_precompile.{c,h}`, `pipe_manifest.{c,h}`, `no_vanish_budget.h`, `exec.c`, `device.c`, `translate.c`, `launcher.mm`, all 12 `i18n_*.inc`) enforcing all 5 mandatory review invariants:
+    1. Shared `exec.c` layout + `vk_rp_compat_ex2` + `VkGraphicsPipelineCreateInfo` builder (`vk_exec_create_layout_from_binds`, `vk_exec_build_gpipe_ci`) with `ROAA` subpass/self-read parity.
+    2. Lock-free per-worker temporary `VkPipelineCache`, batch-64 compile + immediate `vkDestroyPipeline()`, host-synchronized `vk_pipeline_cache_merge_from()` (`pcache_op_lock`, drained on background detach via `fg_lock`/`fg_cond`), and flash-friendly checkpoints (`>=1,500` PSOs & `>=15 s`).
+    3. `EDS3` dynamic-state collapse (`vkGetDeviceProcAddr`, `VUID-07449` `extendedDynamicState3DepthClampEnable && core depthClamp && pfn`, gated default ON strictly on `Mali-G1-Ultra 0xe8800010 r54p1+`, `LARECOMP_EDS3=1` opt-in elsewhere + Turnip `fillModeNonSolid` guard).
+    4. Cumulative per-frame `2.0 ms` `No-Vanish` guard (`LARECOMP_NO_VANISH_MS`, `0` disables) with urgent LIFO queue promotion, `WD_R_BUILD_WAIT`, monotonic deadline guard, and `vk_async_note_block_wait_ns()` ADPF wait accounting.
+    5. Start-Screen `"Precompile Shaders"` button, live `Ready` / OTA / Display-changed status pill, rich progress modal across all 12 `i18n_*.inc` locales, and `< 1 ms` warm fast-skip (`0.70 ms` measured).
+- **Mandatory 3-Lens Adversarial Review & Post-Fix Cold Tier-2 Verification (`a5cd6b3`):**
+  - 3 parallel `independent-verifier` subagents caught & resolved all `CRITICAL`/`MAJOR`/valid `MINOR` findings — notably tightening `translate.c` `XMAD reg` mask (`0xff00 -> 0xffc0`, eliminating false `FSETP` integer-RT clobber), fixing `VUID-vkMergePipelineCaches-dstCache-00770` via `pcache_op_lock`, adding `pipe_manifest_sync_env()`, guarding desktop `-U__ANDROID__` builds, and calibrating Tier-2 budget (`tiny=mb*35, low=2200, mid=4200, high=6500`).
+  - Host Python suites (`test_i18n_parity`, `test_s13_pack_format`, `test_astc_pack_format`, `test_pipeline_cache_save.py`) + **`8/8` ARM64 Bionic tests** on `PLG110` (`test_pipeline_cache_save`, `test_pso_synth`, `test_no_vanish_budget`, `test_romfs_precompile` `0.88 ms`, `test_shader_pack`, `test_rt_load_upload` `0` fail, `test_wide_gamut`, `test_vc_crc32_filter`) ALL PASSED.
+  - **Honest Zero-`pipe_manifest` Cold Tier-2 Verification on `PLG110` (`gp3_nv0` vs `gp3_nv2`, both `vk_pipelines*.bin` & `pipe_manifest.bin` wiped prior to Start-Screen AOT bake):**
+    - Stage 1: `13,704/13,704` pairs (`10,135` Core/Bootup/TitleBG in `7.21 s` + `3,569` Effect across 10 chunks, `0` failed); Stage 2: **`6,500/6,500` built (`0` failed)**, `vk_pipelines=89.44 MiB` (`save_ok=1`, 3 flash checkpoints `63–249 ms`), `125.31 s` cooled (`peak_rss=857 MiB`).
+    - Pure Tier-2 (`gp3_nv0`, `NO_VANISH=0`): **`1,799 hits / 466 misses` (`79.4%` 4-scene cold aggregate)**: `kakariko-day` `330/350` (`48.5%`), `korok-clearing` `427/44` (`90.7%`), `zora-plaza` `555/69` (`88.9%`), `eldin-road` **`487/3` (`99.4%`)** — **`0` `skipped_draws` & `0` `shader_compiles` in all 4 measured windows**.
+    - With `No-Vanish` (`gp3_nv2`, `NO_VANISH=2`): **`1,775/466` (`79.2%`) + `37` `no_vanish_rescues`**, `eldin-road` **`466/2` (`99.6%`)** with `max wait 3.78 ms` (vs `8.81 ms`), `0` `skipped_draws` in all 4 measured windows.
+- **Frozen `ThinLTO + IRPGO` Build, Live `PLG110` Migration & Cooled `40 FPS` Verification (`a5cd6b3`):**
+  - Collected `8` `.profraw` files (`reload_zora-plaza` + 7 canonical scenes) -> `findx9pro_s16.profdata` (`1.54 MiB`, `6,007` functions, `83,743` blocks, `21.16B` counts). Built & archived `.mali/apk/s16-findx9pro-aot-pso/BOTWRecompAndroid-s16-093-findx9pro.apk` (`99,605,511` B, SHA-256 `f91ae836f8d881e518831abafa1d08066f33b204ed8a78d9e8079d723540c475`) with **`0` `-Werror=profile-instr-out-of-date` warnings**.
+  - Deployed via `adb install -r` and ran live Start-Screen Precompile (`10-bit SDR Display P3`, visually verified `live_modal.png` & `home_final_ready.png` at `2772x1272`): migrated live `v190/cache/shader_cache.pack` **`991.6 MiB` (v1) -> `140.27 MiB` (v2, `-851 MiB`, `3.7 ms` open, `14,048` spv + `45,854` smeta)**, refreshed live `pipe_manifest.bin` (`6,500` records, `uncompiled=0`), and baked `vk_pipelines` (`122.0 MiB`, `6,500/6,500`, `0` failed, `peak_rss=914 MiB`).
+  - **Final Cooled `40 FPS` Verification (`HDR10 P3 Natural`, `thermal=0 -> 0` all scenes, `0` `over_50ms`, `0` `skipped_draws`, `0` `shader_compiles`; `60 FPS` omitted per owner policy):**
+    - **`85% @ 40 FPS`** (`SKIN 35.8 -> 41.1 C`, `SOC_post 54.9 C`): `kakariko-day` `40.31 FPS` (`1% 36.50` `+1.84` vs S15, `GPU p50 22.48 ms`, `frame p99 26.28 ms`), `zora-plaza` `40.31 FPS` (`1% 36.10` `+2.42`, `GPU p50 22.40 ms`, `p99 26.86 ms`), `korok-clearing` `40.01 FPS` (`1% 32.19` `+0.84`, `GPU p50 21.97 ms`, `p99 29.72 ms`), `eldin-road` `40.32 FPS` (`1% 38.73`, `GPU p50 21.72 ms`, `RT p50 15.80 ms`, `p99 25.44 ms`, `over_budget=0`).
+    - **`100% Native (2772x1272) @ 40 FPS`** (`SKIN 35.8 -> 40.8 C`, `SOC_post 64.4 C`): `kakariko-day` `40.10 FPS` (`1% 32.51`, `GPU p50 22.69 ms`, `<=3V 93.3%`), `zora-plaza` `40.22 FPS` (`+0.24` vs S15, `1% 33.67`, `GPU p50 22.31 ms`, `<=3V 90.0%`), `eldin-road` `40.32 FPS` (`1% 39.01`, `GPU p50 22.11 ms`, `p99 25.46 ms`).
+  - Ran `--ez bench_clean true` (`ZERO_BENCH_LEFT`, `ZERO_TMP_LEFT`), verified plain Android launcher-icon boot (`pid=26246`, `0` crashes, `Ready · 6500 pipelines · 122.0 MB`), and confirmed **`71/71` live saves = `0` SHA-256 diffs** vs `.mali/user-backup/2026-12-27/findx9pro/saves_and_ini.sha256`.
 
 ---
 
