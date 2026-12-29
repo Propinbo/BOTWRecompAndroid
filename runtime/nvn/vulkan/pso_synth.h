@@ -38,14 +38,15 @@ enum {
     PM_FLAG_HDR_RT_SHIFT  = 2u,        /* bits[2..9]: bitmask of color slots promoted to RGBA16F in HDR10/SDR-P3 */
     PM_FLAG_HDR_RT_MASK   = 0xFFu << 2,
     PM_FLAG_ROAA          = 1u << 10,  /* record targets a classic ROAA subpass */
-    PM_FLAG_HDR_OUT_BIT   = 1u << 11,  /* promoted RT slot 0 is RS_OUT (RGBA8 in SDR) rather than RS_SCENE (B10G11R11) */
+    PM_FLAG_HDR_OUT_BIT   = 1u << 11,  /* promoted RT slot 0 is RS_OUT (RGBA8 in SDR) */
+    PM_FLAG_HDR_RGB10_BIT = 1u << 12,  /* promoted RT slot 0 is RGB10A2 in SDR (promoted to RGBA16F in HDR10/P3) */
 };
 
 /* Callback checking whether the live GPU supports `fmt` as color/depth (and blendable if need_blend). */
 typedef bool (*PsoFormatCheckFn)(VkFormat fmt, bool is_depth, bool need_blend);
 
 typedef struct {
-    bool fp16_scene;         /* true under HDR10 or 10-bit SDR Display P3 (RS_SCENE / RS_OUT promoted to RGBA16F) */
+    bool fp16_scene;         /* true under HDR10 or 10-bit SDR Display P3 (RS_OUT / RGB10A2 promoted to RGBA16F) */
     bool classic_roaa;       /* true on Mali r49+ classic VkRenderPass + EXT_ROAA */
     bool dyn_vi;             /* true when VK_EXT_vertex_input_dynamic_state is enabled */
     bool eds;                /* true when VK_EXT_extended_dynamic_state is enabled */
@@ -54,7 +55,7 @@ typedef struct {
     bool eds3_blend;         /* true when EDS3 ColorBlendEnable/Equation/WriteMask are enabled (Turnip) */
     bool eds3_poly_a2c;      /* true when EDS3 PolygonMode + AlphaToCoverageEnable are enabled (Turnip) */
     uint32_t baked_size;     /* exact sizeof(PipeKey) - offsetof(PipeKey, color) */
-    uint32_t max_synth_psos; /* RAM-tiered PSO count cap (e.g. 6500 high-RAM, 4200 mid, 2200 low) */
+    uint32_t max_synth_psos; /* RAM-tiered PSO count cap (e.g. 18000 high-RAM, 9500 mid, 3800 low) */
     PsoFormatCheckFn format_ok;
 } PsoSynthProfile;
 
@@ -71,6 +72,8 @@ typedef struct {
     bool fs_uses_discard;
     bool fs_writes_depth;
     bool vs_writes_point_size;
+    bool fs_no_ds_write;       /* true for no_ds_write=1 fragment variant */
+    bool vs_has_int_attr;      /* true when VS has inferred integer vertex inputs (skinned actors) */
 } PsoShaderMeta;
 
 /* Exact PipeKey tail layout matching exec.c from offsetof(PipeKey, color) onward (unit-tested via _Static_assert). */

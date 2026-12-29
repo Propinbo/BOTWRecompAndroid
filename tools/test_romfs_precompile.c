@@ -448,12 +448,100 @@ static void test_pipe_manifest_and_fast_skip(void) {
     printf("[OK] PipeManifest epoch-smart fast-skip (%.2f ms < 50 ms) + driver update re-warm + CRC32C\n", skip_ms);
 }
 
+static void test_maxwell_infer_attr_kind_format_exact(void) {
+    /* Helper: encode ALD Rd, a[attr*0x10 + 0x80] (n=1, ra=RZ=255): 0xefd8000000000000 | (addr<<20) | (255<<8) | rd */
+    uint8_t blob[0x200];
+    uint32_t sz = 0;
+    uint8_t ak[32];
+
+    /* Case 1: IADD32I with float attr in R4 whose reg index (4) appears inside imm32 bits 39..46!
+     * Must NOT falsely tag attr 0 (R4) as integer because IADD32I bits 20..51 are imm32, not rc! */
+    make_nvn_shader(blob, sizeof blob, STAGE_VERTEX, 0, &sz, 50);
+    uint64_t *cw = (uint64_t *)(blob + 0x80);
+    /* ALD R4, a[0x80] (attr 0); ALD R6, a[0xe0] (attr 6 -> bone idx) */
+    cw[1] = 0xefd8000000000000ull | (0x080ull << 20) | (255ull << 8) | 4ull;
+    cw[2] = 0xefd8000000000000ull | (0x0e0ull << 20) | (255ull << 8) | 6ull;
+    /* IADD32I R10, R6, 0x00200000 -> bits 39..46 happen to equal 4 (R4!) */
+    cw[3] = 0x1c00000000000000ull | (4ull << 39) | (6ull << 8) | 10ull;
+    cw[4] = 0x001fc000fe0007efull;
+    /* FADD R11, R4, R4 (0x5c58 reg) */
+    cw[5] = 0x5c58000000000000ull | (4ull << 20) | (4ull << 8) | 11ull;
+    cw[6] = 0xe30000000000000full;
+    cw[7] = 0xe240000000000000ull | (0xFFFFF8ull << 20);
+    assert(maxwell_infer_attr_kind(blob, 0x140u, ak) == true);
+    assert(ak[6] == 2u); /* attr 6 (ra of IADD32I) inferred as UINT */
+    assert(ak[0] == 0u); /* attr 0 (R4) MUST remain float despite imm32 bits 39..46 == 4! */
+
+    /* Case 2: XMAD RCbufR (0x4e...) where cbuf offset bits 20..27 equal 4 (R4 float), while rc=6 (R6 int bone)! */
+    make_nvn_shader(blob, sizeof blob, STAGE_VERTEX, 0, &sz, 51);
+    cw[1] = 0xefd8000000000000ull | (0x080ull << 20) | (255ull << 8) | 4ull;
+    cw[2] = 0xefd8000000000000ull | (0x0e0ull << 20) | (255ull << 8) | 6ull;
+    /* XMAD RCbufR: ra=1, cbuf_off_lo=4 (bits 20..27!), rc=6 (bits 39..46) */
+    cw[3] = 0x4e00000000000000ull | (6ull << 39) | (4ull << 20) | (1ull << 8) | 10ull;
+    cw[4] = 0x001fc000fe0007efull;
+    cw[5] = 0xe30000000000000full;
+    cw[6] = 0xe240000000000000ull | (0xFFFFF8ull << 20);
+    assert(maxwell_infer_attr_kind(blob, 0x140u, ak) == true);
+    assert(ak[6] == 2u); /* attr 6 (rc of XMAD RCbufR) inferred as UINT */
+    assert(ak[0] == 0u); /* attr 0 (R4) MUST NOT be tainted by cbuf offset bits 20..27! */
+
+    /* Case 3: SHF.R RImmR (0x38f8...) with shift imm=4 (bits 20..27 == R4!) and rc=6 (R6 int) + PRMT RRR */
+    make_nvn_shader(blob, sizeof blob, STAGE_VERTEX, 0, &sz, 52);
+    cw[1] = 0xefd8000000000000ull | (0x080ull << 20) | (255ull << 8) | 4ull;
+    cw[2] = 0xefd8000000000000ull | (0x0e0ull << 20) | (255ull << 8) | 6ull;
+    cw[3] = 0x38f8000000000000ull | (6ull << 39) | (4ull << 20) | (1ull << 8) | 10ull;
+    cw[4] = 0x001fc000fe0007efull;
+    cw[5] = 0xe30000000000000full;
+    cw[6] = 0xe240000000000000ull | (0xFFFFF8ull << 20);
+    assert(maxwell_infer_attr_kind(blob, 0x140u, ak) == true);
+    assert(ak[6] == 2u && ak[0] == 0u);
+
+    /* Case 4: PRMT RRR (0x5bc0...) consuming rb=6 (attr 6) */
+    make_nvn_shader(blob, sizeof blob, STAGE_VERTEX, 0, &sz, 53);
+    cw[1] = 0xefd8000000000000ull | (0x0e0ull << 20) | (255ull << 8) | 6ull;
+    cw[2] = 0x5bc0000000000000ull | (1ull << 39) | (6ull << 20) | (2ull << 8) | 10ull;
+    cw[3] = 0xe30000000000000full;
+    cw[4] = 0x001fc000fe0007efull;
+    cw[5] = 0xe240000000000000ull | (0xFFFFF8ull << 20);
+    assert(maxwell_infer_attr_kind(blob, 0x140u, ak) == true);
+    assert(ak[6] == 2u);
+
+    /* Case 5: ISET (0x5b50 = int) vs FSETP (0x5bb0 = float) + DEPBAR (0xf0f0, d=0) must NOT clobber R0! */
+    make_nvn_shader(blob, sizeof blob, STAGE_VERTEX, 0, &sz, 54);
+    cw[1] = 0xefd8000000000000ull | (0x080ull << 20) | (255ull << 8) | 0ull; /* attr 0 -> R0 (int via ISET) */
+    cw[2] = 0xefd8000000000000ull | (0x090ull << 20) | (255ull << 8) | 5ull; /* attr 1 -> R5 (float via FSETP) */
+    cw[3] = 0xf0f0000000000000ull; /* DEPBAR (bits 0..7 == 0, must NOT clobber R0!) */
+    cw[4] = 0x001fc000fe0007efull;
+    cw[5] = 0x5b50000000000000ull | (0ull << 20) | (0ull << 8) | 10ull; /* ISET R10, R0, R0 (integer!) */
+    cw[6] = 0x5bb0000000000000ull | (5ull << 20) | (5ull << 8) | 0ull;  /* FSETP P0, R5, R5 (float!) */
+    cw[7] = 0xe30000000000000full;
+    cw[8] = 0x001fc000fe0007efull;
+    cw[9] = 0xe240000000000000ull | (0xFFFFF8ull << 20);
+    assert(maxwell_infer_attr_kind(blob, 0x160u, ak) == true);
+    assert(ak[0] == 2u); /* attr 0 survived DEPBAR and was classified as UINT by ISET! */
+    assert(ak[1] == 0u); /* attr 1 remained float via FSETP! */
+
+    /* Case 6: LDC (ra = bone matrix offset -> int) & FFMA32I (reads rd as float -> must cancel int taint!) */
+    make_nvn_shader(blob, sizeof blob, STAGE_VERTEX, 0, &sz, 55);
+    cw[1] = 0xefd8000000000000ull | (0x0e0ull << 20) | (255ull << 8) | 6ull; /* attr 6 -> R6 */
+    cw[2] = 0xefd8000000000000ull | (0x080ull << 20) | (255ull << 8) | 7ull; /* attr 0 -> R7 */
+    cw[3] = 0xef90000000000000ull | (6ull << 8) | 12ull; /* LDC R12, c[0][R6] */
+    cw[4] = 0x001fc000fe0007efull;
+    cw[5] = 0x0c00000000000000ull | (1ull << 8) | 7ull; /* FFMA32I R7, R1, imm (reads R7 as float!) */
+    cw[6] = 0xe30000000000000full;
+    cw[7] = 0xe240000000000000ull | (0xFFFFF8ull << 20);
+    assert(maxwell_infer_attr_kind(blob, 0x140u, ak) == true);
+    assert(ak[6] == 2u && ak[0] == 0u);
+    printf("[OK] maxwell_infer_attr_kind format-exact decoding (IADD32I, XMAD RCbufR, SHF.Imm, PRMT RRR, ISET/FSETP/DEPBAR/LDC/FFMA32I)\n");
+}
+
 int main(void) {
     test_precheck_filters();
     test_bnsh_and_sarc_yaz0();
     test_bahs_parser();
     test_mt_translate_determinism();
     test_pipe_manifest_and_fast_skip();
+    test_maxwell_infer_attr_kind_format_exact();
     printf("test_romfs_precompile: ALL PASSED\n");
     return 0;
 }

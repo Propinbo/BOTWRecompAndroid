@@ -157,6 +157,57 @@ int main(void) {
     assert(vk_warm_budget_allow(NULL, 1) == false);
     vk_warm_budget_account(NULL, 1, 100ull);
     vk_warm_budget_reset(NULL);
-    printf("PASS: test_warm_cache_fastpath (gating, env overrides, budget clamping, frame/reboot reset)\n");
+
+    // Stage S16.1 Warm-Pipeline Burst Budget: 24 ms / 96 warm hits separate from 1.5 ms / 32 cold misses.
+    assert(vk_warm_pipe_burst_ns(NULL, false) == 0ull);
+    assert(vk_warm_pipe_burst_ns(NULL, true) == 24000000ull);
+    assert(vk_warm_pipe_burst_ns("30000", true) == 30000000ull);
+    assert(vk_warm_pipe_burst_ns("999999", true) == 40000000ull);
+    assert(vk_warm_pipe_burst_ns("0", true) == 0ull);
+    assert(vk_warm_pipe_burst_ns("-100", true) == 0ull);
+    assert(vk_warm_pipe_burst_ns("abc", true) == 24000000ull);
+    assert(vk_warm_pipe_burst_ns("100ms", true) == 24000000ull);
+    assert(vk_warm_pipe_burst_ns("99999999999999999999999", true) == 40000000ull);
+    assert(vk_warm_pipe_burst_ns("-99999999999999999999999", true) == 0ull);
+    VkWarmPipeBurstBudget pb;
+    vk_warm_pipe_burst_init(&pb, vk_warm_pipe_burst_ns(NULL, true));
+    /* 40 warm hits at 0.5 ms each (20 ms total) MUST ALL be allowed on frame 1 (multi-submesh transition burst). */
+    for (int i = 0; i < 40; i++) {
+        assert(vk_warm_pipe_burst_allow(&pb, 100) == true);
+        vk_warm_pipe_burst_account(&pb, 100, 500000ull, true);
+    }
+    assert(pb.hits == 40u && pb.hit_ns == 20000000ull && pb.misses == 0u);
+    assert(vk_warm_pipe_burst_allow(&pb, 100) == true);
+    /* Exhaust 24 ms ceiling -> stops cleanly. */
+    for (int i = 0; i < 8; i++) vk_warm_pipe_burst_account(&pb, 100, 500000ull, true);
+    assert(vk_warm_pipe_burst_allow(&pb, 100) == false);
+    /* Next frame resets cleanly; 1.5 ms of failed cold probes stops immediately without burning 24 ms! */
+    assert(vk_warm_pipe_burst_allow(&pb, 101) == true);
+    for (int i = 0; i < 3; i++) vk_warm_pipe_burst_account(&pb, 101, 500000ull, false);
+    assert(pb.misses == 3u && pb.miss_ns == 1500000ull);
+    assert(vk_warm_pipe_burst_allow(&pb, 101) == false);
+    /* Max hit count ceiling (96) and max miss count ceiling (32) stop even at tiny per-call durations. */
+    for (int i = 0; i < 96; i++) {
+        assert(vk_warm_pipe_burst_allow(&pb, 102) == true);
+        vk_warm_pipe_burst_account(&pb, 102, 1000ull, true);
+    }
+    assert(vk_warm_pipe_burst_allow(&pb, 102) == false);
+    for (int i = 0; i < 32; i++) {
+        assert(vk_warm_pipe_burst_allow(&pb, 103) == true);
+        vk_warm_pipe_burst_account(&pb, 103, 1000ull, false);
+    }
+    assert(vk_warm_pipe_burst_allow(&pb, 103) == false);
+    /* Saturation + NULL safety */
+    vk_warm_pipe_burst_account(&pb, 104, UINT64_MAX - 10ull, true);
+    vk_warm_pipe_burst_account(&pb, 104, 1000ull, true);
+    assert(pb.hit_ns == UINT64_MAX);
+    assert(vk_warm_pipe_burst_allow(NULL, 104) == false);
+    vk_warm_pipe_burst_account(NULL, 104, 100ull, true);
+    vk_warm_pipe_burst_reset(NULL);
+    /* Reboot reset clears counters while preserving configured limit. */
+    vk_warm_pipe_burst_reset(&pb);
+    assert(vk_warm_pipe_burst_allow(&pb, 0) == true);
+
+    printf("PASS: test_warm_cache_fastpath (gating, env overrides, budget clamping, 24ms warm-burst, frame/reboot reset)\n");
     return 0;
 }

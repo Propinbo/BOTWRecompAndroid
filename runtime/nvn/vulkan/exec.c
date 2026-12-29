@@ -2346,28 +2346,29 @@ static bool jobs_all_idle(bool but_pipes) {  // (but_pipes: helpers in a pipelin
 static _Atomic uint64_t stat_meta_hits, stat_meta_misses;
 #ifdef __ANDROID__
 static VkWarmInlineBudget warm_budget = {.frame = ~0ull};
+static VkWarmPipeBurstBudget warm_pipe_burst = {.frame = ~0ull};
 static uint64_t warm_budget_fps_frame = ~0ull;
 static bool warm_budget_env_checked, warm_budget_env_override;
 static uint64_t warm_budget_env_ns;
-static bool warm_burst_env_checked;
-static uint64_t warm_burst_ns;
-static uint64_t warm_burst_prev_scene;
-static uint64_t warm_burst_until_frame;
+static bool warm_pipe_burst_inited;
+static uint64_t g_cold_la_frame = ~0ull;
 static _Atomic uint64_t stat_warm_prog_hits, stat_warm_pipe_hits, stat_warm_pipe_misses;
 static inline void warm_inline_budget_refresh(uint64_t frame) {
     if (!warm_budget_env_checked) {
         warm_budget_env_checked = true;
         warm_budget_env_override = vk_warm_inline_parse_env_ns(getenv("LARECOMP_INLINE_WARM_US"), &warm_budget_env_ns);
     }
-    if (!warm_burst_env_checked) {
-        warm_burst_env_checked = true;
-        const char *be = getenv("LARECOMP_WARM_BURST_US");
-        uint64_t bns = 16000ull * 1000ull;  /* 16 ms bounded transition burst for CACHE_ONLY warm hits */
-        if (be && *be) (void)vk_warm_inline_parse_env_ns(be, &bns);
-        warm_burst_ns = bns;
+    if (!warm_pipe_burst_inited) {
+        warm_pipe_burst_inited = true;
+        const char *be = getenv("LARECOMP_INLINE_WARM_BURST_US");
+        if (!be || !*be) be = getenv("LARECOMP_WARM_BURST_US");
+        bool burst_allowed = g_vk.pipe_cache_ctrl &&
+                             !(warm_budget_env_override && warm_budget_env_ns == 0 && (!be || !*be));
+        vk_warm_pipe_burst_init(&warm_pipe_burst, vk_warm_pipe_burst_ns(be, burst_allowed));
     }
     if (!g_vk.pipe_cache_ctrl) {
         warm_budget.limit_ns = 0;
+        warm_pipe_burst.hit_limit_ns = 0;
         return;
     }
     if (warm_budget_env_override) {
@@ -6993,6 +6994,7 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
             bool hit = build_pipeline_ex(pp, true);
             uint64_t dt = plat_now_ns() - t0;
             account_build_wait(dt);
+            vk_async_note_block_wait_ns(dt);
             vk_wd_leave(wm);
             if (hit) {
                 atomic_fetch_add_explicit(&stat_warm_pipe_hits, 1, memory_order_relaxed);
@@ -7013,15 +7015,17 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
     }
 #ifdef __ANDROID__
     uint64_t nv_frame = renderer_present_count();
+    bool probed_miss = false;
     if (g_vk.pipe_cache_ctrl && g_vk.pcache && !g_vk.exec_stats && !g_inline_steal) {
         warm_inline_budget_refresh(nv_frame);
-        if (vk_warm_budget_allow(&warm_budget, nv_frame)) {
+        if (vk_warm_pipe_burst_allow(&warm_pipe_burst, nv_frame)) {
             WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, pp->k.prog ? pp->k.prog->code[1] : 0);
             uint64_t t0 = plat_now_ns();
             bool hit = build_pipeline_ex(pp, true);
             uint64_t dt = plat_now_ns() - t0;
-            vk_warm_budget_account(&warm_budget, nv_frame, dt);
+            vk_warm_pipe_burst_account(&warm_pipe_burst, nv_frame, dt, hit);
             account_build_wait(dt);
+            vk_async_note_block_wait_ns(dt);
             vk_wd_leave(wm);
             if (hit) {
                 atomic_fetch_add_explicit(&stat_warm_pipe_hits, 1, memory_order_relaxed);
@@ -7032,8 +7036,15 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
                 signal_build_done(&pp->state, 2);
                 return;
             }
+            probed_miss = true;
             atomic_fetch_add_explicit(&stat_warm_pipe_misses, 1, memory_order_relaxed);
         }
+    }
+    /* On a genuine cold miss burst, pre-enqueue sibling sub-meshes in the current pass across all 4 workers
+     * once per frame so multi-part actors (e.g. Link dissolve) compile in parallel instead of serially. */
+    if (probed_miss && !g_inline_steal && keep_lookahead_on() && g_cold_la_frame != nv_frame) {
+        g_cold_la_frame = nv_frame;
+        (void)keep_lookahead_dispatch();
     }
     /* Bounded cumulative per-frame No-Vanish guard for residual (<1%) unpredicted PSO misses:
      * promote job to urgent LIFO head, wait at most remaining per-frame budget (default 2.0 ms)
@@ -11133,8 +11144,11 @@ void vk_exec_reset(void) {
     prewarm_reset();
     cw_reset();
     vk_warm_budget_reset(&warm_budget);
+    vk_warm_pipe_burst_reset(&warm_pipe_burst);
     vk_no_vanish_reset(&g_no_vanish_budget);
     warm_budget_fps_frame = ~0ull;
+    warm_pipe_burst_inited = false;
+    g_cold_la_frame = ~0ull;
     mali_dclear_reset(&g_mali_dclears);
     mali_dclear_publish_count();
     mali_active_pass_reset(&g_mali_active_pass);
@@ -11152,8 +11166,6 @@ void vk_exec_reset(void) {
     vk_mali_bar_reset(&g_mali_bar);
     pass_roaa_mode = VK_RP_ROAA_NONE;
     pass_subpass = 0;
-    warm_burst_prev_scene = 0;
-    warm_burst_until_frame = 0;
     vk_pipe_manifest_flush();
     vk_shader_pack_flush();
 #endif
@@ -12501,8 +12513,9 @@ static void pipe_key_fill(Prog *pr, uint32_t nc, const VkFormat pcolor[8], VkFor
     k->prog = pr;
     k->prim_restart = pre_key;
     k->fx = *fx;
+    if (nc > 8u) nc = 8u;
     k->ncolor = nc;
-    memcpy(k->color, pcolor, sizeof k->color);
+    for (uint32_t i = 0; i < nc; i++) k->color[i] = pcolor[i];
     k->depth = pdepth;
     k->stencil = pstencil;
     k->samples = psamples;
@@ -12588,6 +12601,8 @@ static uint32_t keep_lookahead_dispatch(void) {
     memcpy(la_color, pass_color, sizeof la_color);
     VkFormat la_depth = pass_depth, la_stencil = pass_stencil;
     uint32_t la_samples = pass_samples;
+    uint8_t la_roaa_mode = pass_roaa_mode, la_subpass = pass_subpass;
+    if (la_roaa_mode == VK_RP_ROAA_SPLIT2) return 0; /* avoid subpass-transition mismatch in lookahead */
     uint32_t la_rt_fmt[8] = {0};
     bool la_has_c[8] = {false};
     for (uint32_t i = 0; i < la_ncolor && i < 8; i++) {
@@ -12735,6 +12750,8 @@ static uint32_t keep_lookahead_dispatch(void) {
             la_depth = VK_FORMAT_UNDEFINED;
             la_stencil = VK_FORMAT_UNDEFINED;
             la_samples = nsamp;
+            la_roaa_mode = VK_RP_ROAA_NONE;
+            la_subpass = 0;
             break;
         }
         case CMD_DRAW_ARRAYS:
@@ -12793,6 +12810,7 @@ static uint32_t keep_lookahead_dispatch(void) {
                 break;
             }
             if (atomic_load_explicit(&la_pr->state, memory_order_acquire) != 1) break;
+            if (stuck_shader(la_pr->code[1])) break;
             if (vk_any_format_no_linear()) break;
 
             bool dt = la_ds[0] && !nodt && la_depth;
@@ -12825,6 +12843,8 @@ static uint32_t keep_lookahead_dispatch(void) {
             pipe_key_fill(la_pr, la_ncolor, la_color, la_depth, la_stencil, la_samples, la_chmask, la_color_state[0],
                           la_blend, la_ms_a2c != 0, cls, la_poly[2] != 1, la_depth_clamp, pre_key, &fx,
                           la_nattrib, la_attrib, la_nstream, la_stream, la_rt_fmt, &la_k);
+            la_k.rp_roaa_mode = la_roaa_mode;
+            la_k.rp_subpass = la_subpass;
             for (uint32_t i = 0; i < la_k.ncolor && i < 8; i++) {
                 if (!la_rt.color[i]) {
                     la_k.write_mask[i] = 0;

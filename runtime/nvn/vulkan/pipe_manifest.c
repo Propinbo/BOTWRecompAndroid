@@ -98,6 +98,12 @@ static bool pm_append_locked(PipeManifest *m, const PipeManifestRec *r) {
     uint64_t h = pm_rec_hash(r->vs_spv_hash, r->fs_spv_hash, r->baked, m->env.baked_size);
     int existing = pm_find_locked(m, h, r->vs_spv_hash, r->fs_spv_hash, r->baked, m->env.baked_size);
     if (existing >= 0) {
+        uint32_t hdr_bits = r->flags & (PM_FLAG_HDR_RT_MASK | PM_FLAG_HDR_OUT_BIT | PM_FLAG_HDR_RGB10_BIT);
+        if (hdr_bits && (m->recs[existing].flags & hdr_bits) != hdr_bits) {
+            m->recs[existing].flags |= hdr_bits;
+            m->dirty = true;
+            m->dirty_gen++;
+        }
         if (r->compiled_epoch && m->recs[existing].compiled_epoch != r->compiled_epoch) {
             m->recs[existing].compiled_epoch = r->compiled_epoch;
             m->dirty = true;

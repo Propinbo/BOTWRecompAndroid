@@ -19,6 +19,14 @@ enum {
     VK_WARM_INLINE_DEFAULT_45_US = 3000,
     VK_WARM_INLINE_DEFAULT_60_US = 2000,
     VK_WARM_INLINE_MAX_US = 20000,
+    /* Dedicated warm-hit burst ceiling for FAIL_ON_PIPELINE_COMPILE_REQUIRED == VK_SUCCESS lookups,
+     * separate from .smeta/.spv loading and from failed cold probes (prevents multi-submesh scene/actor
+     * transitions from dropping already-warm PSOs on frame 1). */
+    VK_WARM_PIPE_BURST_CAP_US = 24000,
+    VK_WARM_PIPE_BURST_MAX_US = 40000,
+    VK_WARM_PIPE_BURST_MAX_HITS = 96,
+    VK_WARM_PIPE_MISS_CAP_US = 1500,
+    VK_WARM_PIPE_MISS_MAX = 32,
 };
 
 // Default to enabled on verified proprietary Mali r49+ drivers where Vulkan 1.3 cache-control queries succeed,
@@ -115,4 +123,90 @@ static inline void vk_warm_budget_reset(VkWarmInlineBudget *b) {
     if (!b) return;
     b->frame = ~0ull;
     b->spent_ns = 0;
+}
+
+typedef struct {
+    uint64_t frame;
+    uint64_t hit_ns;
+    uint64_t hit_limit_ns;
+    uint32_t hits;
+    uint32_t max_hits;
+    uint64_t miss_ns;
+    uint64_t miss_limit_ns;
+    uint32_t misses;
+    uint32_t max_misses;
+} VkWarmPipeBurstBudget;
+
+static inline uint64_t vk_warm_pipe_burst_ns(const char *env_val, bool enabled) {
+    if (!enabled) return 0;
+    if (env_val && *env_val) {
+        char *end = NULL;
+        errno = 0;
+        long us = strtol(env_val, &end, 10);
+        if (end != env_val) {
+            while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' || *end == '\v' || *end == '\f') end++;
+            if (*end == '\0') {
+                if (errno == ERANGE) return us == LONG_MIN ? 0 : (uint64_t)VK_WARM_PIPE_BURST_MAX_US * 1000ull;
+                if (us <= 0) return 0;
+                if (us > VK_WARM_PIPE_BURST_MAX_US) us = VK_WARM_PIPE_BURST_MAX_US;
+                return (uint64_t)us * 1000ull;
+            }
+        }
+    }
+    return (uint64_t)VK_WARM_PIPE_BURST_CAP_US * 1000ull;
+}
+
+static inline void vk_warm_pipe_burst_init(VkWarmPipeBurstBudget *b, uint64_t hit_limit_ns) {
+    if (!b) return;
+    b->frame = ~0ull;
+    b->hit_ns = 0;
+    b->hit_limit_ns = hit_limit_ns;
+    b->hits = 0;
+    b->max_hits = VK_WARM_PIPE_BURST_MAX_HITS;
+    b->miss_ns = 0;
+    b->miss_limit_ns = (uint64_t)VK_WARM_PIPE_MISS_CAP_US * 1000ull;
+    b->misses = 0;
+    b->max_misses = VK_WARM_PIPE_MISS_MAX;
+}
+
+static inline bool vk_warm_pipe_burst_allow(VkWarmPipeBurstBudget *b, uint64_t frame) {
+    if (!b || b->hit_limit_ns == 0 || b->max_hits == 0) return false;
+    if (b->frame != frame) {
+        b->frame = frame;
+        b->hit_ns = 0;
+        b->hits = 0;
+        b->miss_ns = 0;
+        b->misses = 0;
+    }
+    return b->hit_ns < b->hit_limit_ns && b->hits < b->max_hits &&
+           b->miss_ns < b->miss_limit_ns && b->misses < b->max_misses;
+}
+
+static inline void vk_warm_pipe_burst_account(VkWarmPipeBurstBudget *b, uint64_t frame, uint64_t dt_ns, bool hit) {
+    if (!b) return;
+    if (b->frame != frame) {
+        b->frame = frame;
+        b->hit_ns = 0;
+        b->hits = 0;
+        b->miss_ns = 0;
+        b->misses = 0;
+    }
+    if (hit) {
+        if (dt_ns > UINT64_MAX - b->hit_ns) b->hit_ns = UINT64_MAX;
+        else b->hit_ns += dt_ns;
+        if (b->hits < UINT32_MAX) b->hits++;
+    } else {
+        if (dt_ns > UINT64_MAX - b->miss_ns) b->miss_ns = UINT64_MAX;
+        else b->miss_ns += dt_ns;
+        if (b->misses < UINT32_MAX) b->misses++;
+    }
+}
+
+static inline void vk_warm_pipe_burst_reset(VkWarmPipeBurstBudget *b) {
+    if (!b) return;
+    b->frame = ~0ull;
+    b->hit_ns = 0;
+    b->hits = 0;
+    b->miss_ns = 0;
+    b->misses = 0;
 }

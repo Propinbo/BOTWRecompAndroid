@@ -67,6 +67,7 @@ static const char *pcache_file(void) {
         if (env_p && *env_p) {
             snprintf(pcache_path, sizeof pcache_path, "%s", env_p);
         } else {
+            if (!g_vk.phys) return "cache/vk_pipelines.bin"; /* never latch 00000000 before vk_init() populates props */
             const uint8_t *u = g_vk.props.pipelineCacheUUID;
             snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0.bin",
                      g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15]);
@@ -1228,16 +1229,16 @@ static void create_device(void) {
         f13.pipelineCreationCacheControl = pcc_enable_v13;
     LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
 
-    /* VK_EXT_extended_dynamic_state3 (VUID-07449): enable DepthClampEnable by default strictly on
-     * validated Mali-G1-Ultra (0xe8800010, r54p1+), with LARECOMP_EDS3=1 opt-in on other GPUs;
+    /* VK_EXT_extended_dynamic_state3 (VUID-07449): enable DepthClampEnable by default on validated
+     * ARM Mali r49+ (Mali-G925 r49p1 & Mali-G1-Ultra r54p1+), with LARECOMP_EDS3=1 opt-in on other GPUs;
      * Turnip blend/polygon/a2c remain opt-in (LARECOMP_EDS3_BLEND=1) gated per feature bit + fillModeNonSolid. */
     const char *eds3_env = getenv("LARECOMP_EDS3");
     bool no_eds3 = env_on("LARECOMP_NO_EDS3") || (eds3_env && *eds3_env && atoi(eds3_env) == 0);
-    bool is_g1_ultra = (g_vk.props.vendorID == 0x13B5u && g_vk.props.deviceID == 0xe8800010u &&
-                        driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY && vk_arm_driver_major(driver.driverInfo) >= 54);
+    bool is_mali_r49p = (driver_props && g_vk.props.vendorID == 0x13B5u &&
+                         driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY && vk_arm_driver_major(driver.driverInfo) >= 49);
     bool want_eds3_dc = !no_eds3 && g_vk.eds && have_eds3_ext &&
                         eds3_have.extendedDynamicState3DepthClampEnable && have.features.depthClamp &&
-                        (is_g1_ultra || (eds3_env && *eds3_env && atoi(eds3_env) != 0));
+                        (is_mali_r49p || (eds3_env && *eds3_env && atoi(eds3_env) != 0));
     bool want_eds3_blend = !no_eds3 && g_vk.eds && have_eds3_ext &&
                            driver.driverID == VK_DRIVER_ID_MESA_TURNIP &&
                            env_on("LARECOMP_EDS3_BLEND") &&

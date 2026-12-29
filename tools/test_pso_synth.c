@@ -5,18 +5,20 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../runtime/nvn/vulkan/local_read.h"
 #include "../runtime/nvn/vulkan/pso_synth.h"
 
 static bool mock_format_ok(VkFormat fmt, bool is_depth, bool need_blend) {
     if (is_depth) {
         return fmt == VK_FORMAT_D32_SFLOAT_S8_UINT || fmt == VK_FORMAT_D32_SFLOAT ||
-               fmt == VK_FORMAT_D24_UNORM_S8_UINT;
+               fmt == VK_FORMAT_D16_UNORM || fmt == VK_FORMAT_D24_UNORM_S8_UINT;
     }
     if (fmt == VK_FORMAT_R8G8B8A8_UINT || fmt == VK_FORMAT_R16G16B16A16_UINT ||
         fmt == VK_FORMAT_R8_UINT || fmt == VK_FORMAT_R32_UINT)
         return !need_blend;
     return fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB ||
-           fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+           fmt == VK_FORMAT_R8G8_UNORM || fmt == VK_FORMAT_R16_UNORM ||
+           fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_R32_SFLOAT ||
            fmt == VK_FORMAT_R16G16B16A16_SFLOAT || fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
            fmt == VK_FORMAT_R16G16_UNORM || fmt == VK_FORMAT_R16G16_SNORM ||
            fmt == VK_FORMAT_R8_UNORM || fmt == VK_FORMAT_R16_SFLOAT;
@@ -47,8 +49,8 @@ static void test_budget_scaling(void) {
     uint32_t high = pso_synth_budget_from_pcache_limit(192u * 1024u * 1024u);
     assert(zero == 0u);
     assert(tiny >= 64u && tiny < low);
-    assert(low >= 1200u && low < mid);
-    assert(mid < high && high <= 8000u);
+    assert(low >= 2200u && low < mid);
+    assert(mid < high && high == 18000u);
     printf("  [OK] budget scaling: tiny=%u low=%u mid=%u high=%u\n", tiny, low, mid, high);
 }
 
@@ -56,7 +58,8 @@ static void test_zero_failure_and_roaa_synthesis(void) {
     PsoSynthProfile prof = make_mali_g1_profile(true);
     PsoMaterialHints hints = {.fres_scanned = 12, .opaque_count = 40, .mask_count = 15, .translucent_count = 18};
 
-    /* 1. Resident VFX (Link teleport ribbon): must emit additive + alpha templates on RGBA16F scene RT */
+    /* 1. Resident VFX: B10G11R11_UFLOAT scene RT (never falsely promoted to RGBA16F), D32F (zero D32S8!),
+     * and real SA/1-SA, SA/1-SA alpha blend. */
     PsoShaderMeta vfx = {0};
     vfx.vs_spv_hash = 0x1111222233334444ull;
     vfx.fs_spv_hash = 0x5555666677778888ull;
@@ -66,35 +69,62 @@ static void test_zero_failure_and_roaa_synthesis(void) {
 
     PipeManifestRec recs[16];
     uint32_t n = pso_synth_emit_for_pair(&vfx, &prof, &hints, recs, 16);
-    assert(n >= 2u);
-    bool saw_fp16 = false, saw_blend = false;
+    assert(n >= 3u);
+    bool saw_r11g11b10 = false, saw_blend_sa_sa = false;
     for (uint32_t i = 0; i < n; i++) {
         assert(pso_synth_validate_rec(&recs[i], &prof));
         assert((recs[i].flags & PM_FLAG_TIER_MASK) == PM_FLAG_TIER_SYNTH);
         const PsoBakedPipeKey *bk = (const PsoBakedPipeKey *)recs[i].baked;
-        assert(bk->depth_clamp == 0u); /* EDS3 DepthClamp collapsed to dynamic state */
-        if (bk->color[0] == VK_FORMAT_R16G16B16A16_SFLOAT) saw_fp16 = true;
-        if (bk->blend_on) saw_blend = true;
+        assert(bk->depth_clamp == 0u);
+        assert(bk->depth != VK_FORMAT_D32_SFLOAT_S8_UINT);
+        assert(bk->stencil == VK_FORMAT_UNDEFINED);
+        if (bk->color[0] == VK_FORMAT_B10G11R11_UFLOAT_PACK32) saw_r11g11b10 = true;
+        if ((bk->blend_on & 1u) && bk->blend[0][1] == 5u && bk->blend[0][2] == 6u &&
+            bk->blend[0][3] == 5u && bk->blend[0][4] == 6u)
+            saw_blend_sa_sa = true;
     }
-    assert(saw_fp16 && saw_blend);
+    assert(saw_r11g11b10 && saw_blend_sa_sa);
 
-    /* 2. Multi-MRT uking_mat (4 RTs): must include ROAA classic subpass templates on Mali */
+    /* 2. Multi-MRT uking_mat (sparse slots 0,1,3 -> 0xF0FFu): must emit 6-RT G-buffer with UNDEF holes,
+     * RGBA8_SRGB on RT1, B10G11R11 on RT5, write_mask[5]=0, RG8 secondary, and ROAA single-subpass. */
     PsoShaderMeta mat = {0};
     mat.vs_spv_hash = 0xAAAABBBBCCCCDDDDull;
     mat.fs_spv_hash = 0x123456789ABCDEF0ull;
-    mat.fs_out_mask = 0xFFFFu; /* 4 RTs */
+    mat.fs_out_mask = 0x0000F0FFu; /* RTs 0, 1, 3 written; RT 5 not written */
     mat.archive_role = PSO_ROLE_UKING_MAT;
     n = pso_synth_emit_for_pair(&mat, &prof, &hints, recs, 16);
-    assert(n >= 1u);
-    bool saw_roaa = false;
+    assert(n >= 4u);
+    bool saw_roaa = false, saw_rg8 = false, saw_gbuf6 = false;
     for (uint32_t i = 0; i < n; i++) {
         assert(pso_synth_validate_rec(&recs[i], &prof));
         const PsoBakedPipeKey *bk = (const PsoBakedPipeKey *)recs[i].baked;
+        assert(bk->depth == VK_FORMAT_D32_SFLOAT && bk->stencil == VK_FORMAT_UNDEFINED);
+        assert(bk->color[1] == VK_FORMAT_R8G8B8A8_SRGB);
+        assert(bk->color[2] == VK_FORMAT_UNDEFINED && bk->color[4] == VK_FORMAT_UNDEFINED);
+        assert(bk->color[5] == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+        assert(bk->write_mask[0] == 0xFu && bk->write_mask[1] == 0xFu && bk->write_mask[2] == 0u &&
+               bk->write_mask[3] == 0xFu && bk->write_mask[4] == 0u && bk->write_mask[5] == 0u);
+        if (bk->ncolor == 6u && bk->color[0] == VK_FORMAT_R8G8B8A8_UNORM) saw_gbuf6 = true;
+        if (bk->ncolor == 6u && bk->color[0] == VK_FORMAT_R8G8_UNORM) saw_rg8 = true;
         if (bk->rp_roaa_mode != 0u) saw_roaa = true;
     }
-    assert(saw_roaa);
+    assert(saw_gbuf6 && saw_rg8 && saw_roaa);
 
-    /* 3. Integer output shader: must NEVER emit blend-enabled record (VUID-06041 safety) */
+    /* 3. Depth-only shadow caster: D16_UNORM primary, D32_SFLOAT secondary, plus 6-RT G-buf depth-prepass (wm=0). */
+    PsoShaderMeta shd = {0};
+    shd.vs_spv_hash = 0x3333444455556666ull;
+    shd.fs_spv_hash = 0x777788889999AAAAull;
+    shd.fs_out_mask = 0u;
+    shd.archive_role = PSO_ROLE_UKING_MAT;
+    n = pso_synth_emit_for_pair(&shd, &prof, &hints, recs, 16);
+    assert(n == 3u);
+    assert(((const PsoBakedPipeKey *)recs[0].baked)->depth == VK_FORMAT_D16_UNORM);
+    assert(((const PsoBakedPipeKey *)recs[1].baked)->depth == VK_FORMAT_D32_SFLOAT);
+    assert(((const PsoBakedPipeKey *)recs[2].baked)->ncolor == 6u);
+    assert(((const PsoBakedPipeKey *)recs[2].baked)->depth == VK_FORMAT_D32_SFLOAT);
+    assert(((const PsoBakedPipeKey *)recs[2].baked)->write_mask[0] == 0u);
+
+    /* 4. Integer output shader: must NEVER emit blend-enabled record (VUID-06041 safety) */
     PsoShaderMeta ishd = {0};
     ishd.vs_spv_hash = 0x2222333344445555ull;
     ishd.fs_spv_hash = 0x6666777788889999ull;
@@ -109,7 +139,7 @@ static void test_zero_failure_and_roaa_synthesis(void) {
         assert(bk->blend_on == 0u);
     }
 
-    /* 4. Turnip EDS3 blend collapse: fewer permutations when eds3_blend=true */
+    /* 5. Turnip EDS3 blend collapse: fewer permutations when eds3_blend=true */
     PsoSynthProfile turnip = prof;
     turnip.classic_roaa = false;
     turnip.eds3_blend = true;
@@ -121,28 +151,56 @@ static void test_zero_failure_and_roaa_synthesis(void) {
     for (uint32_t i = 0; i < n_turnip; i++) {
         assert(pso_synth_validate_rec(&trecs[i], &turnip));
         const PsoBakedPipeKey *bk = (const PsoBakedPipeKey *)trecs[i].baked;
-        assert(bk->blend_on == 0u && bk->rp_roaa_mode == 0u);
+        assert(bk->blend_on == 0u && bk->rp_roaa_mode == 0u && bk->poly_fill == 0u && bk->a2c == 0u &&
+               bk->write_mask[0] == 0u);
     }
-    printf("  [OK] zero-failure & ROAA/EDS3 synthesis (vfx mali=%u turnip=%u)\n", n_mali, n_turnip);
+
+    /* 6. dyn_vi == false must safely return 0, and fs_no_ds_write must skip depth-only & D16 shadow-casters. */
+    PsoSynthProfile no_dvi = prof;
+    no_dvi.dyn_vi = false;
+    assert(pso_synth_emit_for_pair(&vfx, &no_dvi, &hints, recs, 16) == 0u);
+    PsoShaderMeta nds = shd;
+    nds.fs_no_ds_write = true;
+    assert(pso_synth_emit_for_pair(&nds, &prof, &hints, recs, 16) == 0u);
+
+    /* 7. Validation rejects mismatched depth!=stencil, write_mask>0xF, and non-zero trailing color[ncolor..7]. */
+    PsoShaderMeta agl = {0};
+    agl.vs_spv_hash = 0x5555666677778888ull;
+    agl.fs_spv_hash = 0x9999AAAABBBBCCCCull;
+    agl.fs_out_mask = 0xFu;
+    agl.archive_role = PSO_ROLE_AGL_SYS;
+    uint32_t n_agl = pso_synth_emit_for_pair(&agl, &prof, &hints, recs, 16);
+    assert(n_agl >= 8u);
+    PipeManifestRec bad = recs[0];
+    ((PsoBakedPipeKey *)bad.baked)->depth = VK_FORMAT_D32_SFLOAT;
+    ((PsoBakedPipeKey *)bad.baked)->stencil = VK_FORMAT_D16_UNORM;
+    assert(!pso_synth_validate_rec(&bad, &prof));
+    bad = recs[0];
+    ((PsoBakedPipeKey *)bad.baked)->write_mask[0] = 0x1Fu;
+    assert(!pso_synth_validate_rec(&bad, &prof));
+    bad = recs[0];
+    ((PsoBakedPipeKey *)bad.baked)->color[1] = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    assert(!pso_synth_validate_rec(&bad, &prof));
+    printf("  [OK] zero-failure & ROAA/EDS3/G-buf/D16/VUID synthesis (vfx mali=%u turnip=%u agl=%u)\n",
+           n_mali, n_turnip, n_agl);
 }
 
 static void test_hdr_sdr_rehydration(void) {
     PsoSynthProfile prof_sdr = make_mali_g1_profile(false);
-    PsoShaderMeta vfx = {0};
-    vfx.vs_spv_hash = 0xCAFEBABE11112222ull;
-    vfx.fs_spv_hash = 0xDEADBEEF33334444ull;
-    vfx.fs_out_mask = 0xFu;
-    vfx.archive_role = PSO_ROLE_RESIDENT_VFX;
+    PsoShaderMeta ui = {0};
+    ui.vs_spv_hash = 0xCAFEBABE11112222ull;
+    ui.fs_spv_hash = 0xDEADBEEF33334444ull;
+    ui.fs_out_mask = 0xFu;
+    ui.archive_role = PSO_ROLE_LAYOUT_UI;
 
     PipeManifestRec recs[16];
-    uint32_t n = pso_synth_emit_for_pair(&vfx, &prof_sdr, NULL, recs, 16);
+    uint32_t n = pso_synth_emit_for_pair(&ui, &prof_sdr, NULL, recs, 16);
     assert(n >= 1u);
-    /* Mark slot 0 as HDR-promoted RT and re-hydrate SDR -> HDR10/P3 */
-    recs[0].flags |= (1u << PM_FLAG_HDR_RT_SHIFT);
     PsoBakedPipeKey *bk = (PsoBakedPipeKey *)recs[0].baked;
-    bk->color[0] = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    assert(bk->color[0] == VK_FORMAT_R8G8B8A8_UNORM);
     bk->depth_clamp = 1u;
 
+    /* Re-hydrate RS_OUT SDR -> HDR10/P3 */
     bool changed = pso_synth_rehydrate_record(&recs[0], true, true, true, (uint32_t)sizeof(PsoBakedPipeKey));
     assert(changed);
     assert(bk->color[0] == VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -151,8 +209,40 @@ static void test_hdr_sdr_rehydration(void) {
     /* Re-hydrate back HDR10 -> SDR */
     changed = pso_synth_rehydrate_record(&recs[0], false, true, true, (uint32_t)sizeof(PsoBakedPipeKey));
     assert(changed);
-    assert(bk->color[0] == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
-    printf("  [OK] HDR10 <-> SDR record re-hydration\n");
+    assert(bk->color[0] == VK_FORMAT_R8G8B8A8_UNORM);
+
+    /* Re-hydrate PM_FLAG_HDR_RGB10_BIT SDR <-> HDR10, and verify RS_SCENE (B10G11R11) is NEVER mutated. */
+    PsoShaderMeta agl = {0};
+    agl.vs_spv_hash = 0xAAAABBBB11112222ull;
+    agl.fs_spv_hash = 0xCCCCDDDD33334444ull;
+    agl.fs_out_mask = 0xFu;
+    agl.archive_role = PSO_ROLE_AGL_SYS;
+    n = pso_synth_emit_for_pair(&agl, &prof_sdr, NULL, recs, 16);
+    bool saw_rgb10 = false, saw_scene = false;
+    for (uint32_t i = 0; i < n; i++) {
+        PsoBakedPipeKey *rbk = (PsoBakedPipeKey *)recs[i].baked;
+        if (recs[i].flags & PM_FLAG_HDR_RGB10_BIT) {
+            saw_rgb10 = true;
+            assert(rbk->color[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+            assert(pso_synth_rehydrate_record(&recs[i], true, true, true, (uint32_t)sizeof(PsoBakedPipeKey)));
+            assert(rbk->color[0] == VK_FORMAT_R16G16B16A16_SFLOAT);
+            assert(pso_synth_rehydrate_record(&recs[i], false, true, true, (uint32_t)sizeof(PsoBakedPipeKey)));
+            assert(rbk->color[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        } else if (rbk->color[0] == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+            saw_scene = true;
+            assert(!pso_synth_rehydrate_record(&recs[i], true, true, true, (uint32_t)sizeof(PsoBakedPipeKey)));
+            assert(rbk->color[0] == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+        }
+    }
+    assert(saw_rgb10 && saw_scene);
+
+    /* !classic_roaa clears rp_roaa_mode AND PM_FLAG_ROAA bit. */
+    recs[0].flags |= PM_FLAG_ROAA;
+    ((PsoBakedPipeKey *)recs[0].baked)->rp_roaa_mode = VK_RP_ROAA_SINGLE;
+    assert(pso_synth_rehydrate_record(&recs[0], false, false, true, (uint32_t)sizeof(PsoBakedPipeKey)));
+    assert(((PsoBakedPipeKey *)recs[0].baked)->rp_roaa_mode == VK_RP_ROAA_NONE);
+    assert((recs[0].flags & PM_FLAG_ROAA) == 0u);
+    printf("  [OK] HDR10 <-> SDR RS_OUT/RGB10A2/RS_SCENE/ROAA record re-hydration\n");
 }
 
 static void test_fres_hint_scanner(void) {

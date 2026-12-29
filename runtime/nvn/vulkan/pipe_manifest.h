@@ -16,7 +16,7 @@ extern "C" {
 
 #define PIPE_MANIFEST_MAGIC   "BOTWPM01"
 #define PIPE_MANIFEST_VERSION 2u
-#define PIPE_MANIFEST_MAX_CAP 16384u
+#define PIPE_MANIFEST_MAX_CAP 32768u
 #define PIPE_MANIFEST_BAKED_MAX 768u
 
 typedef struct {
