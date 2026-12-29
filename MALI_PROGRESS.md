@@ -1,8 +1,10 @@
 # MALI Contribution Execution Progress
 
-Active indexed English engineering ledger (2026-12-10 to 2026-12-28). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-12-08) are summarized in the bottom digest and archived under `.mali/archive/`.
+Active indexed English engineering ledger (2026-12-20 to 2026-12-29). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-12-14) are summarized in the bottom digest and archived under `.mali/archive/`.
 
 ## Table of Contents
+
+- [2026-12-29] sm-x730-stage-s16-1-zero-vanish-aot — Stage S16.1 `Demo005_0` Fast-Travel Forensics, Zero-Vanish AOT PSO Synthesizer v2, `24 ms` Warm-Burst, Format-Exact SASS, `Mali r49+ EDS3` & `SM-X730` `ARMv9.2-A ThinLTO+IRPGO` Daily-Driver Upgrade (DONE)
 
 - [2026-12-28] oppo-plg110-stage-s16-aot-pso — Stage S16 `upstream/main` (`45c203c`) Rebase (`#861` v2 Pack + 12 Locales), Universal Start-Screen AOT Vulkan PSO Precompiler, `EDS3` Collapse, `No-Vanish` Guard & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-28] pr-wave-2a-plain-bugfixes — Phase 2 Wave 2A Single-Concern Plain Bugfix PRs (`#866`, `#867`, `#868`), 9-Lens Review Hardening, `PLG110` Verification & Clean Closure of `#853`–`#856` (DONE)
@@ -18,11 +20,30 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-28). Query sele
 - [2026-12-25] sm-x730-stage-s11-tabs11-pacing-vrs — SM-X730 Stage S11-A Unrooted Pacing, Thermal-Aware `ADPF`, Affinity Ablation & Opt-In Static `VRS` (DONE)
 - [2026-12-25] sm-x730-stage-s10-rebase-092 — SM-X730 Stage S10 Unified `v0.9.2-beta` Rebase, Fresh 7-Scene `IRPGO` & Unrooted Deploy (DONE)
 - [2026-12-20] oppo-plg110-stage-s9-d9500-baseline — OPPO Find X9 Pro (`PLG110`, Dimensity 9500 / `Mali-G1-Ultra MC12` `r54p1`) Bring-Up & 24-Scene Matrix (COMPLETE)
-- [2026-12-14] sm-x730-stage-s8-benchmark-v3 — SM-X730 Stage B1 Benchmark Validity Lockdown & Live `120 -> 60 Hz` Pacer Guard (COMPLETE)
-- [2026-12-14] sm-x730-stage-s7-ultra-eco — Stage S7 Ultra (`2x` Shadows Pacer + AFBC Edge AA + Auto PW -> Pure Stock Icon-Tap Retire) (DONE)
-- [2026-12-13] sm-x730-stage-s6-v071-lecture-visuals — SM-X730 Stage S6 (`v0.7.1-beta`), Visual Pack, Lecture Auto-Suspend & Fresh `ThinLTO+PGO` Deploy (COMPLETE)
-- [2026-12-10] sm-x730-s5-main-hdrfix — SM-X730 Upstream Main Rebase (`v0.6.4-beta`), HDR10/PQ-SGSR1 Visual Fixes, SFU Opt & Eco PGO Redeploy (COMPLETE)
-- Historical Archive Digest (2026-10-30 to 2026-12-08)
+- Historical Archive Digest (2026-10-30 to 2026-12-14)
+
+---
+
+## [2026-12-29] sm-x730-stage-s16-1-zero-vanish-aot — Stage S16.1 `Demo005_0` Fast-Travel Forensics, Zero-Vanish AOT PSO Synthesizer v2, `24 ms` Warm-Burst, Format-Exact SASS, `Mali r49+ EDS3` & `SM-X730` `ARMv9.2-A ThinLTO+IRPGO` Daily-Driver Upgrade (DONE)
+
+- **Forensic Root-Cause Triage on `SM-X730` ([REPORT.md](.mali/tab-s11/s16_1_teleport_forensics/REPORT.md)):**
+  - Captured pre-flight SHA-256 backup of all `107` live `SM-X730` saves + INIs (`.mali/user-backup/2026-12-29/tabs11/`, `saves_and_ini.sha256`), archived rollback APK `prev_installed_tabs11.apk` (`s13.1` `16991510c0fa`), and reproduced real in-game Sheikah Slate fast-travel (`Demo005_0`, Korok Forest -> Woodland Tower) in isolated `_bench_s16_1_warp/` scratch.
+  - Disproved Mechanism C (`textures.c` `bc_upload_blocks()` is 100% synchronous, `vk_dummy_view=0`; Link rendered intact with wiped `astc_cache.pack` + warm `vk_pipelines.bin`) and isolated 5 systemic bugs:
+    1. `pso_synth.c` emitted wrong depths (`D32S8` `0/3,407` vs `D32F` `65.0%` + `D16` `13.1%`), wrong 6-RT/8-RT G-buffer formats, false HDR10 promotion of `B10G11R11F` (`0x3F`), and wrong blend/write-mask rules.
+    2. `exec.c:12516` `pipe_key_fill()` copied all 8 `pcolor` slots (`memcpy(..., 32)`) instead of `0..nc-1`, leaking stale `pass_color[nc..7]` into `PipeKey` hashes and `pipe_manifest.bin`.
+    3. `6,500`-PSO linear cutoff starved `EFFECT` and all Pass-1 `RG8` G-Buffer/shadow variants (`p1=[0..0]`).
+    4. `warm_budget` (`3.0 ms` at 45 FPS, shared with `.smeta`/`.spv`) starved `34` already-warm `Demo005_0` PSOs (`p50 = 0.48 ms`) on frame 1 (`501` skipped draws).
+    5. `device.c:65` `pcache_file()` permanently latched `vk_pipelines-00000000-0000000000000000-fp0.bin` when called by `benchmark_init()` prior to `vk_init()`.
+- **Implementation & 3-Lens Adversarial Verification (`dff3d52`, [CODE_REVIEW.md](.mali/tab-s11/s16_1_teleport_forensics/CODE_REVIEW.md)):**
+  - Implemented `pso_synth.{c,h}` v2 (canonical `D32F`/`D16`/6-RT+8-RT G-buffer/depth-in-G-buffer/real BOTW blends, `PM_FLAG_HDR_RGB10_BIT`, `fs_no_ds_write`, VUID validation), `PIPE_MANIFEST_MAX_CAP=32768u` & `18,000` high-RAM cap with 3-wave interleaved Wave A/B/C quotas (`romfs_precompile.c`) + pre-merge `90%` byte soft-cap guard under `merge_lock`, dedicated `VkWarmPipeBurstBudget` (`24 ms / 96` hits, `1.5 ms / 32` cold probes, `LARECOMP_INLINE_WARM_BURST_US`, `LARECOMP_INLINE_WARM_US=0` rollback) in `warm_cache_fastpath.h`/`exec.c`, format-exact Maxwell `mw_classify_attr_consumer()` (`translate.c`), `exec.c:12516` trailing color zeroing + `keep_lookahead_dispatch()` ROAA/subpass propagation, `device.c` `pcache_file()` pre-`vk_init()` guard, and `Mali r49+` `EDS3 DepthClampEnable` default.
+  - 3 parallel `independent-verifier` subagents caught & resolved `2` CRITICAL + `11` MAJOR findings (incl. `ISET`/`FSETP` opcode swap, `DEPBAR`/`NOP` taint preservation, `LDC`/`FFMA32I` consumers, ROAA lookahead parity, `budget_hit` pre-merge guard, mid-synth cancel guard, Wave B `UKING_MAT` RG8 balance, and VUID validation).
+  - Offline `3,407`-key exact 704-byte binary corpus gate: **`2,977 / 3,407 (87.4%, 0 depth misses)`** (up from `6.4%`). All `6/6` ARM64 Bionic tests (`test_pso_synth`, `test_warm_cache_fastpath`, `test_no_vanish_budget`, `test_romfs_precompile`, `test_shader_pack`, `test_wide_gamut`) and host Python suites (`test_i18n_parity` 12 locales, `test_s13_pack_format`, `test_astc_pack_format`) PASSED.
+- **Physical `SM-X730` (`Mali-G925 r49p1`, `ARMv9.2-A`) Verification & Live Daily-Driver Deploy (`dff3d52`):**
+  - **Cold AOT Bake (`_bench_s16_1_verify/`, `0` Tier-1 history):** `[vk-cap] EDS3 dynamic state: depth_clamp=1`, Stage 1 `13,704/13,704` (`0` failed, `shader_cache.pack` v2 `139 MiB`), Stage 2 **`18,000/18,000` built (`0` failed)**, `vk_pipelines = 172.38 MiB` (`save_ok=1`), second-boot fast-skip **`0.55 ms`**.
+  - **Real `Demo005_0` Fast-Travel (Cold-AOT Run 1, Korok Forest -> Woodland Tower):** Link remained 100% visually intact on every frame (`s16_1_03_warp_1..6.png`, full cyan dissolve ribbons at locked **`40.0 FPS` / `25.0 ms`**, `0` skips on arrival vs `4,274` skips & full vanish on S16.0).
+  - **4-Scene Verification & `10-bit SDR Display P3`:** `10-bit SDR P3` verified natively on One UI (`wcg_sdr=1`, `kind=3`, `fmt=64`, `cs=1000104001`). 4-scene inline hit rate jumped from `5.9%` to **`92.3%` average (`1,642 / 1,779`)**: `kakariko-day` **`86.0%`** (`419/487`, `40.00 FPS`, `1% low 39.39`, `GPU p50 24.57 ms`, `p99 25.32 ms`, `0` compiles/`0` skips), `korok-clearing` **`97.1%`** (`409/421`, `max wait 6.10 ms`, `0` compiles/`0` skips), `zora-plaza` **`92.0%`** (`404/439`), `eldin-road` **`94.9%`** (`410/432`, `GPU p50 18.67 ms`, `p99 25.49 ms`, `0` compiles/`0` skips).
+  - **Fresh `ARMv9.2-A ThinLTO + IRPGO` Build & Live Tab S11 Upgrade:** Collected `5` `.profraw` profiles (`reload_korok-clearing` + 4 scenes) -> `tabs11_s16_1.profdata` (`1.61 MiB`, `6,008` functions, `14.25B` counts). Built & archived `.mali/apk/s16-findx9pro-aot-pso/BOTWRecompAndroid-s16_1-093-tabs11.apk` (`99,623,675` B, SHA-256 `9bae7b4a805dc867f37fddb8aa169414e98bf089acb3092dbb9d0d5f7b958efc`, `LARECOMP_TABS11_SILICON=ON`, `0` `-Werror=profile-instr-out-of-date` warnings).
+  - Deployed via `adb install -r` and ran live Start-Screen Precompile: migrated `shader_cache.pack` **`994.37 MiB` (v1) -> `139 MiB` (v2, `-855 MiB`)**, balanced Wave A/B across all 7 roles (`wB[UKING_MAT]=929`), stopped cleanly at soft-cap **`172.81 MiB` (`save_ok=1`)**. Ran `--ez bench_clean true` (`0` `_bench_*`, `0` `/data/local/tmp`), verified plain launcher-icon boot (`s16_1_06_live_ready.png`), and confirmed **`107/107` live saves + root INI + `.bak` = `0` SHA-256 diffs** (only expected `-fp16_frag=0/+color_gamut=rec709` schema migration in `v190/botwrecompandroid.ini`). `LARECOMP_DIMENSITY9500_SILICON` (`ARMv9.3-A`) & `vk_gpu_is_mali_g1_ultra()` kept intact for 1-step `PLG110` sync from `dff3d52`.
 
 ---
 
@@ -229,63 +250,16 @@ Active indexed English engineering ledger (2026-12-10 to 2026-12-28). Query sele
 
 ---
 
-## [2026-12-14] sm-x730-stage-s8-benchmark-v3 — SM-X730 Stage B1 Benchmark Validity Lockdown & Live `120 -> 60 Hz` Pacer Guard (COMPLETE)
+## Historical Archive Digest (2026-10-30 to 2026-12-14)
 
-- **Scope & Verification (`ff9fa2d..d123299`, tag `archive/20261227/s8-benchmark-v3`, [REPORT.md](.mali/silicon-9400p/s8_benchmark_v3/REPORT.md), upstreamed in `#856`):** Wired `DisplayManager.DisplayListener` live refresh tracking and `MaliPacerRefreshGuard` for graceful `120 -> 60 Hz` fallback without swapchain recreate; isolated IRPGO hooks into `pgo_hook.h`; locked down benchmark interference (touch/gamepad/motion/UI/HDR-headroom/autosave/pass-ring); added monotonic counters, `BenchWinBuf`, split SPIR-V/pipeline cache passport, `power_window` USB-confounding guard, DVFS stability gate, and HDR10->sRGB post-window PNG capture. Verified `10/10` host Python, `43/43` unrooted Bionic PASS on `SM-X730`, `0`-warn `IRPGO` build, and `kakariko-day` `39.75 FPS` (`<=3V 96.31%`, `100%` feedback coverage, `0` skipped/compiles).
-
----
-
-## [2026-12-14] sm-x730-stage-s7-ultra-eco — Stage S7 Ultra (`2x` Shadows Pacer + AFBC Edge AA + Auto PW -> Pure Stock Icon-Tap Retire) (DONE)
-
-- **Gate A `10 MB SLC` Sweep & Bounded `40 FPS` `120 Hz` VSync Corridor (`5b8ac85` atop `archive/20261213/s6-v071-lecture-visuals` `0affee2`):**
-  - Cooled 5-run `OPP 13` (`1274 MHz @ 695 mV`) `gpu_slc_policy` ABBA (`a1_slc15 -> b1_slc2 -> b2_slc2 -> a2_slc15 -> c1_slc7`) measured `slc2` vs `slc15` mean gain `+0.183 ms` (`kakariko-day`) and `+0.073 ms` (`zora-plaza`, below `0.15 ms` lock threshold, `slc7 -0.155 ms`); kept stock **`chosen_slc_policy = 15`**.
-  - Added bounded `+1 VSync` (`+8.333 ms`) phase escape within the `[4*P, 5*P)` queue-lead corridor (`mali_frame_pacer.h`) with deterministic ring resets on swapchain recreate, foreground resume, and `> 100 ms` stalls: `v3_slc15` (`shadow_scale = 2`, `1274 MHz`) hit `40.00/40.00 FPS` (`1% 38.72/38.81`, `dp<=3V 99.50/99.67%`, `period<=3V 99.83/99.83%`, `0` `period>33.3 ms`).
-- **Gate B AFBC-Safe Silhouette Edge AA, Auto-Ambient Paper White & Upper-Cliff Guard (`4ae58b6`, `28` files, `workspace_check.py pr PASS`):**
-  - **`edge_aa.h` + `shaders.c` + `exec.c`:** Added pre-upscale `1920x1200` `#version 310 es` fragment silhouette Edge AA (`0` `STORAGE_BIT`/`MUTABLE_FORMAT_BIT`, `14,228` B SPIR-V `0` warnings) using `texelFetch`, `sqrt(y / (y + 1.0))` proxy, interior texture preservation gate (`PSNR = inf` on low-contrast textures in `test_edge_aa.c`), `3`-step walk, and Karis `1/(1+lin)` HDR anti-halo blending (`0.484 ms` med `[gpuprof]`; `/dev/mali0` `+19.70 MB/f` vs `36.86 MB/f` uncompressed R+W, `afbc_compression_ratio_est = 1.87`). Cooled `OPP 13` Eco (`edge_off -> edge_on`): `40.00/40.02 FPS` (`kakariko`) & `40.00/40.00 FPS` (`zora`), `dp<=3V 99.50% / 99.67%`, `period<=3V 100.0% / 100.0%`, `GPU p50 22.28 / 21.36 ms`, `chosen_opp = 13`.
-  - **`hdr_paper_white_auto` + `mali_frame_pacer.h`:** Mapped clamped Android brightness (`140–225` nits across all `11` `i18n_*.inc`), EMA + `5`-nit Schmitt hysteresis (`140` startup `snap=1` -> `15` steps `145..220` -> resume `140 snap=1`), and tightened `div >= 3` upper cliff pull-down to `step_ns + 2*P - P/16` (`41.15 ms`).
-- **Gate C Fresh `7`-Scene `IRPGO`, `180s` Endurance, Shortcuts & Deploy (`archive/20261214/s7-ultra-eco`, [REPORT.md](.mali/silicon-9400p/s7_ultra_eco/REPORT.md)):**
-  - Verified **`10/10` host Python + `42/42` Bionic PASS** on `4ae58b6`. Merged `8` `.profraw` traces -> `tabs11_s7.profdata` (`1,453,392` B, `5,495` funcs, `75,670` blocks, `25.56B` counts); strict `ThinLTO+PGO` APK `.mali/apk/s7-ultra-eco/BOTWRecompAndroid-s7-tabs11-master.apk` (`99,201,927` B, `sha256: 8c3918f03dea...`, `0` PGO warnings).
-  - `180s` `1274 MHz` Eco: `kakariko-day` `40.0000 FPS` (`1% 39.11`, `dp<=3V 99.53%`, `period<=3V 100.0%`, `GPU 22.61/23.32 ms`, `SKIN 44.1 °C`), `zora-plaza` `40.0345 FPS` (`1% 38.73`, `period<=3V 99.94%`, `GPU 21.43/22.53 ms`, `SKIN 45.8 °C`, SF Thermal HAL `120->60 Hz` ~145s, `0` skipped draws, `0` `X925_SOLO` warnings). Deployed live INI (`shadow_scale=2`, `sgsr_edge_aa=1`, `hdr_paper_white_auto=1`, `fp16_frag=0`), `botw_tabs11.sh`, and 4 LF `Termux:Widget` shortcuts (`setsid -d` double-fork `0.4s` detach, `u0_a513:u0_a513`, `chmod 700`, `u:object_r:app_data_file:s0:c1,c258,c512,c768`); pre-S7 backup `.mali/user-backup/2026-12-14-pre-s7-deploy/mali/`; verified `0` diffs, **`91/91`** saves (`0` diffs), `31,545` `.spv`, `screen_brightness=11/1`, `s6-v071` (`0affee2`) intact.
-- **Root Retirement & `60s` Pure Stock Icon-Tap Validation (`archive/20261214/s7-ultra-stock`):**
-  - Restored & deleted `/data/local/tmp/botw_tabs11*` and Termux `BOTW_*.sh` (`0` sysfs diffs, `cpu7/core_ctl/min_cpus=0`). Audited `4ae58b6`: `X925_SOLO` is opt-in OFF (`mode=1` `cpu4-7` + `ADPF` active on plain launch), so `8c3918f03dea...` APK kept as-is.
-  - Pre-check backup `.mali/user-backup/2026-12-14-stock-check/mali/` (`92/92`). `60s` unrooted `kakariko-day` (`am start`, `0` sysfs tweaks): **`39.73 FPS`** (`1% 32.21`, `dp<=3V 95.89%`, `per<=3V 95.93%`, `5` `per>33.3 ms`, `GPU 24.69/25.85 ms`, `RT 23.21/24.84 ms`, `29.52 MCyc/f`, `1196 MHz`, `SKIN 36.9 °C`), `mode=1` (`0xf0`), `ADPF` 2-thread ON, `vk-render` `4-7` (`+3853` migs), `0` `X925_SOLO`, `0` sysfs diffs, `92/92` saves+INI, `32,157` `.spv`.
-
----
-
-## [2026-12-13] sm-x730-stage-s6-v071-lecture-visuals — SM-X730 Stage S6 (`v0.7.1-beta`), Visual Pack, Lecture Auto-Suspend & Fresh `ThinLTO+PGO` Deploy (COMPLETE)
-
-- **Gate A Rebase (`8cffe04` atop `upstream/main` `ddd35ec` `v0.7.1-beta`):** Folded in Wave 1A fixes (`5d03c0a`, `6e6de65`, `add33e9`, `3bf5151`, `dba3c2c`) plus Stage H `1.9.0` `tools/patches.py` parity while keeping `s5-main-hdrfix` (`6f99cf8`) untouched for rollback. Confirmed exact `40.00 Hz` `dt` (`framepace_period_ns = 25,000,000 ns`, `rt_vfr_update` `ratio = 0.750`, `interval = 1`, `rt_effect_dt_190`).
-- **Gate B Visual Pack, Clean `FP16` Sidecar Pipeline & Eco A/B (`a998f33`, `59afe0c1d035`):**
-  - Implemented `ssao_blur_fix` (`800x450 -> 960x600`, `exec.c`), world-3D `-0.585` `mipLodBias` + `AF 4x` with `vk_sampler_shared_world3d_ok` UI/shadow/LUT exclusion (`sampler_cache.h`, `textures.c`, `exec.c`), subtle PQ `ST.2084` IGN debanding, opt-in `shadow_scale=2` / `ssao_res`, and opt-in `fp16_frag` `.fp16.spv` sidecars (`23/23` real shaders `spirv-val` PASS, `593` sidecars warmed without cold Maxwell recompiles).
-  - `1274 MHz` Eco A/B (`kakariko-day` / `zora-plaza`): `B0` `40.00/40.02 FPS` (`GPU p95 22.74/21.80 ms`, `27.99/26.54 MCyc/f`), `B1` visuals `40.00/40.00 FPS` (`22.51/21.49 ms`, `27.70/26.37 MCyc/f`, `dp<=3V 99.50/99.67%`), `B2` +`FP16` `40.00/40.00 FPS` (`22.47/21.44 ms`, `27.35/26.14 MCyc/f`), `B3` +`2x` shadows failed `1274 MHz` Eco (`kakariko-day dp<=3V 92.33%`, `38` frames `> 33.3 ms`). Controlled SDR `hateno-dye-interior` `PSNR` check proved `FP16` shifted 3D RGB `p50` by `[-4, -6, -7]` vs `[-0.23, -0.97, +0.07]` baseline repeatability on `poster_yellow_paper` (`HUD ±0.2`), so `B1` (`fp16_frag = 0`, `shadow_scale = 1`) promoted by rule while keeping `2x` shadows and `FP16` opt-in in menu.
-- **Gate C `X925_SOLO` Recovery, Lecture `botw_tabs11.sh`, Fresh `IRPGO+ThinLTO` & Deploy (`0affee2`, [REPORT.md](.mali/silicon-9400p/s6_v071_lecture_visuals/REPORT.md)):**
-  - Fixed `X925_SOLO` permanent demotion (`cpu_topo.h`, `android.c`: `bump_cpu_affinity_epoch` + 1x retry before fallback; `test_mali_cpu_affinity` 3-cycle unit test). Authored LF-clean lecture `botw_tabs11.sh` checking `oom == 0 && cpuset == /top-app && bl_power == 0 && brightness > 0`: `3`-cycle live test measured `1662–1683 ms` pause (`0` static diffs) and `65–76 ms` `0x80` resume (`0.168–0.347s` ADB active lat).
-  - Merged 7-scene `tabs11_s6.profdata` (`1,481,272` B, `5,489` funcs, `75,576` blocks, `25.44B` counts) -> strict `ThinLTO+PGO` APK `.mali/apk/s6-v071-lecture-visuals/BOTWRecompAndroid-s6-tabs11-master.apk` (`99,190,499` B, `sha256: 290ab34e3d1d...`, `0` stale warnings). Passed **`12/12` host Python + `42/42` Bionic**; `180s` Eco endurance hit `40.00/40.11 FPS` (`dp<=3V 99.72/99.84%`, `GPU p50 21.93/20.70 ms`, `RT p50 15.80/13.75 ms`, `0` `X925_SOLO` warnings). Deployed APK + `/data/local/tmp/botw_tabs11.sh` + live INI (`pw=220`, `frame_rate=45`, `aniso=4`, `lod_bias_ultra=1`, `ru`); backup `.mali/user-backup/2026-12-13-pre-s6-deploy/mali/`; verified `0` diffs, **`91/91`** saves (`0` diffs), `30,971` `.spv`.
-
----
-
-## [2026-12-10] sm-x730-s5-main-hdrfix — SM-X730 Upstream Main Rebase (`v0.6.4-beta`), HDR10/PQ-SGSR1 Visual Fixes, SFU Opt & Eco PGO Redeploy (COMPLETE)
-
-- **Gate A Pure Rebase (`upstream/main` @ `6096566e1bd575a2c240fd94bed231f80632db8b`, `v0.6.4-beta + 38`, `versionCode 62`):**
-  - Fast-forwarded root `main` to `6096566`, kept `.mali/worktrees/s5-tabs11-master` (`6f81dfa`) untouched as rollback checkpoint, built `opus-1.6.1` (`libopus.a`) into `android/deps/out/lib/`, and rebased `Layers 1–9` cleanly into `.mali/worktrees/s5-main-hdrfix` (`feat/mali-s5-main-hdrfix`, `10` rebase commits `8db5bac..e17fd22` -> `14` commits total at `6f99cf8`).
-  - Verified `applicationId = com.botwrecomp.android` continuity (`standardRelease`), upstream `mali_tile_split=OFF`, `mali_transient_trim=OFF`, `scalar=1`, `S2.2 ROAA` `MERGED`, and `DEVICE` + AFBC `120 Hz` parity (`gateA_smoke`: Kakariko/Zora `GPU p50 21.45/21.24 ms`).
-- **Gate B HDR10 Colorimetry, `PQ-SGSR1` & SFU Optimization (`c227b01`, `a6eb00d`, `e2e5f9e`, `6f99cf8`):**
-  - **`c227b01`:** Added OLED `sdrToDisp22` / `vk_hdr_sdr_to_disp22` toe fixing lifted shadows, `K=0.85` chromaticity-preserving `tanh` highlight roll-off + soft path-to-white above `0.70*peak`, **`hdr_paper_white = 140` nits** (`80–300`), and live Android `HdrSdrRatio` clamping (`floor >= max(2*pw, 300)`).
-  - **`a6eb00d`:** Switched `PQ-SGSR1` to Rec.601 PQ luma edge detection (`edgeThr=0.045`, `maxDelta=0.040`), added firefly damper (`0.22..0.45 -> 0.35x`) and `2x2` linear RGB anti-ringing clamp (`sgsr_sharpness = 115`).
-  - **`e2e5f9e`:** Preserved game bloom `t1` mip view + `sampler 381` (`lod 1.0..1.0` instead of unblurred mip 0 dots) in `hdr_tonemap_intercept()` (`post_pass_ex_smp`/`hdr_tonemap_sampler`) and clamped `avg <= 2.0`; Eldin Northern Mine cherry-red artifacts fell `3,873 -> 8` (`peak 304.0 nits`, natural dark cannons, clean HUD over lava), and `kakariko-night`/`plateau`/`kakariko-day`/`zora-plaza` confirmed `310.8 nits`, `0` `.spv` invalidations, `DEVICE`+AFBC `120 Hz`.
-  - **`6f99cf8`:** Fixed `+1.05..+1.84 ms` C2 GPU overhead (`kakariko-day` `22.78–22.95 ms`) by cutting `sgsr1.frag` `pow()`s `-67%..-73%` (`30/78 -> 8/26` via scalar PQ-luma scaling) and replacing `present.frag` `sdrToDisp22` with a zero-`pow()` piecewise `sqrt(sqrt(x))` poly (`<= 0.306/1023` PQ error); `b4_eldin_check` verified crisp `window.png` (`310.5 nits`, `cherry=28`, `GPU 18.07–18.47 ms`).
-- **Gate C Fresh PGO, Cooled Eco Sweep, `180s` Endurance & Deploy ([REPORT.md](.mali/silicon-9400p/s5_main_hdrfix/REPORT.md)):**
-  - Merged 7 continuous `.profraw`s (`plateau`, `kakariko-day`, `zora-plaza`, `kakariko-pan`, `zora-pan`, `eldin-mine` `5x` + `reload_kakariko-day` `1x`) -> `tabs11_s5_main.profdata` (`1,430,232` B, `5,411` funcs, `73,571` blocks, `84.26B` counts). Strict PGO+ThinLTO build (`0` stale warnings): APK `.mali/apk/s5-main-hdrfix/BOTWRecompAndroid-s5-main-hdrfix-pgo.apk` (`99,121,583` B, `sha256: 603bcdcd...`), unstripped `libmain.so` (`26,396,096` B, `.text 0x36a74c`, `490` `.cold`, `4x 0x4000`, `opus` linked, `GAMELIB_ID 24ae0e59a903440a`, `0` MTE). **`33/33` Bionic PASS**, `test_command_snapshot` + `test_pipeline_prewarm` PASS, `6/6` host Python suites (`31,291` checks) PASS, `workspace_check pr PASS`.
-  - Updated `track_b_v2.py` (`SDHMS_DYNAMIC_KEYS` `gpu_bottom_freq`). Cooled Eco (`PW=140, SGSR1=115, no_game_fxaa=1, 5.1, X925_SOLO=1`): `plateau` `40.00/39.24` (`GPU 17.27 ms`), `kakariko-day` `40.00/36.94` (`21.52 ms`, 14 compiles), `zora-plaza` `40.00/38.80` (`20.72 ms`), `kakariko-pan` `40.00/37.41` (`19.87 ms`), `zora-pan` `39.99/37.08` (`17.07 ms`), `eldin-mine` `30s` **`40.00/39.24` (`GPU 17.70 ms`, `38.9 °C`)**, `180s` `kakariko-day` (**`40.0001/39.40`**, `100% 3V` `0 >33.3 ms`, **`GPU 21.40 ms`**, **`SKIN 45.5 °C`**, `-2.7 °C` vs S5), `268/268` audio intervals `0` xruns, `DEVICE`+AFBC `120 Hz`. Pre-deploy backup `.mali/user-backup/2026-12-10-pre-final-deploy/mali/`; live INI updated (`PW=140`, `SGSR1=115`, preserving `ru`/`45fps`/`5.1`/`touch`/`coop`), live `botw_tabs11.sh --eco` launch/stop clean (`pidof` empty, `0` static sysfs diffs, `91/91` saves `0` diffs, `108,274` `.spv` intact, `s5-tabs11-master` untouched at `6f81dfa`).
-
----
-
-## Historical Archive Digest (2026-10-30 to 2026-12-08)
-
-Complete execution details for `2026-12-03..2026-12-08` (`v061-beta-mali-rollout`, `Stage 0`, `A1`, `Track B`, `A2a`, `S1`–`S5`) live in `.mali/archive/MALI_PROGRESS_2026_11_25_to_2026_12_08.md`; earlier epochs (`2026-10-30`..`2026-12-03`) live in `.mali/archive/MALI_PROGRESS_*.md`.
+Complete execution details for `2026-12-10..2026-12-14` (`S5`–`S8`) live in `.mali/archive/MALI_PROGRESS_2026_12_10_to_12_14.md`; `2026-12-03..2026-12-08` live in `.mali/archive/MALI_PROGRESS_2026_11_25_to_2026_12_08.md`; earlier epochs live in `.mali/archive/MALI_PROGRESS_*.md`.
 
 | Date | Slug / Milestone | Pinned SHA | Outcome & Upstream Artifacts |
 |---|---|---|---|
+| `2026-12-14` | `sm-x730-stage-s8-benchmark-v3` | `d123299` | Archived in `MALI_PROGRESS_2026_12_10_to_12_14.md` (B1 validity lockdown, live `120->60 Hz` guard, `43/43` Bionic) |
+| `2026-12-14` | `sm-x730-stage-s7-ultra-eco` | `4ae58b6` | Archived in `MALI_PROGRESS_2026_12_10_to_12_14.md` (AFBC Edge AA, Auto PW, `180s 40.00 FPS`, pure unrooted retire) |
+| `2026-12-13` | `sm-x730-stage-s6-v071-lecture-visuals` | `0affee2` | Archived in `MALI_PROGRESS_2026_12_10_to_12_14.md` (`v0.7.1-beta` Visual Pack, `AF 4x`/`LOD`, `42/42` Bionic) |
+| `2026-12-10` | `sm-x730-s5-main-hdrfix` | `6f99cf8` | Archived in `MALI_PROGRESS_2026_12_10_to_12_14.md` (`v0.6.4-beta`, HDR10/PQ-SGSR1 bloom & SFU fix, `33/33` Bionic) |
 | `2026-12-08` | `sm-x730-stage-s5-tabs11-master` | `6f81dfa` (`846d1ed`) | Archived in `MALI_PROGRESS_2026_11_25_to_2026_12_08.md` (HDR10 PQ, `16:10` clarity, `5.1` AAudio, `180s 40.00 FPS`) |
 | `2026-12-08` | `sm-x730-stage-s4-full-soc` | `846d1ed` (`97298b6`) | Archived in `MALI_PROGRESS_2026_11_25_to_2026_12_08.md` (Track B v2, `X925_SOLO`, `7488 Mbps` DRAM, `180s` Eco) |
 | `2026-12-08` | `sm-x730-stage-s3-armv92-pgo` | `97298b6` (`bf423b1`) | Archived in `MALI_PROGRESS_2026_11_25_to_2026_12_08.md` (ARMv9.2-A no-MTE, CRC32C `fast_hash`, IRPGO `L1I -31.4%`) |
