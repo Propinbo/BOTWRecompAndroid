@@ -59,8 +59,15 @@ static _Atomic int nlate;
 static int cap_late;
 static bool vset_full;  // (a view didn't fit: a gone view's framebuffers are looked for in the whole table)
 static __thread bool begun;  // (this thread's vk_begin_rendering began a render pass)
+static __thread VkCommandBuffer begun_cb;
 static __thread uint8_t cur_roaa_mode;
 static __thread uint8_t cur_subpass;
+static void (*rp_end_pass_cb)(void);
+static void (*rp_full_barrier_cb)(VkCommandBuffer);
+void vk_rp_set_end_pass_cb(void (*end_cb)(void), void (*barrier_cb)(VkCommandBuffer)) {
+    rp_end_pass_cb = end_cb;
+    rp_full_barrier_cb = barrier_cb;
+}
 static _Atomic uint64_t rp_roaa_mode1_count, rp_roaa_mode2_merged, rp_roaa_mode2_unmerged;
 
 static uint64_t mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001b3ull; }
@@ -738,7 +745,30 @@ bool vk_begin_rendering_ex2(VkCommandBuffer cb, const VkRenderingInfo *ri, const
         fb = get_fb(rp, views, nv, w, h, &made);
         pthread_mutex_unlock(&fb_lock);
     }
+    if (begun) {
+        static int nested_log;
+        if (nested_log++ < 8) {
+            LOG("[vk] INVARIANT VIOLATION: nested vk_begin_rendering while classic render pass is active — closing prior pass\n");
+        }
+        if (rp_end_pass_cb) {
+            rp_end_pass_cb();
+        }
+        if (begun) {
+            if (begun_cb == cb) {
+                vk_end_rendering(cb);
+            } else {
+                begun = false;
+                begun_cb = VK_NULL_HANDLE;
+                cur_roaa_mode = 0;
+                cur_subpass = 0;
+            }
+        }
+        if (rp_full_barrier_cb) {
+            rp_full_barrier_cb(cb);
+        }
+    }
     begun = fb != VK_NULL_HANDLE;
+    begun_cb = begun ? cb : VK_NULL_HANDLE;
     if (!fb) {
         if (rec) rec->state = 3;
         cur_roaa_mode = 0;
@@ -782,6 +812,7 @@ void vk_end_rendering(VkCommandBuffer cb) {
         vkCmdEndRenderPass(cb);
     }
     begun = false;
+    begun_cb = VK_NULL_HANDLE;
     cur_roaa_mode = 0;
     cur_subpass = 0;
 }

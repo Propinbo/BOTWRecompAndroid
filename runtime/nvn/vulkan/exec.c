@@ -2996,7 +2996,9 @@ static bool gmem_miss_log_on(void) {
 #ifdef __ANDROID__
 static void init_pipe_manifest_from_exec(void);
 #endif
+static void vk_end_pass_cb(void);
 void vk_exec_init(void) {
+    vk_rp_set_end_pass_cb(vk_end_pass_cb, vk_full_barrier);
     prof = getenv("LARECOMP_VK_PROF") != NULL;
 #ifdef __ANDROID__
     extern void vk_memfd_probe(void);
@@ -3486,6 +3488,7 @@ static void save_texture_raw(TexBackend *b, const char *path);
 static TexBackend *pass_dump_b;  // (debug frame) the color target the open pass draws into
 static uint32_t pass_dump_layer = ~0u;  // (a depth-only pass: its depth target's layer, dumped as red)
 void vk_end_pass(void) { vk_end_pass_at(0); }
+static void vk_end_pass_cb(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
 static int nfg_composite;  // S2NFG: 1 the draw being recorded is the scene's composite, 2 it is in the open pass
 static TexBackend *nfg_final;  // (2) the image it draws into
@@ -7824,6 +7827,7 @@ static void alias_copy(CopyAlias *a, VkImageAspectFlags aspects, const char *why
     gp_mark(cb, "copy texture (deferred, %s%s) %ux%u", why, aspects == d->aspect ? "" : ", stencil only", a->dst->width, a->dst->height);
     VkImageCopy c = {.srcSubresource = {aspects, 0, 0, 1}, .dstSubresource = {aspects, 0, 0, 1}, .extent = {d->width, d->height, 1}};
     vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
     if (aspects == d->aspect) stat_alias_copied++; else stat_alias_partial++;
     if (ct_on()) LOG("[ct] alias copy %p -> %p aspects %#x (%s)\n", (void *)a->src, (void *)a->dst, aspects, why);
 }
@@ -8133,6 +8137,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                     uint32_t lv = st.rt.has_cview[k] && (st.rt.cview[k].setmask & 1) ? st.rt.cview[k].base_level : 0;
                     if (!lv && wb_eligible(t, src, 0)) {
                         uploaded_sync = vk_tex_upload_for_load(t);
+                        if (uploaded_sync) { vk_mali_bar_on_nonfrag_prod(&g_mali_bar); }
                         break;
                     }
                 }
@@ -8162,6 +8167,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                                   .extent = {w ? w : 1, h ? h : 1, 1}};
                 vkCmdCopyImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
             }
+            vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
             if (g_debug_frame && (src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) {
                 static int nd;
                 char path[128];
@@ -9568,8 +9574,12 @@ static bool dchain_keeps(uint32_t op) {  // (records no GPU work: binds, state, 
 static void gfast_finish(VkCommandBuffer cb) {
 #ifdef __ANDROID__
     if (gfast_win.buffer) {  // (stored into the heap itself: visible to what follows)
-        if (dchain_ok()) dchain_after = true;
-        else vk_full_barrier(cb);
+        if (dchain_ok()) {
+            vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
+            dchain_after = true;
+        } else {
+            vk_full_barrier(cb);
+        }
         return;
     }
 #endif
@@ -11432,6 +11442,17 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 memo[ms].tex = e->tex; memo[ms].vh = vh; memo[ms].frame = frame; memo[ms].gen = vk_view_gen;
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].tfmt = tfmt; memo[ms].view = view;
             }
+#ifdef __ANDROID__
+            if (stage < 2 && g_vk.mali_rp_merge_opt && in_pass && !g_mali_active_pass.read_overflow) {
+                if (st_->is_image) {
+                    g_mali_active_pass.read_overflow = true;
+                } else {
+                    NvnTexture *rt_ap = naliases ? alias_read(e->tex) : e->tex;
+                    TexBackend *b_ap = rt_ap ? (TexBackend *)rt_ap->backend : NULL;
+                    if (b_ap && b_ap->image) { mali_active_pass_note_read(&g_mali_active_pass, b_ap->image); }
+                }
+            }
+#endif
             renderer_texture_scale(e->tex, &sc[0], &sc[1]);
             if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
             wh[0] = e->tex->width; wh[1] = e->tex->height;
@@ -15218,6 +15239,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
         VkImageResolve rv = {.srcSubresource = {sa, slv, sly, 1}, .srcOffset = {sx0, sy0, 0}, .dstSubresource = {da, dlv, dly, 1},
                              .dstOffset = {dx0, dy0, 0}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
         vkCmdResolveImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rv);
+        vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
         return;
     }
     if (s->samples != d->samples) return;
@@ -15452,6 +15474,7 @@ static VkImageView smaa_lut(int i) {
         VkSpan s = vk_transient_copy(i ? smaa_search_tex() : smaa_area_tex(), (uint64_t)w * h * bpp, 16);
         VkBufferImageCopy c = {.bufferOffset = s.off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
         vkCmdCopyBufferToImage(cb, s.buf, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
     }
     return post_view(d);
 }
@@ -15464,8 +15487,16 @@ static void post_pass_ex_smp_bar(VkCommandBuffer cb, const char *fs, const VkIma
     VkFormat fmt = dst_fmt != VK_FORMAT_UNDEFINED ? dst_fmt : dst->format;
     VkPipeline pipe = post_pipeline(fs, fmt, write_mask);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
     if (!pipe) return;
-    if (narrow_barrier) vk_full_barrier(cb);
-    else vk_full_barrier(cb);
+    if (in_pass) {
+        static int inv_log;
+        if (inv_log++ < 8) {
+            LOG("[vk] INVARIANT VIOLATION: post_pass(%s) called with open render pass — closing\n", fs);
+        }
+        vk_end_pass();
+        cb = vk_cmd();
+    }
+    (void)narrow_barrier;
+    vk_full_barrier(cb);
     static const VkComponentMapping id = {0};
     VkImageView dst_v = fmt == dst->format ? post_view(dst)
                                            : vk_image_view(dst, VK_IMAGE_VIEW_TYPE_2D, fmt, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -15724,8 +15755,9 @@ static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
     TexBackend *b0 = vk_tex(t0, false), *b1 = vk_tex(t1, false);
     if (!b0 || !b0->image || !b1 || !b1->image) return false;
 #ifdef __ANDROID__
-
-    
+    vk_mali_rp_flush_clears_for(b0->image);
+    vk_mali_rp_flush_clears_for(b1->image);
+    vk_mali_rp_flush_clears_for(rt_b->image);
 #endif
     (void)r;
     vk_end_pass();
@@ -15750,28 +15782,8 @@ static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
         (float)gamut_mode, 0.0f, 0.0f, 0.0f,
     };
     gp_mark(cb, "hdr tonemap %ux%u (peak=%.2fx gamut=%d)", rt_b->width, rt_b->height, peak, gamut_mode);
-    post_pass_ex_smp(cb, vk_post_fp16_on() ? "hdr_tonemap_fp16.frag" : "hdr_tonemap.frag", views, samplers, 2, rt_b, rt_b->format, pc, 80, false, false, rt_wmask);
-    if (g_vk.props.vendorID == 0x13B5) {
-        VkMemoryBarrier2 mb = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-                            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
-                             VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
-        };
-        VkDependencyInfo dep = {
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .memoryBarrierCount = 1,
-            .pMemoryBarriers = &mb,
-        };
-        vkCmdPipelineBarrier2(cb, &dep);
-    } else {
-        vk_full_barrier(cb);
-    }
+    post_pass_ex_smp(cb, vk_post_fp16_on() ? "hdr_tonemap_fp16.frag" : "hdr_tonemap.frag", views, samplers, 2, rt_b, rt_b->format, pc, 80, false, rt_wmask != 0xFu, rt_wmask);
+    vk_full_barrier(cb);
     if (rt_b->promoted_linear_rt && (rt_wmask & 7u) == 7u) rt_b->linear_srgb = true;
     snapshots_invalidate_for(rt, "hdr-tonemap");
     snapshots_invalidate(rt);
@@ -15874,8 +15886,10 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
             replace_fxaa = false;
         if (!need_upscale && !do_aa && !replace_fxaa) return false;
 #ifdef __ANDROID__
-        
-        if (replace_fxaa && rt_b) 
+        vk_mali_rp_flush_clears_for(b->image);
+        if (replace_fxaa && rt_b) {
+            vk_mali_rp_flush_clears_for(rt_b->image);
+        }
 #endif
         vk_end_pass();
         VkCommandBuffer cb = vk_cmd();

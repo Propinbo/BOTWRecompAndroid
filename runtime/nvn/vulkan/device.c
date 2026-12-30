@@ -3192,6 +3192,9 @@ void backend_present(NvnTexture *t) {
     g_last_presented = t;
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
+    if (b->image) {
+        vk_mali_rp_flush_clears_for(b->image);
+    }
     vk_end_pass();
 #ifdef __ANDROID__
     {

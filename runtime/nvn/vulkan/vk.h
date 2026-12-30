@@ -161,6 +161,7 @@ uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
 void vk_end_pass(void);
+void vk_rp_set_end_pass_cb(void (*end_cb)(void), void (*barrier_cb)(VkCommandBuffer));
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
 #ifdef __ANDROID__
 void vk_mali_rp_forget_image(VkImage img);
