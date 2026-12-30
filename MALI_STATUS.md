@@ -15,7 +15,7 @@ Last updated: `2026-12-30` (`Europe/Moscow`)
 | Worktree | Branch | HEAD | Purpose |
 |---|---|---|---|
 | Root `.` | `main` | `45c203c` | `upstream/main` base & `.agents/`/`.mali/` docs |
-| `.mali/worktrees/s16-findx9pro-aot-pso` | `feat/s16-findx9pro-aot-pso` | `25d636e` | **Stage S16.3 Dual-Mali Daily Driver** (`45c203c`, v2 pack, AOT v3 `24k/256 MiB`, Zero-Skip, S16.3 Mali-RP + `output_scale` 16px fix) |
+| `.mali/worktrees/s16-findx9pro-aot-pso` | `feat/s16-findx9pro-aot-pso` | `482730f` | **Stage S17 Dual-Mali Daily Driver** (`45c203c`, v2 pack, AOT v4 `24k/256 MiB`, Zero-Skip, S16.3 Mali-RP + S17 WCG/HDR10 No-Game-FXAA, linear 32-bit `RGB10A2` WCG SDR, anti-oscillation 40 FPS ADPF) |
 | `.mali/worktrees/pr-2a-1-bc-copy` | `fix/bc-buffer-to-texture-copy` | `bee20ad` | **Open PR `#866`** (`#741` BC buf->tex copy) |
 | `.mali/worktrees/pr-2a-2-audio-recovery` | `fix/sdl3-audio-stream-recovery` | `2621759` | **Open PR `#867`** (`#742` SDL3 audio recovery) |
 | `.mali/worktrees/pr-2a-3-battery-voltage` | `fix/android-battery-voltage-units` | `18abd1b` | **Open PR `#868`** (battery voltage HAL) |
@@ -29,11 +29,11 @@ Last updated: `2026-12-30` (`Europe/Moscow`)
 | Device | Role | GPU / Driver | Installed App & Verified State |
 |---|---|---|---|
 | **OPPO Find X9 Pro (`PLG110`)** *(unrooted)* | **Primary (R&D & Daily)** | `Mali-G1-Ultra MC12` (`0xe8800010`, `r54p1-707b555`, `MT6993`) | **`s16-093-findx9pro`** (`a5cd6b3`, APK `f91ae836f8d8`, `0`-warn `IRPGO`); `0` `_bench_*`; `shader_cache.pack` v2 `140.3 MiB` (`-851 MiB`, `3.7 ms`), `pipe_manifest` `6,500` (`uncompiled=0`), `vk_pipelines` `122.0 MiB`, `astc` `216 MiB`; `71/71` saves `0` SHA diffs |
-| **Tab S11 (`SM-X730`)** *(unrooted)* | **Secondary (Upgraded)** | `Mali-G925` (`r49p1`, `MT6991`) | **`s16_3-093-tabs11`** (`25d636e`, `07fb1af2b20b`, `0`-warn `ARMv9.2-A IRPGO`); `0` `_bench_*`; `Ready · 23,992` (`195.4 MiB`, `0` re-bake); live `40 FPS` `75%` `1x Shadows` `Aniso 4x` `10-bit P3` `log_file=0` (`Korok 40.00 FPS`, `100% <=3V`, `GPU 20.82 ms`, `39.9 C`); `107/107` saves & `6/6` cache `0` diffs |
+| **Tab S11 (`SM-X730`)** *(unrooted)* | **Secondary (Upgraded)** | `Mali-G925` (`r49p1`, `MT6991`) | **`s17-093-tabs11`** (`482730f`, `6df6b915f259`, `0`-warn `ARMv9.2-A IRPGO`); `0` `_bench_*`; `Ready · 24,000` (`195.2 MiB`, `epoch=0x04ec61c1`, `uncompiled=0`); dynamic Korok Center `40.00 FPS` (`1% 38.00 / 0.1% 37.04`, `0` 30-FPS drops, `OPP 24 988 MHz` flat = `-17.9%` GPU cycles, `vk-render p99 24.94 ms`); `110/110` saves+INI+ASTC `0` diffs |
 
 *Retired (`2026-12-27`):* Odin 3 (`3f420b7`) & OP13 (`CPH2653`) -> `.mali/archive/AGENTS_ADRENO830_ARCHIVE.md`.
 
 ## Active Priorities & Latest Progress
 
-- **Next Priority:** When `PLG110` reconnects, run 1-step `ARMv9.3-A` `ThinLTO+IRPGO` rebuild from `25d636e` (`LARECOMP_DIMENSITY9500_SILICON=ON`) to sync Stage `S16.3` (AOT v3 + Zero-Skip + Bow-hang/Pause-flicker + `output_scale` `85%/70%/68%/65%` fix) onto `Find X9 Pro`; track `mamcjr` review on Wave 2A (`#866`–`#868`) and open priority Wave-2 bugfix PR for `45c203c` missing Mali-RP hooks once Wave 2A clears.
-- **Latest (`MALI_PROGRESS.md`):** `sm-x730-stage-s16-3-mali-rp-hotfix`, `sm-x730-stage-s16-2-zero-blink-aot`, `sm-x730-stage-s16-1-zero-vanish-aot`, `oppo-plg110-stage-s16-aot-pso`, `pr-wave-2a-plain-bugfixes`.
+- **Next Priority:** When `PLG110` reconnects, run 1-step `ARMv9.3-A` `ThinLTO+IRPGO` rebuild from `482730f` (`LARECOMP_DIMENSITY9500_SILICON=ON`) to deploy unified Stage `S16.3 + S17` (AOT v4 + Zero-Skip + Bow-hang/Pause-flicker + `No Game FXAA` HDR10/WCG fix + linear `RGB10A2` WCG SDR + anti-oscillation 40 FPS ADPF) onto `Find X9 Pro`; track `mamcjr` review on Wave 2A (`#866`–`#868`) and open priority Wave-2 bugfix PR for `45c203c` missing Mali-RP hooks once Wave 2A clears.
+- **Latest (`MALI_PROGRESS.md`):** `sm-x730-stage-s17-korok-40fps-lock`, `sm-x730-stage-s16-3-mali-rp-hotfix`, `sm-x730-stage-s16-2-zero-blink-aot`, `sm-x730-stage-s16-1-zero-vanish-aot`, `oppo-plg110-stage-s16-aot-pso`.
