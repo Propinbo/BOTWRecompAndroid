@@ -1,6 +1,6 @@
 # BOTWRecompAndroid Platform Status
 
-Last updated: `2026-12-29` (`Europe/Moscow`)
+Last updated: `2026-12-30` (`Europe/Moscow`)
 
 ## Upstream & Baseline
 
@@ -18,7 +18,7 @@ Last updated: `2026-12-29` (`Europe/Moscow`)
 | Worktree | Branch | HEAD | Purpose |
 |---|---|---|---|
 | Root `.` | `main` | `45c203c` | `upstream/main` base & `.agents/`/`.mali/` docs |
-| `.mali/worktrees/s16-findx9pro-aot-pso` | `feat/s16-findx9pro-aot-pso` | `dff3d52` | **Stage S16.1 Dual-Mali Daily Driver** (`45c203c`, `#861` v2 pack, AOT PSO v2 `18k`, `24ms` warm-burst, `Mali r49+ EDS3`, S15 WCG) |
+| `.mali/worktrees/s16-findx9pro-aot-pso` | `feat/s16-findx9pro-aot-pso` | `1754e16` | **Stage S16.2 Dual-Mali Daily Driver** (`45c203c`, v2 pack, AOT v3 `24k/256 MiB`, `50 ms` warm-shader, `300 ms` Zero-Skip, S15 WCG) |
 | `.mali/worktrees/pr-2a-1-bc-copy` | `fix/bc-buffer-to-texture-copy` | `bee20ad` | **Open PR `#866`** (`#741` BC buf->tex copy) |
 | `.mali/worktrees/pr-2a-2-audio-recovery` | `fix/sdl3-audio-stream-recovery` | `2621759` | **Open PR `#867`** (`#742` SDL3 audio recovery) |
 | `.mali/worktrees/pr-2a-3-battery-voltage` | `fix/android-battery-voltage-units` | `18abd1b` | **Open PR `#868`** (battery voltage HAL) |
@@ -32,11 +32,11 @@ Last updated: `2026-12-29` (`Europe/Moscow`)
 | Device | Role | GPU / Driver | Installed App & Verified State |
 |---|---|---|---|
 | **OPPO Find X9 Pro (`PLG110`)** *(unrooted)* | **Primary (R&D & Daily)** | `Mali-G1-Ultra MC12` (`0xe8800010`, `r54p1-707b555`, `MT6993`) | **`s16-093-findx9pro`** (`a5cd6b3`, APK `f91ae836f8d8`, `0`-warn `IRPGO`); `0` `_bench_*`; `shader_cache.pack` v2 `140.3 MiB` (`-851 MiB`, `3.7 ms`), `pipe_manifest` `6,500` (`uncompiled=0`), `vk_pipelines` `122.0 MiB`, `astc` `216 MiB`; `71/71` saves `0` SHA diffs |
-| **Tab S11 (`SM-X730`)** *(unrooted)* | **Protected Secondary (Upgraded)** | `Mali-G925` (`r49p1`, `MT6991`) | **`s16_1-093-tabs11`** (`dff3d52`, APK `9bae7b4a805d`, `0`-warn `ARMv9.2-A IRPGO`); `0` `_bench_*`; `shader_cache` v2 `139 MiB` (`-855 MiB`), `pipe_manifest` `18,000` (`uncompiled=0`), `vk_pipelines` `172.81 MiB` (`EDS3 depth_clamp=1`), `astc` `163 MiB`, `0.55 ms` fast-skip; `107/107` saves `0` SHA diffs vs `2026-12-29` |
+| **Tab S11 (`SM-X730`)** *(unrooted)* | **Secondary (Upgraded)** | `Mali-G925` (`r49p1`, `MT6991`) | **`s16_2-093-tabs11`** (`1754e16`, `2cb256219114`, `0`-warn `ARMv9.2-A IRPGO`); `0` `_bench_*`; `shader` v2 `157.7 MiB`, `manifest` `23,992` (`Ready`), `vk_pipelines` `195.4 MiB`, `astc` `171.0 MiB`, `0.72 ms` skip, `0` skips on `Demo005_0`; `109/109` `0` diffs vs `2026-12-30` |
 
 *Retired (`2026-12-27`):* Odin 3 (`3f420b7`) & OP13 (`CPH2653`) -> `.mali/archive/AGENTS_ADRENO830_ARCHIVE.md`.
 
 ## Active Priorities & Latest Progress
 
-- **Next Priority:** When `PLG110` reconnects, run 1-step `ARMv9.3-A` `ThinLTO+IRPGO` rebuild from `dff3d52` (`LARECOMP_DIMENSITY9500_SILICON=ON`) to sync `S16.1` onto `Find X9 Pro`; track `mamcjr` review on Wave 2A (`#866`–`#868`) and prepare Wave 2B micro-batch (`<=3` open PRs).
-- **Latest (`MALI_PROGRESS.md`):** `sm-x730-stage-s16-1-zero-vanish-aot`, `oppo-plg110-stage-s16-aot-pso`, `pr-wave-2a-plain-bugfixes`, `pr-852-merged-and-upstream-sync`, `oppo-plg110-stage-s15-wcg-and-opt`.
+- **Next Priority:** When `PLG110` reconnects, run 1-step `ARMv9.3-A` `ThinLTO+IRPGO` rebuild from `1754e16` (`LARECOMP_DIMENSITY9500_SILICON=ON`) to sync Stage `S16.2` (`256 MiB / 24k` AOT v3, `50 ms` warm-shader burst, `300 ms` Zero-Skip) onto `Find X9 Pro`; track `mamcjr` review on Wave 2A (`#866`–`#868`) and prepare Wave 2B micro-batch (`<=3` open PRs).
+- **Latest (`MALI_PROGRESS.md`):** `sm-x730-stage-s16-2-zero-blink-aot`, `sm-x730-stage-s16-1-zero-vanish-aot`, `oppo-plg110-stage-s16-aot-pso`, `pr-wave-2a-plain-bugfixes`, `pr-852-merged-and-upstream-sync`.

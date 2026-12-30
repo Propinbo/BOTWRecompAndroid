@@ -1,9 +1,10 @@
 # MALI Contribution Execution Progress
 
-Active indexed English engineering ledger (2026-12-20 to 2026-12-29). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-12-14) are summarized in the bottom digest and archived under `.mali/archive/`.
+Active indexed English engineering ledger (2026-12-20 to 2026-12-30). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-12-14) are summarized in the bottom digest and archived under `.mali/archive/`.
 
 ## Table of Contents
 
+- [2026-12-30] sm-x730-stage-s16-2-zero-blink-aot — Stage S16.2 Frame-Exact Residual First-Teleport Blink Elimination (`AOT v3` `256 MiB / 24k`, 4-Bone Skinned VS, `50 ms` Warm-Shader Burst, `300 ms` `Zero-Skip`) & `SM-X730` `ARMv9.2-A ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-29] sm-x730-stage-s16-1-zero-vanish-aot — Stage S16.1 `Demo005_0` Fast-Travel Forensics, Zero-Vanish AOT PSO Synthesizer v2, `24 ms` Warm-Burst, Format-Exact SASS, `Mali r49+ EDS3` & `SM-X730` `ARMv9.2-A ThinLTO+IRPGO` Daily-Driver Upgrade (DONE)
 
 - [2026-12-28] oppo-plg110-stage-s16-aot-pso — Stage S16 `upstream/main` (`45c203c`) Rebase (`#861` v2 Pack + 12 Locales), Universal Start-Screen AOT Vulkan PSO Precompiler, `EDS3` Collapse, `No-Vanish` Guard & Fresh `PLG110` `ThinLTO+IRPGO` Deploy (DONE)
@@ -21,6 +22,27 @@ Active indexed English engineering ledger (2026-12-20 to 2026-12-29). Query sele
 - [2026-12-25] sm-x730-stage-s10-rebase-092 — SM-X730 Stage S10 Unified `v0.9.2-beta` Rebase, Fresh 7-Scene `IRPGO` & Unrooted Deploy (DONE)
 - [2026-12-20] oppo-plg110-stage-s9-d9500-baseline — OPPO Find X9 Pro (`PLG110`, Dimensity 9500 / `Mali-G1-Ultra MC12` `r54p1`) Bring-Up & 24-Scene Matrix (COMPLETE)
 - Historical Archive Digest (2026-10-30 to 2026-12-14)
+
+---
+
+## [2026-12-30] sm-x730-stage-s16-2-zero-blink-aot — Stage S16.2 Frame-Exact Residual First-Teleport Blink Elimination (`AOT v3` `256 MiB / 24k`, 4-Bone Skinned VS, `50 ms` Warm-Shader Burst, `300 ms` `Zero-Skip`) & `SM-X730` `ARMv9.2-A ThinLTO+IRPGO` Deploy (DONE)
+
+- **Frame-Exact Forensic Root-Cause Proof on `SM-X730` ([REPORT.md](.mali/tab-s11/s16_2_residual_blink_forensics/REPORT.md)):**
+  - Pulled live `v190/cache/pipe_manifest.bin` (`18,513` records) read-only before any launch and ran every-single-frame (`0` blind spots) reproduction of `Demo005_0` fast-travel (Korok Forest `save_0/2/` -> Woodland Tower) from a fresh cold S16.1 AOT cache (`18,000/18,000`, `151.97 MiB`, `0` Tier-1 history), proving 5 root causes behind the `16`-frame (`400 ms`, `311` skipped draws) residual departure blink + `5`-frame (`41`-skip) arrival blink:
+    1. `maxwell_infer_attr_kind()` multi-reg `.64/.128` taint clobber dropped `1,415` skinned `UKING_MAT` VS variants (`mat: 8,815 -> 7,400`), plus BOTW 8-bone uber-shaders inferred `inf_ak=0xc0` while 4-bone Link dissolve meshes bound `ak=0x40`.
+    2. `get_program()` still used legacy `3.0 ms` `warm_budget`, cutting off `15` already-warm shaders on departure frame 0 (`3.62 ms` single inflate) and `20` on arrival frame 0.
+    3. Live S13.1 -> S16.1 upgrade retained `65.66 MiB` of dead S13.1 binaries inside `vk_pipelines.bin`, hitting the `172.81 MiB` soft cap at `12,928/18,000` (truncating `5,072` PSOs including `100%` of Wave B) while falsely stamping them compiled.
+    4. Wave A/B caps starved Wave C (`wC=0`, dropping `D16` shadow-casters, `8-RT` G-buffer, `ROAA`, `wm=0`, `TERRAIN` clipmaps).
+    5. `2.0 ms` `No-Vanish` timed out on `18/19` (`94.7%`) residual cold compiles (`17–197 ms`).
+- **Two-Layer Architecture, 3-Lens Adversarial Hardening & Bionic Verification (`1754e16`, [CODE_REVIEW.md](.mali/tab-s11/s16_2_residual_blink_forensics/CODE_REVIEW.md)):**
+  - **Layer 1 (`translate.c`, `device_compat.h`, `device.c`, `imgui_glue.cpp`, `pso_synth.{c,h}`, `pipe_manifest.{c,h}`, `romfs_precompile.{c,h}`):** Multi-reg destination width clearing (`LDC/LDG/LDL/LDS.64/.128` `sz>=6`, vector `ALD`, `TEX/TLD/TLD4/TXQ`, `TEXS/TLDS/TLD4S` dual-dest, `HSETP2` no-dst, `@!pt` skip) + sticky int promotion + 4-bone `a6`-only (`0x40`) skinned VS emission (`mat: 7,400 -> 9,998`, `+2,598`); `>= 12 GB` RAM tier (`total_mb >= 11000` -> `256 MiB`, `230.4 MiB` 90% cap, `24,000` PSOs, `PIPE_MANIFEST_MAX_CAP=40960u`, keeping `#858` `64/128/192 MiB` for `<= 8 GB`); `pso_synth` v3 (`PSO_SYNTH_MAX_PER_PAIR=32u`, `PSO_BLEND_ALPHA_MAX` UI parity + `COLOR_MAX/MIN` terrain clipmaps, `D16` & `8-RT` promoted to Wave C); foreground `vk_pipeline_cache_reset_for_rebake()` purging dead bloat (`ImGui` detached to `VK_NULL_HANDLE`, locked `pcs_query_cache_bytes()`, `_Atomic` `g_pcs_saved`, `vk_exec_pipe_helpers_busy()` guard); Tier-2 -> Tier-1 live promotion + `pipe_manifest_prune_uncompiled_tier2()` / `pipe_manifest_prune_uncompiled_all()`.
+  - **Layer 2 (`warm_cache_fastpath.h`, `no_vanish_budget.h`, `exec.c`, `main.c`):** Dedicated `50 ms / 96`-hit warm shader-module burst (`LARECOMP_INLINE_WARM_SHADER_BURST_US`, `4 ms / 64` miss cap); `300 ms` cumulative/frame `Zero-Skip` (`LARECOMP_ZERO_SKIP_MS=300`, `0` disables) strictly gated on `vk_precompile_is_ready()` covering 3D G-buffer, skinned/discard/depth-tested actors, AND depth-only shadow-casters, with unconditional `jobs_lock`/`wjobs_lock`/`tjobs_lock` promotion, pre-wait `keep_lookahead_dispatch()` (separate Prog/Pipe frames), `WD_R_BUILD_WAIT` + `vk_async_note_block_wait_ns()` + `account_build_wait()`, `<= 50 ms` `CLOCK_REALTIME` slices, and `600 ms` per-object hung-build bailout.
+  - 3 parallel `independent-verifier` subagents caught & resolved `4` CRITICAL + `8` MAJOR + all valid MINOR findings. Offline corpus: `93.54%` (`2,664/2,848`) S13.1 + `89.66%` (`373/416`) S16.1 tail (`0` validation fails). All host suites (`12/12` locales, `test_pipeline_cache_save.py`) and **`57/57` ARM64 Bionic tests** (`tools/test_android_runtime.ps1`) PASSED.
+- **Physical `SM-X730` (`Mali-G925 r49p1`, `ARMv9.2-A`) Frame-Exact Zero-Blink Proof & Live Deploy (`1754e16`):**
+  - **Cold Bake (`_bench_s16_2_verify/`, `0` Tier-1 history):** `24,000/24,000` built (`0` failed), `vk_pipelines = 224.92 MiB < 230.4 MiB` (`save_ok=1`), `peak_rss = 838 MiB`, `486.98 s`, fast-skip **`0.72–0.76 ms`**.
+  - **Run A (`LARECOMP_ZERO_SKIP_MS=0`, Pure Layer 1):** Departure frame 0 loaded `32/32` warm shaders (`26.30 ms, cut=0`) and hit `30/32` pipelines (`4.45 ms, cut=0`), cutting departure skips `311 -> 8` (`-97.4%`, **`skin=0` on every frame of departure & arrival**).
+  - **Run B (`LARECOMP_ZERO_SKIP_MS=300`, Full S16.2 Default):** **`0` skipped draws (`gb=0, shd=0, skin=0, disc=0`, `wprog_cut=0`, `wpipe_ch=0`, `wpipe_cm=0`) across EVERY SINGLE FRAME** of departure and arrival (`17/17` rescued, `0` timeouts, max single-frame wait `49.88 ms`).
+  - **Fresh `ARMv9.2-A ThinLTO + IRPGO` Build & Live Deploy:** Collected `4` `.profraw` profiles -> `tabs11_s16_2.profdata` (`1.54 MiB`, `6,023` functions, `17.05B` counts); built `0`-warn `.mali/apk/s16-findx9pro-aot-pso/BOTWRecompAndroid-s16_2-093-tabs11.apk` (`SHA-256 2cb2562191142ed91e66bbc297a98cab54912dfbfa9599792a6b8d022dec5269`, `LARECOMP_TABS11_SILICON=ON`, `LARECOMP_DIMENSITY9500_SILICON=OFF`); steady-state 3-scene check (`29.86–30.00 FPS` native `2560x1600`, `28.4 C`, `0` skips/compiles). Live upgrade purged `173.28 -> 0.00 MiB` (`14,593` old Tier-2 cleared, `4,000` live Tier-1 preserved), baked `23,992` PSOs (`195.38 MiB`, `peak_rss = 774 MiB`, pruned `8` dead legacy Tier-1 in `0.04 s`), confirmed green `Ready` badge (`23,992` pipelines, `195.4 MiB`, `s16_2_06_live_ready.png`), `BENCH_LEFT=0`, `OUR_TMP_LEFT=0`, and **`109/109` live saves + INIs = `0` SHA-256 diffs** vs `.mali/user-backup/2026-12-30/tabs11/device-sha256.txt`. `PLG110` (`ARMv9.3-A`) ready for 1-step rebuild from `1754e16`.
 
 ---
 
