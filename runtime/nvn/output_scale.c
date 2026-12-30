@@ -156,17 +156,13 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         // smaller - and at most the scene's size in it: 50% on a 1440-line screen stays 720 lines, 75% is 1080)
         double base = out_auto ? h_screen * 1080.0 / SCENE_LINES : hs, share = 1.0;
         if (mode == RES_DYNAMIC) { dyn_update(now, gpu_ms); share = g_dyn; }
-#ifdef RES_Q85
+#ifdef RES_HAS_EXTENDED_SCALES
         else if (mode == RES_Q85) { share = 0.85; snap16 = true; }
 #endif
         else if (mode == RES_Q75) share = 0.75;
-#ifdef RES_Q70
+#ifdef RES_HAS_EXTENDED_SCALES
         else if (mode == RES_Q70) { share = 0.70; snap16 = true; }
-#endif
-#ifdef RES_Q68
         else if (mode == RES_Q68) { share = 0.68; snap16 = true; }
-#endif
-#ifdef RES_Q65
         else if (mode == RES_Q65) { share = 0.65; snap16 = true; }
 #endif
         else if (mode == RES_Q25) share = 0.25;
