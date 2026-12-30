@@ -16,7 +16,7 @@ extern "C" {
 
 #define PIPE_MANIFEST_MAGIC   "BOTWPM01"
 #define PIPE_MANIFEST_VERSION 2u
-#define PIPE_MANIFEST_MAX_CAP 32768u
+#define PIPE_MANIFEST_MAX_CAP 40960u
 #define PIPE_MANIFEST_BAKED_MAX 768u
 
 typedef struct {
@@ -108,6 +108,18 @@ uint32_t pipe_manifest_snapshot_uncompiled(PipeManifest *m, bool pcache_empty, P
 
 /* Marks compiled indices with cur_epoch after vkCreateGraphicsPipelines succeeds. */
 void pipe_manifest_mark_compiled(PipeManifest *m, const uint32_t *indices, uint32_t n);
+
+/* Drops all Tier-2 synthesized records (preserving Tier-1 live records) before a full schema re-bake. */
+uint32_t pipe_manifest_clear_tier2(PipeManifest *m);
+
+/* Clears compiled_epoch on all records (called after resetting VkPipelineCache for a clean full re-bake). */
+void pipe_manifest_reset_compiled_epochs(PipeManifest *m);
+
+/* Drops Tier-2 synthesized records that were NOT compiled (compiled_epoch != cur_epoch) after soft-cap stop. */
+uint32_t pipe_manifest_prune_uncompiled_tier2(PipeManifest *m);
+
+/* Drops ALL uncompiled records (including legacy Tier-1 records whose SPIR-V is gone) after a complete Stage-2 pass. */
+uint32_t pipe_manifest_prune_uncompiled_all(PipeManifest *m);
 
 /* Synchronize manifest epoch & re-hydrate records in-place after a live Settings toggle (SDR <-> P3/HDR10). */
 void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env);

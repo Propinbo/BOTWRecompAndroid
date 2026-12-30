@@ -79,7 +79,7 @@ static void reset(void) {
 int main(void) {
     reset(); g_vk.pcache = VK_NULL_HANDLE; vk_pipeline_cache_save(); assert(!queries && !allocations && !opens);
     reset(); fail_alloc = 1; vk_pipeline_cache_save(); assert(queries == 1 && allocations == 1 && !opens);
-    reset(); cache_size = VK_BACKEND_PIPELINE_CACHE_MAX + 1; vk_pipeline_cache_save(); assert(queries == 1 && !allocations && !opens);
+    reset(); cache_size = (256u << 20) + 1; vk_pipeline_cache_save(); assert(queries == 1 && !allocations && !opens);
     reset(); incomplete = 1; vk_pipeline_cache_save(); assert(queries == 2 && allocations == 1 && !opens);
     reset(); vk_pipeline_cache_save(); assert(queries == 2 && allocations == 1 && opens == 1 && !renames && !removes);
     reset(); can_open = 1; cache_size = 70u << 20; assert(pcache_save() == 70u << 20 && written == 70u << 20 && renames == 1);  // (past 0.9.2's 64 MB)
@@ -104,9 +104,10 @@ int main(void) {
     const size_t mb = 1024 * 1024;
     assert(vk_backend_cache_save_limit(NULL, true, 3700) == 64 * mb && vk_backend_cache_save_limit(NULL, false, 5500) == 128 * mb);
     assert(vk_backend_cache_save_limit("", false, 7400) == 192 * mb && vk_backend_cache_save_limit(NULL, false, 0) == 192 * mb);
-    assert(vk_backend_cache_save_limit("20", false, 11000) == 20 * mb && vk_backend_cache_save_limit("0", false, 11000) == 192 * mb);
+    assert(vk_backend_cache_save_limit(NULL, false, 11000) == 256 * mb && vk_backend_cache_save_limit(NULL, false, 15360) == 256 * mb);
+    assert(vk_backend_cache_save_limit("20", false, 11000) == 20 * mb && vk_backend_cache_save_limit("0", false, 11000) == 256 * mb);
     assert(vk_backend_cache_save_limit("300", true, 3700) == 300 * mb && vk_backend_cache_save_limit("99999999999", true, 3700) == 512 * mb);
-    assert(vk_backend_cache_read_limit(20 * mb) == 192 * mb && vk_backend_cache_read_limit(300 * mb) == 300 * mb);
+    assert(vk_backend_cache_read_limit(20 * mb) == 192 * mb && vk_backend_cache_read_limit(256 * mb) == 256 * mb && vk_backend_cache_read_limit(300 * mb) == 300 * mb);
     puts("PASS: disabled cache, OOM, size limit, growing cache, valid snapshot, past 64 MB, a failure at each step of the write and the limit by RAM");
     return 0;
 }

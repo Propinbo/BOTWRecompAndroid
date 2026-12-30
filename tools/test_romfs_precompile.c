@@ -19,6 +19,7 @@
 #include "../runtime/botw_formats.h"
 #include "../runtime/nvn/maxwell/shader.h"
 #include "../runtime/nvn/vulkan/pipe_manifest.h"
+#include "../runtime/nvn/vulkan/pso_synth.h"
 #include "../runtime/nvn/vulkan/romfs_precompile.h"
 
 static void wr_le32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
@@ -371,13 +372,38 @@ static void test_pipe_manifest_and_fast_skip(void) {
     assert(!pipe_manifest_record(&m, 0x1000ull + 119u, 0x2000ull + 119u, 200, 300, baked, sizeof baked, ep1));
     assert(pipe_manifest_count_uncompiled(&m, false) == 0u);
     assert(pipe_manifest_count_uncompiled(&m, true) == 120u); /* pcache_empty -> all 120 need compile */
+    /* Honest soft-cap truncation + schema re-bake Tier-2 clear: preserve Tier-1 live records, prune uncompiled Tier-2. */
+    uint8_t t2a[704], t2b[704];
+    memset(t2a, 0x51, sizeof t2a);
+    memset(t2b, 0x52, sizeof t2b);
+    assert(pipe_manifest_record_ex(&m, 0x7777ull, 0x8888ull, 100, 100, t2a, sizeof t2a, 0u, PM_FLAG_TIER_SYNTH));
+    assert(pipe_manifest_record_ex(&m, 0x7778ull, 0x8889ull, 100, 100, t2b, sizeof t2b, ep1, PM_FLAG_TIER_SYNTH));
+    /* Live hit on Tier-2 record promotes it to Tier-1 so schema re-bake preserves it;
+     * failed legacy Tier-1 records are pruned cleanly by pipe_manifest_prune_uncompiled_all(). */
+    uint8_t t2c[704], t1dead[704];
+    memset(t2c, 0x53, sizeof t2c);
+    memset(t1dead, 0x54, sizeof t1dead);
+    assert(pipe_manifest_record_ex(&m, 0x7779ull, 0x888Aull, 100, 100, t2c, sizeof t2c, ep1, PM_FLAG_TIER_SYNTH));
+    assert(!pipe_manifest_record_ex(&m, 0x7779ull, 0x888Aull, 100, 100, t2c, sizeof t2c, ep1, PM_FLAG_TIER_LIVE));
+    assert(pipe_manifest_record_ex(&m, 0x777Aull, 0x888Bull, 100, 100, t1dead, sizeof t1dead, 0u, PM_FLAG_TIER_LIVE));
+    assert(pipe_manifest_count(&m) == 124u && pipe_manifest_count_uncompiled(&m, false) == 2u);
+    assert(pipe_manifest_prune_uncompiled_tier2(&m) == 1u);
+    assert(pipe_manifest_count(&m) == 123u && pipe_manifest_count_uncompiled(&m, false) == 1u);
+    assert(pipe_manifest_prune_uncompiled_all(&m) == 1u);
+    assert(pipe_manifest_count(&m) == 122u && pipe_manifest_count_uncompiled(&m, false) == 0u);
+    assert(pipe_manifest_clear_tier2(&m) == 1u);
+    assert(pipe_manifest_count(&m) == 121u && pipe_manifest_count_uncompiled(&m, false) == 0u);
+    pipe_manifest_reset_compiled_epochs(&m);
+    assert(pipe_manifest_count_uncompiled(&m, false) == 121u);
+    /* Restore compiled epochs before saving so reopen fast-skip test checks 0 uncompiled. */
+    for (uint32_t i = 0; i < m.count; i++) m.recs[i].compiled_epoch = ep1;
     assert(pipe_manifest_save(&m));
     pipe_manifest_close(&m);
 
     /* Reopen with SAME driver/config -> 0 uncompiled (Guardrail #2: no popup after shrine play!) */
     uint64_t t0 = now_ns();
     assert(pipe_manifest_open(&m, mpath, &env));
-    assert(m.count == 120u);
+    assert(m.count == 121u);
     assert(pipe_manifest_count_uncompiled(&m, false) == 0u);
 
     PrecompileState st = {0};
@@ -422,15 +448,15 @@ static void test_pipe_manifest_and_fast_skip(void) {
     /* Reopen with UPDATED driver -> all 120 preserved but compiled_epoch reset to 0! */
     env.driver_version = 0x0C500000;
     assert(pipe_manifest_open(&m, mpath, &env));
-    assert(m.count == 120u);
+    assert(m.count == 121u);
     assert(m.cur_epoch != ep1);
-    assert(pipe_manifest_count_uncompiled(&m, false) == 120u);
+    assert(pipe_manifest_count_uncompiled(&m, false) == 121u);
     PipeManifestRec snap[64];
     uint32_t idxs[64];
     uint32_t got = pipe_manifest_snapshot_uncompiled(&m, false, snap, idxs, 64);
     assert(got == 64u);
     pipe_manifest_mark_compiled(&m, idxs, got);
-    assert(pipe_manifest_count_uncompiled(&m, false) == 56u);
+    assert(pipe_manifest_count_uncompiled(&m, false) == 57u);
     pipe_manifest_close(&m);
 
     /* Corrupt state file -> CRC32C rejects cleanly */
@@ -532,7 +558,37 @@ static void test_maxwell_infer_attr_kind_format_exact(void) {
     cw[7] = 0xe240000000000000ull | (0xFFFFF8ull << 20);
     assert(maxwell_infer_attr_kind(blob, 0x140u, ak) == true);
     assert(ak[6] == 2u && ak[0] == 0u);
-    printf("[OK] maxwell_infer_attr_kind format-exact decoding (IADD32I, XMAD RCbufR, SHF.Imm, PRMT RRR, ISET/FSETP/DEPBAR/LDC/FFMA32I)\n");
+
+    /* Case 7 (S16.2 RC-1 regression test): ALD -> SHL -> LDC.128 clobbering Rd..Rd+3 -> FFMA!
+     * Exact BOTW bone-skinning pattern where R4..R7 held ALD bone indices a6, SHL shifts R5,
+     * LDC.128 overwrites R4..R7 with float matrix rows, and FFMA reads R5 -> MUST infer ak[6] == 2! */
+    make_nvn_shader(blob, sizeof blob, STAGE_VERTEX, 0, &sz, 56);
+    /* ALD.128 R4, a[0xe0] (n=4: bits 47..48 = 3 -> loads attr 6 into R4..R7!) */
+    cw[1] = 0xefd8000000000000ull | (3ull << 47) | (0x0e0ull << 20) | (255ull << 8) | 4ull;
+    /* SHL R10, R5, 4 (0x3848 imm: definite int shift consuming R5 = attr 6) */
+    cw[2] = 0x3848000000000000ull | (4ull << 20) | (5ull << 8) | 10ull;
+    /* LDC.128 R4, c[2][R10] (sz=6 in bits 48..50 -> overwrites R4..R7!) */
+    cw[3] = 0xef90000000000000ull | (6ull << 48) | (2ull << 36) | (10ull << 8) | 4ull;
+    cw[4] = 0x001fc000fe0007efull;
+    /* FFMA R12, R0, R5, R12 (reads R5, now a float bone matrix element, NOT attr 6!) */
+    cw[5] = 0x5980000000000000ull | (12ull << 39) | (5ull << 20) | (0ull << 8) | 12ull;
+    cw[6] = 0xe30000000000000full;
+    cw[7] = 0xe240000000000000ull | (0xFFFFF8ull << 20);
+    assert(maxwell_infer_attr_kind(blob, 0x140u, ak) == true);
+    assert(ak[6] == 2u);
+
+    /* Case 8: LDG.128 (sz=6 and sz=7) clobbering Rd..Rd+3 + TEXS dual-dest (d0, d1) must clear multi-reg taint cleanly */
+    make_nvn_shader(blob, sizeof blob, STAGE_VERTEX, 0, &sz, 57);
+    cw[1] = 0xefd8000000000000ull | (3ull << 47) | (0x0e0ull << 20) | (255ull << 8) | 4ull; /* ALD.128 R4..R7 = a6 */
+    cw[2] = 0xef90000000000000ull | (4ull << 8) | 12ull; /* LDC R12, c[0][R4] (consumes R4 as int) */
+    cw[3] = 0xeed0000000000000ull | (7ull << 48) | (12ull << 8) | 4ull; /* LDG.128 (sz=7) R4..R7, [R12] */
+    cw[4] = 0x001fc000fe0007efull;
+    cw[5] = 0x5c58000000000000ull | (7ull << 20) | (6ull << 8) | 14ull; /* FADD R14, R6, R7 (both cleared!) */
+    cw[6] = 0xe30000000000000full;
+    cw[7] = 0xe240000000000000ull | (0xFFFFF8ull << 20);
+    assert(maxwell_infer_attr_kind(blob, 0x140u, ak) == true);
+    assert(ak[6] == 2u);
+    printf("[OK] maxwell_infer_attr_kind format-exact + multi-reg clobber & sticky int decoding\n");
 }
 
 int main(void) {

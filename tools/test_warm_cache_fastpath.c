@@ -181,22 +181,52 @@ int main(void) {
     /* Exhaust 24 ms ceiling -> stops cleanly. */
     for (int i = 0; i < 8; i++) vk_warm_pipe_burst_account(&pb, 100, 500000ull, true);
     assert(vk_warm_pipe_burst_allow(&pb, 100) == false);
-    /* Next frame resets cleanly; 1.5 ms of failed cold probes stops immediately without burning 24 ms! */
+    /* Next frame resets cleanly; 4.0 ms of failed cold probes stops immediately without burning 24 ms! */
     assert(vk_warm_pipe_burst_allow(&pb, 101) == true);
-    for (int i = 0; i < 3; i++) vk_warm_pipe_burst_account(&pb, 101, 500000ull, false);
-    assert(pb.misses == 3u && pb.miss_ns == 1500000ull);
+    for (int i = 0; i < 8; i++) vk_warm_pipe_burst_account(&pb, 101, 500000ull, false);
+    assert(pb.misses == 8u && pb.miss_ns == 4000000ull);
     assert(vk_warm_pipe_burst_allow(&pb, 101) == false);
-    /* Max hit count ceiling (96) and max miss count ceiling (32) stop even at tiny per-call durations. */
+    /* Max hit count ceiling (96) and max miss count ceiling (64) stop even at tiny per-call durations. */
     for (int i = 0; i < 96; i++) {
         assert(vk_warm_pipe_burst_allow(&pb, 102) == true);
         vk_warm_pipe_burst_account(&pb, 102, 1000ull, true);
     }
     assert(vk_warm_pipe_burst_allow(&pb, 102) == false);
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < 64; i++) {
         assert(vk_warm_pipe_burst_allow(&pb, 103) == true);
         vk_warm_pipe_burst_account(&pb, 103, 1000ull, false);
     }
     assert(vk_warm_pipe_burst_allow(&pb, 103) == false);
+
+    // Stage S16.2 Dedicated Warm Shader-Module Burst Budget: 50 ms / 96 hits, separate from pipe burst.
+    assert(vk_warm_shader_burst_ns(NULL, false) == 0ull);
+    assert(vk_warm_shader_burst_ns(NULL, true) == 50000000ull);
+    assert(vk_warm_shader_burst_ns("65000", true) == 65000000ull);
+    assert(vk_warm_shader_burst_ns("999999", true) == 80000000ull);
+    assert(vk_warm_shader_burst_ns("0", true) == 0ull);
+    assert(vk_warm_shader_burst_ns("-5", true) == 0ull);
+    assert(vk_warm_shader_burst_ns("bad", true) == 50000000ull);
+    VkWarmShaderBurstBudget sb;
+    vk_warm_shader_burst_init(&sb, vk_warm_shader_burst_ns(NULL, true));
+    /* 15 large 24k-word uking_mat warm shaders at 3.2 ms each (48 ms) MUST ALL be allowed on frame 0! */
+    for (int i = 0; i < 15; i++) {
+        assert(vk_warm_shader_burst_allow(&sb, 200) == true);
+        vk_warm_shader_burst_account(&sb, 200, 3200000ull);
+    }
+    assert(sb.hits == 15u && sb.hit_ns == 48000000ull);
+    assert(vk_warm_shader_burst_allow(&sb, 200) == true);
+    vk_warm_shader_burst_account(&sb, 200, 2000000ull);
+    assert(vk_warm_shader_burst_allow(&sb, 200) == false);
+    assert(vk_warm_shader_burst_allow(&sb, 201) == true);
+    /* Bounded miss ceiling (4 ms / 64 misses) prevents unbounded sync render-thread probe loops! */
+    for (int i = 0; i < 8; i++) {
+        assert(vk_warm_shader_burst_allow(&sb, 201) == true);
+        vk_warm_shader_burst_account_ex(&sb, 201, 500000ull, false);
+    }
+    assert(sb.misses == 8u && sb.miss_ns == 4000000ull);
+    assert(vk_warm_shader_burst_allow(&sb, 201) == false);
+    vk_warm_shader_burst_reset(&sb);
+    assert(sb.frame == ~0ull && sb.hit_ns == 0 && sb.hits == 0 && sb.miss_ns == 0 && sb.misses == 0);
     /* Saturation + NULL safety */
     vk_warm_pipe_burst_account(&pb, 104, UINT64_MAX - 10ull, true);
     vk_warm_pipe_burst_account(&pb, 104, 1000ull, true);

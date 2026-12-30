@@ -21,6 +21,7 @@ static bool mock_format_ok(VkFormat fmt, bool is_depth, bool need_blend) {
            fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_R32_SFLOAT ||
            fmt == VK_FORMAT_R16G16B16A16_SFLOAT || fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
            fmt == VK_FORMAT_R16G16_UNORM || fmt == VK_FORMAT_R16G16_SNORM ||
+           fmt == VK_FORMAT_R16G16_SFLOAT || fmt == VK_FORMAT_R32G32B32A32_SFLOAT ||
            fmt == VK_FORMAT_R8_UNORM || fmt == VK_FORMAT_R16_SFLOAT;
 }
 
@@ -47,11 +48,13 @@ static void test_budget_scaling(void) {
     uint32_t low  = pso_synth_budget_from_pcache_limit(64u * 1024u * 1024u);
     uint32_t mid  = pso_synth_budget_from_pcache_limit(128u * 1024u * 1024u);
     uint32_t high = pso_synth_budget_from_pcache_limit(192u * 1024u * 1024u);
+    uint32_t xhi  = pso_synth_budget_from_pcache_limit(256u * 1024u * 1024u);
     assert(zero == 0u);
     assert(tiny >= 64u && tiny < low);
     assert(low >= 2200u && low < mid);
     assert(mid < high && high == 18000u);
-    printf("  [OK] budget scaling: tiny=%u low=%u mid=%u high=%u\n", tiny, low, mid, high);
+    assert(xhi == 24000u);
+    printf("  [OK] budget scaling: tiny=%u low=%u mid=%u high=%u xhi=%u\n", tiny, low, mid, high, xhi);
 }
 
 static void test_zero_failure_and_roaa_synthesis(void) {
@@ -86,29 +89,38 @@ static void test_zero_failure_and_roaa_synthesis(void) {
     assert(saw_r11g11b10 && saw_blend_sa_sa);
 
     /* 2. Multi-MRT uking_mat (sparse slots 0,1,3 -> 0xF0FFu): must emit 6-RT G-buffer with UNDEF holes,
-     * RGBA8_SRGB on RT1, B10G11R11 on RT5, write_mask[5]=0, RG8 secondary, and ROAA single-subpass. */
+     * RGBA8_SRGB on RT1, B10G11R11 on RT5, write_mask[5]=0, RG8 secondary, ROAA m1/m2, wm=0 depth-prepass, and D16 shadow. */
     PsoShaderMeta mat = {0};
     mat.vs_spv_hash = 0xAAAABBBBCCCCDDDDull;
     mat.fs_spv_hash = 0x123456789ABCDEF0ull;
     mat.fs_out_mask = 0x0000F0FFu; /* RTs 0, 1, 3 written; RT 5 not written */
     mat.archive_role = PSO_ROLE_UKING_MAT;
-    n = pso_synth_emit_for_pair(&mat, &prof, &hints, recs, 16);
-    assert(n >= 4u);
-    bool saw_roaa = false, saw_rg8 = false, saw_gbuf6 = false;
+    mat.fs_uses_discard = true;
+    PipeManifestRec grecs[24];
+    n = pso_synth_emit_for_pair(&mat, &prof, &hints, grecs, 24);
+    assert(n >= 8u);
+    bool saw_roaa = false, saw_roaa2 = false, saw_rg8 = false, saw_gbuf6 = false, saw_wm0 = false, saw_d16 = false;
     for (uint32_t i = 0; i < n; i++) {
-        assert(pso_synth_validate_rec(&recs[i], &prof));
-        const PsoBakedPipeKey *bk = (const PsoBakedPipeKey *)recs[i].baked;
-        assert(bk->depth == VK_FORMAT_D32_SFLOAT && bk->stencil == VK_FORMAT_UNDEFINED);
+        assert(pso_synth_validate_rec(&grecs[i], &prof));
+        const PsoBakedPipeKey *bk = (const PsoBakedPipeKey *)grecs[i].baked;
+        assert(bk->stencil == VK_FORMAT_UNDEFINED);
+        if (bk->ncolor == 0u && bk->depth == VK_FORMAT_D16_UNORM) { saw_d16 = true; continue; }
         assert(bk->color[1] == VK_FORMAT_R8G8B8A8_SRGB);
         assert(bk->color[2] == VK_FORMAT_UNDEFINED && bk->color[4] == VK_FORMAT_UNDEFINED);
         assert(bk->color[5] == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
-        assert(bk->write_mask[0] == 0xFu && bk->write_mask[1] == 0xFu && bk->write_mask[2] == 0u &&
-               bk->write_mask[3] == 0xFu && bk->write_mask[4] == 0u && bk->write_mask[5] == 0u);
+        if (bk->ncolor == 6u && bk->color[0] == VK_FORMAT_R8G8B8A8_UNORM && bk->write_mask[0] == 0u) {
+            saw_wm0 = true;
+            assert(bk->write_mask[1] == 0u && bk->write_mask[3] == 0u);
+        } else {
+            assert(bk->write_mask[0] == 0xFu && bk->write_mask[1] == 0xFu && bk->write_mask[2] == 0u &&
+                   bk->write_mask[3] == 0xFu && bk->write_mask[4] == 0u && bk->write_mask[5] == 0u);
+        }
         if (bk->ncolor == 6u && bk->color[0] == VK_FORMAT_R8G8B8A8_UNORM) saw_gbuf6 = true;
         if (bk->ncolor == 6u && bk->color[0] == VK_FORMAT_R8G8_UNORM) saw_rg8 = true;
-        if (bk->rp_roaa_mode != 0u) saw_roaa = true;
+        if (bk->rp_roaa_mode == VK_RP_ROAA_SINGLE) saw_roaa = true;
+        if (bk->rp_roaa_mode == VK_RP_ROAA_SPLIT2) saw_roaa2 = true;
     }
-    assert(saw_gbuf6 && saw_rg8 && saw_roaa);
+    assert(saw_gbuf6 && saw_rg8 && saw_roaa && saw_roaa2 && saw_wm0 && saw_d16);
 
     /* 3. Depth-only shadow caster: D16_UNORM primary, D32_SFLOAT secondary, plus 6-RT G-buf depth-prepass (wm=0). */
     PsoShaderMeta shd = {0};
@@ -163,15 +175,36 @@ static void test_zero_failure_and_roaa_synthesis(void) {
     nds.fs_no_ds_write = true;
     assert(pso_synth_emit_for_pair(&nds, &prof, &hints, recs, 16) == 0u);
 
-    /* 7. Validation rejects mismatched depth!=stencil, write_mask>0xF, and non-zero trailing color[ncolor..7]. */
+    /* 7. Validation rejects mismatched depth!=stencil, write_mask>0xF, and non-zero trailing color[ncolor..7].
+     * Also verify AGL_SYS emits >24 templates cleanly into PSO_SYNTH_MAX_PER_PAIR and TERRAIN emits clipmap passes. */
     PsoShaderMeta agl = {0};
     agl.vs_spv_hash = 0x5555666677778888ull;
     agl.fs_spv_hash = 0x9999AAAABBBBCCCCull;
-    agl.fs_out_mask = 0xFu;
+    agl.fs_out_mask = 0xFFu;
+    agl.vs_screen_uv = 1u;
     agl.archive_role = PSO_ROLE_AGL_SYS;
-    uint32_t n_agl = pso_synth_emit_for_pair(&agl, &prof, &hints, recs, 16);
-    assert(n_agl >= 8u);
-    PipeManifestRec bad = recs[0];
+    PipeManifestRec arecs[PSO_SYNTH_MAX_PER_PAIR];
+    uint32_t n_agl = pso_synth_emit_for_pair(&agl, &prof, &hints, arecs, PSO_SYNTH_MAX_PER_PAIR);
+    assert(n_agl >= 25u && n_agl <= PSO_SYNTH_MAX_PER_PAIR);
+    for (uint32_t i = 0; i < n_agl; i++) assert(pso_synth_validate_rec(&arecs[i], &prof));
+
+    PsoShaderMeta ter = {0};
+    ter.vs_spv_hash = 0x7777888899990000ull;
+    ter.fs_spv_hash = 0x1111000022223333ull;
+    ter.fs_out_mask = 0xFu;
+    ter.archive_role = PSO_ROLE_TERRAIN;
+    uint32_t n_ter = pso_synth_emit_for_pair(&ter, &prof, &hints, arecs, PSO_SYNTH_MAX_PER_PAIR);
+    bool saw_ter_rg16f = false, saw_ter_min_wm2 = false;
+    for (uint32_t i = 0; i < n_ter; i++) {
+        assert(pso_synth_validate_rec(&arecs[i], &prof));
+        const PsoBakedPipeKey *bk = (const PsoBakedPipeKey *)arecs[i].baked;
+        if (bk->color[0] == VK_FORMAT_R16G16_SFLOAT) saw_ter_rg16f = true;
+        if (bk->color[0] == VK_FORMAT_R8G8_UNORM && bk->write_mask[0] == 0x2u && bk->blend[0][5] == 4u)
+            saw_ter_min_wm2 = true;
+    }
+    assert(saw_ter_rg16f && saw_ter_min_wm2);
+
+    PipeManifestRec bad = arecs[0];
     ((PsoBakedPipeKey *)bad.baked)->depth = VK_FORMAT_D32_SFLOAT;
     ((PsoBakedPipeKey *)bad.baked)->stencil = VK_FORMAT_D16_UNORM;
     assert(!pso_synth_validate_rec(&bad, &prof));

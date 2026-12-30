@@ -25,8 +25,16 @@ enum {
     VK_WARM_PIPE_BURST_CAP_US = 24000,
     VK_WARM_PIPE_BURST_MAX_US = 40000,
     VK_WARM_PIPE_BURST_MAX_HITS = 96,
-    VK_WARM_PIPE_MISS_CAP_US = 1500,
-    VK_WARM_PIPE_MISS_MAX = 32,
+    VK_WARM_PIPE_MISS_CAP_US = 4000,
+    VK_WARM_PIPE_MISS_MAX = 64,
+    /* Dedicated warm shader-module burst ceiling for cached shader_cache.pack v2 zlib inflate +
+     * vkCreateShaderModule hits (zero maxwell_translate/shaderc): large 24k-word uking_mat shaders
+     * take ~2-4 ms each, so 15-20 warm shaders on a transition frame need 50 ms separate from cold budgets. */
+    VK_WARM_SHADER_BURST_CAP_US = 50000,
+    VK_WARM_SHADER_BURST_MAX_US = 80000,
+    VK_WARM_SHADER_BURST_MAX_HITS = 96,
+    VK_WARM_SHADER_MISS_CAP_US = 4000,
+    VK_WARM_SHADER_MISS_MAX = 64,
 };
 
 // Default to enabled on verified proprietary Mali r49+ drivers where Vulkan 1.3 cache-control queries succeed,
@@ -208,5 +216,96 @@ static inline void vk_warm_pipe_burst_reset(VkWarmPipeBurstBudget *b) {
     b->hit_ns = 0;
     b->hits = 0;
     b->miss_ns = 0;
+    b->misses = 0;
+}
+
+typedef struct {
+    uint64_t frame;
+    uint64_t hit_ns;
+    uint64_t hit_limit_ns;
+    uint64_t miss_ns;
+    uint64_t miss_limit_ns;
+    uint32_t hits;
+    uint32_t max_hits;
+    uint32_t misses;
+    uint32_t max_misses;
+} VkWarmShaderBurstBudget;
+
+static inline uint64_t vk_warm_shader_burst_ns(const char *env_val, bool enabled) {
+    if (!enabled) return 0;
+    if (env_val && *env_val) {
+        char *end = NULL;
+        errno = 0;
+        long us = strtol(env_val, &end, 10);
+        if (end != env_val) {
+            while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' || *end == '\v' || *end == '\f') end++;
+            if (*end == '\0') {
+                if (errno == ERANGE) return us == LONG_MIN ? 0 : (uint64_t)VK_WARM_SHADER_BURST_MAX_US * 1000ull;
+                if (us <= 0) return 0;
+                if (us > VK_WARM_SHADER_BURST_MAX_US) us = VK_WARM_SHADER_BURST_MAX_US;
+                return (uint64_t)us * 1000ull;
+            }
+        }
+    }
+    return (uint64_t)VK_WARM_SHADER_BURST_CAP_US * 1000ull;
+}
+
+static inline void vk_warm_shader_burst_init(VkWarmShaderBurstBudget *b, uint64_t hit_limit_ns) {
+    if (!b) return;
+    b->frame = ~0ull;
+    b->hit_ns = 0;
+    b->hit_limit_ns = hit_limit_ns;
+    b->miss_ns = 0;
+    b->miss_limit_ns = (uint64_t)VK_WARM_SHADER_MISS_CAP_US * 1000ull;
+    b->hits = 0;
+    b->max_hits = VK_WARM_SHADER_BURST_MAX_HITS;
+    b->misses = 0;
+    b->max_misses = VK_WARM_SHADER_MISS_MAX;
+}
+
+static inline bool vk_warm_shader_burst_allow(VkWarmShaderBurstBudget *b, uint64_t frame) {
+    if (!b || b->hit_limit_ns == 0 || b->max_hits == 0) return false;
+    if (b->frame != frame) {
+        b->frame = frame;
+        b->hit_ns = 0;
+        b->miss_ns = 0;
+        b->hits = 0;
+        b->misses = 0;
+    }
+    return b->hit_ns < b->hit_limit_ns && b->hits < b->max_hits &&
+           b->miss_ns < b->miss_limit_ns && b->misses < b->max_misses;
+}
+
+static inline void vk_warm_shader_burst_account_ex(VkWarmShaderBurstBudget *b, uint64_t frame,
+                                                   uint64_t dt_ns, bool hit) {
+    if (!b) return;
+    if (b->frame != frame) {
+        b->frame = frame;
+        b->hit_ns = 0;
+        b->miss_ns = 0;
+        b->hits = 0;
+        b->misses = 0;
+    }
+    if (hit) {
+        if (dt_ns > UINT64_MAX - b->hit_ns) b->hit_ns = UINT64_MAX;
+        else b->hit_ns += dt_ns;
+        if (b->hits < UINT32_MAX) b->hits++;
+    } else {
+        if (dt_ns > UINT64_MAX - b->miss_ns) b->miss_ns = UINT64_MAX;
+        else b->miss_ns += dt_ns;
+        if (b->misses < UINT32_MAX) b->misses++;
+    }
+}
+
+static inline void vk_warm_shader_burst_account(VkWarmShaderBurstBudget *b, uint64_t frame, uint64_t dt_ns) {
+    vk_warm_shader_burst_account_ex(b, frame, dt_ns, true);
+}
+
+static inline void vk_warm_shader_burst_reset(VkWarmShaderBurstBudget *b) {
+    if (!b) return;
+    b->frame = ~0ull;
+    b->hit_ns = 0;
+    b->miss_ns = 0;
+    b->hits = 0;
     b->misses = 0;
 }

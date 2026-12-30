@@ -83,6 +83,9 @@ void vk_pipe_manifest_flush(void) {}
 uint32_t pipe_manifest_count(PipeManifest *m) { (void)m; return 0; }
 uint32_t pipe_manifest_count_uncompiled(PipeManifest *m, bool pcache_empty) { (void)m; (void)pcache_empty; return 0; }
 void vk_precompile_stop_and_drain(void) {}
+bool vk_precompile_is_ready(void) { return false; }
+void vk_precompile_clear_ready(void) {}
+void vk_precompile_refresh_ready(const char *root) { (void)root; }
 #endif
 WdMark vk_wd_enter(uint32_t stage, uint64_t arg) { (void)stage, (void)arg; return (WdMark){0}; }
 void vk_wd_leave(WdMark m) { (void)m; }

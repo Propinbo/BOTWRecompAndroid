@@ -104,6 +104,13 @@ static bool pm_append_locked(PipeManifest *m, const PipeManifestRec *r) {
             m->dirty = true;
             m->dirty_gen++;
         }
+        /* Promote a Tier-2 synthesized record to Tier-1 live when real gameplay hits it so schema re-bakes preserve it. */
+        if ((r->flags & PM_FLAG_TIER_MASK) == PM_FLAG_TIER_LIVE &&
+            (m->recs[existing].flags & PM_FLAG_TIER_MASK) == PM_FLAG_TIER_SYNTH) {
+            m->recs[existing].flags = (m->recs[existing].flags & ~PM_FLAG_TIER_MASK) | PM_FLAG_TIER_LIVE;
+            m->dirty = true;
+            m->dirty_gen++;
+        }
         if (r->compiled_epoch && m->recs[existing].compiled_epoch != r->compiled_epoch) {
             m->recs[existing].compiled_epoch = r->compiled_epoch;
             m->dirty = true;
@@ -212,7 +219,7 @@ bool pipe_manifest_save(PipeManifest *m) {
 
     pthread_mutex_lock(&m->save_lock);
     pthread_mutex_lock(&m->lock);
-    if (!m->dirty || !m->count) {
+    if (!m->dirty) {
         pthread_mutex_unlock(&m->lock);
         pthread_mutex_unlock(&m->save_lock);
         return true;
@@ -221,8 +228,8 @@ bool pipe_manifest_save(PipeManifest *m) {
     uint64_t snap_gen = m->dirty_gen;
     size_t rec_disk_sz = offsetof(PipeManifestRec, baked) + m->env.baked_size;
     size_t pay_sz = (size_t)n * rec_disk_sz;
-    uint8_t *buf = (uint8_t *)malloc(pay_sz);
-    if (!buf) {
+    uint8_t *buf = pay_sz ? (uint8_t *)malloc(pay_sz) : NULL;
+    if (pay_sz && !buf) {
         pthread_mutex_unlock(&m->lock);
         pthread_mutex_unlock(&m->save_lock);
         return false;
@@ -246,7 +253,7 @@ bool pipe_manifest_save(PipeManifest *m) {
     hdr.reserved_flags = m->env.reserved_flags;
     hdr.trsw_perf = m->env.trsw_perf;
     memcpy(hdr.cache_uuid, m->env.cache_uuid, 16);
-    hdr.payload_crc = vk_pack_crc32c(buf, pay_sz);
+    hdr.payload_crc = pay_sz ? vk_pack_crc32c(buf, pay_sz) : 0u;
     hdr.header_crc = vk_pack_crc32c(&hdr, offsetof(PipeManifestHdr, header_crc));
     char path_copy[256];
     snprintf(path_copy, sizeof path_copy, "%s", m->path);
@@ -383,6 +390,81 @@ void pipe_manifest_mark_compiled(PipeManifest *m, const uint32_t *indices, uint3
         }
     }
     pthread_mutex_unlock(&m->lock);
+}
+
+static uint32_t pm_compact_locked(PipeManifest *m, bool only_uncompiled, bool include_tier1) {
+    if (!m->count) return 0;
+    if (m->idx_hash && m->idx_slot && m->idx_cap) {
+        memset(m->idx_hash, 0, m->idx_cap * sizeof *m->idx_hash);
+        memset(m->idx_slot, 0, m->idx_cap * sizeof *m->idx_slot);
+    }
+    uint32_t out_n = 0, dropped = 0;
+    size_t mask = m->idx_cap ? (m->idx_cap - 1u) : 0u;
+    for (uint32_t i = 0; i < m->count; i++) {
+        const PipeManifestRec *r = &m->recs[i];
+        bool is_tier2 = (r->flags & PM_FLAG_TIER_MASK) == PM_FLAG_TIER_SYNTH;
+        if ((include_tier1 || is_tier2) && (!only_uncompiled || r->compiled_epoch != m->cur_epoch)) {
+            dropped++;
+            continue;
+        }
+        if (out_n != i) m->recs[out_n] = *r;
+        if (m->idx_cap) {
+            uint64_t h = pm_rec_hash(m->recs[out_n].vs_spv_hash, m->recs[out_n].fs_spv_hash,
+                                     m->recs[out_n].baked, m->env.baked_size);
+            size_t pos = (size_t)(h & mask);
+            while (m->idx_slot[pos]) pos = (pos + 1u) & mask;
+            m->idx_hash[pos] = h;
+            m->idx_slot[pos] = out_n + 1u;
+        }
+        out_n++;
+    }
+    m->count = out_n;
+    if (dropped > 0) {
+        m->dirty = true;
+        m->dirty_gen++;
+    }
+    return dropped;
+}
+
+uint32_t pipe_manifest_clear_tier2(PipeManifest *m) {
+    if (!m || !atomic_load_explicit(&m->open_ok, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&m->lock);
+    uint32_t dropped = pm_compact_locked(m, false, false);
+    pthread_mutex_unlock(&m->lock);
+    return dropped;
+}
+
+void pipe_manifest_reset_compiled_epochs(PipeManifest *m) {
+    if (!m || !atomic_load_explicit(&m->open_ok, memory_order_acquire)) return;
+    pthread_mutex_lock(&m->lock);
+    bool changed = false;
+    for (uint32_t i = 0; i < m->count; i++) {
+        if (m->recs[i].compiled_epoch != 0u) {
+            m->recs[i].compiled_epoch = 0u;
+            changed = true;
+        }
+    }
+    if (changed) {
+        m->dirty = true;
+        m->dirty_gen++;
+    }
+    pthread_mutex_unlock(&m->lock);
+}
+
+uint32_t pipe_manifest_prune_uncompiled_tier2(PipeManifest *m) {
+    if (!m || !atomic_load_explicit(&m->open_ok, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&m->lock);
+    uint32_t dropped = pm_compact_locked(m, true, false);
+    pthread_mutex_unlock(&m->lock);
+    return dropped;
+}
+
+uint32_t pipe_manifest_prune_uncompiled_all(PipeManifest *m) {
+    if (!m || !atomic_load_explicit(&m->open_ok, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&m->lock);
+    uint32_t dropped = pm_compact_locked(m, true, true);
+    pthread_mutex_unlock(&m->lock);
+    return dropped;
 }
 
 void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env) {

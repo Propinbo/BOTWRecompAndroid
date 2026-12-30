@@ -18,7 +18,7 @@ extern "C" {
 #endif
 
 #define PRECOMPILE_STATE_MAGIC   "BOTWPC01"
-#define PRECOMPILE_STATE_VERSION 2u  /* 2: up to PRECOMPILE_STATE_MAX records, the last used first */
+#define PRECOMPILE_STATE_VERSION 3u  /* 3: S16.2 v3 PSO synth schema + clean pcache reset & honest truncation */
 #define PRECOMPILE_STATE_MAX     4
 #define PRECOMPILE_STATE_PATH    "cache/precompile_state.bin"
 
@@ -182,6 +182,9 @@ void vk_precompile_get_progress(PrecompileProgress *out);
 void vk_precompile_detach_to_background(void);
 void vk_precompile_stop_and_drain(void);
 void vk_precompile_run_headless(const char *root);
+bool vk_precompile_is_ready(void);
+void vk_precompile_clear_ready(void);
+void vk_precompile_refresh_ready(const char *root);
 void vk_exec_get_precompile_env(VkPrecompileEnv *out);  /* exec.c: the current configuration */
 bool vk_exec_precompile_flags_current(uint32_t vs_tf, uint32_t fs_tf);  /* (false: a setting changed since) */
 

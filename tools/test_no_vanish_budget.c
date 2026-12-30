@@ -41,6 +41,25 @@ int main(void) {
     assert(vk_no_vanish_budget_ns("bad") == 2000000ull);
     assert(vk_no_vanish_budget_ns("1.5") == 1500000ull);
 
+    /* 4. Stage S16.2 Zero-Skip budget: 300 ms default, 0 rollback, 1000 ms clamp, cumulative per frame */
+    VkZeroSkipBudget zs = {.frame = ~0ull, .limit_ns = vk_zero_skip_budget_ns(NULL)};
+    assert(zs.limit_ns == 300000000ull);
+    assert(vk_zero_skip_remaining_ns(&zs, 50) == 300000000ull);
+    vk_zero_skip_account(&zs, 50, 180000000ull);
+    assert(vk_zero_skip_remaining_ns(&zs, 50) == 120000000ull);
+    vk_zero_skip_account(&zs, 50, 120000000ull);
+    assert(vk_zero_skip_remaining_ns(&zs, 50) == 0ull);
+    assert(vk_zero_skip_remaining_ns(&zs, 51) == 300000000ull);
+    vk_zero_skip_reset(&zs);
+    assert(zs.frame == ~0ull && zs.spent_ns == 0ull);
+    assert(vk_zero_skip_budget_ns("0") == 0ull);
+    assert(vk_zero_skip_budget_ns("-10") == 0ull);
+    assert(vk_zero_skip_budget_ns("2500") == 1000000000ull);
+    assert(vk_zero_skip_budget_ns("bad") == 300000000ull);
+    assert(vk_zero_skip_budget_ns("150.5") == 150500000ull);
+    assert(vk_zero_skip_budget_ns("1e-310") == 0ull);
+    assert(vk_no_vanish_budget_ns("1e-310") == 0ull);
+
     printf("test_no_vanish_budget: ALL PASSED\n");
     return 0;
 }

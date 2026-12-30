@@ -147,6 +147,7 @@ size_t vk_pipeline_cache_loaded_bytes(void);
 size_t vk_pipeline_cache_save_limit(void);
 size_t vk_pipeline_cache_current_bytes(void);
 bool vk_pipeline_cache_merge_from(VkPipelineCache src);
+bool vk_pipeline_cache_reset_for_rebake(void);
 void vk_driver_banner_str(char *out, size_t cap);
 
 // ---- submissions (exec.c)

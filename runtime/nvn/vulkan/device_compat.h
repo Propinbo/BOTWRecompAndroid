@@ -13,7 +13,10 @@
 // The largest one written: the save takes a buffer of the cache's size, and the driver keeps all of it in RAM once read,
 // so less on phones with less of it. env (LARECOMP_PCACHE_MAX_MB) over it, 1 to 512.
 static inline size_t vk_backend_cache_save_limit(const char *env, bool low_ram, long total_mb) {
-    unsigned mb = low_ram ? 64 : total_mb > 0 && total_mb < 6500 ? 128 : 192;  // (6500: phones sold with 6 GB and less)
+    unsigned mb = low_ram ? 64
+                : (total_mb > 0 && total_mb < 6500) ? 128
+                : (total_mb >= 11000) ? 256
+                : 192;  // (6500: <=6 GB; 11000: >=12 GB high-RAM tier)
     unsigned set = 0;
     for (; env && *env >= '0' && *env <= '9' && set < 100000; env++) set = set * 10 + (unsigned)(*env - '0');
     if (set) mb = set < 512 ? set : 512;

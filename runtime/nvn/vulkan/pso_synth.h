@@ -18,6 +18,9 @@
 extern "C" {
 #endif
 
+#define PSO_SYNTH_VERSION 3u
+#define PSO_SYNTH_MAX_PER_PAIR 32u
+
 /* Archive-origin pass classification roles (strictly structural container categories, zero Nintendo IP). */
 typedef enum {
     PSO_ROLE_UNKNOWN      = 0,

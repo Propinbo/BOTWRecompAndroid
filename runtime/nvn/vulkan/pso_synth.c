@@ -14,17 +14,23 @@ enum {
     NVN_BF_ONE_MINUS_SRC_ALPHA = 6u,
     NVN_BF_DST_COLOR           = 9u,
     NVN_BOP_ADD                = 1u,
+    NVN_BOP_MIN                = 4u,
     NVN_BOP_MAX                = 5u,
 };
 
 typedef enum {
-    PSO_BLEND_OPAQUE    = 0,
-    PSO_BLEND_ALPHA     = 1, /* SRC_ALPHA / ONE_MINUS_SRC_ALPHA, alpha SRC_ALPHA / ONE_MINUS_SRC_ALPHA (ADD) */
-    PSO_BLEND_ADD       = 2, /* SRC_ALPHA / ONE, alpha SRC_ALPHA / ONE (ADD) */
-    PSO_BLEND_ALPHA_Z   = 3, /* SRC_ALPHA / ONE_MINUS_SRC_ALPHA, alpha ZERO / ONE_MINUS_SRC_ALPHA (ADD) */
-    PSO_BLEND_ADD_Z     = 4, /* SRC_ALPHA / ONE, alpha ZERO / ONE (ADD) */
-    PSO_BLEND_PREMUL_SA = 5, /* ONE / SRC_ALPHA, alpha ONE / ZERO (ADD) */
-    PSO_BLEND_UI_MAX    = 6, /* SRC_ALPHA / ONE_MINUS_SRC_ALPHA (ADD), alpha ONE / ONE (MAX) */
+    PSO_BLEND_OPAQUE      = 0,
+    PSO_BLEND_ALPHA       = 1, /* SRC_ALPHA / ONE_MINUS_SRC_ALPHA, alpha SRC_ALPHA / ONE_MINUS_SRC_ALPHA (ADD) */
+    PSO_BLEND_ADD         = 2, /* SRC_ALPHA / ONE, alpha SRC_ALPHA / ONE (ADD) */
+    PSO_BLEND_ALPHA_Z     = 3, /* SRC_ALPHA / ONE_MINUS_SRC_ALPHA, alpha ZERO / ONE_MINUS_SRC_ALPHA (ADD) */
+    PSO_BLEND_ADD_Z       = 4, /* SRC_ALPHA / ONE, alpha ZERO / ONE (ADD) */
+    PSO_BLEND_PREMUL_SA   = 5, /* ONE / SRC_ALPHA, alpha ONE / ZERO (ADD) */
+    PSO_BLEND_UI_MAX      = 6, /* SRC_ALPHA / ONE_MINUS_SRC_ALPHA (ADD), alpha ONE / ONE (MAX) */
+    PSO_BLEND_ONE_ONE     = 7, /* ONE / ONE, alpha ONE / ONE (ADD) */
+    PSO_BLEND_ALPHA_MAX   = 8, /* SRC_ALPHA / ONE_MINUS_SRC_ALPHA (ADD), alpha SRC_ALPHA / ONE_MINUS_SRC_ALPHA (MAX) */
+    PSO_BLEND_COLOR_MAX   = 9, /* SRC_ALPHA / ONE_MINUS_SRC_ALPHA (MAX), alpha SRC_ALPHA / ONE_MINUS_SRC_ALPHA (MAX) */
+    PSO_BLEND_COLOR_MIN   = 10,/* SRC_ALPHA / ONE_MINUS_SRC_ALPHA (MIN), alpha SRC_ALPHA / ONE_MINUS_SRC_ALPHA (MIN) */
+    PSO_BLEND_ALPHA_MAX_Z = 11,/* SRC_ALPHA / ONE_MINUS_SRC_ALPHA (ADD), alpha ZERO / ONE_MINUS_SRC_ALPHA (MAX) */
 } PsoBlendKind;
 
 static void set_blend_slot(PsoBakedPipeKey *bk, uint32_t slot, PsoBlendKind kind) {
@@ -71,6 +77,42 @@ static void set_blend_slot(PsoBakedPipeKey *bk, uint32_t slot, PsoBlendKind kind
         b[2] = NVN_BF_ONE_MINUS_SRC_ALPHA;
         b[3] = NVN_BF_ONE;
         b[4] = NVN_BF_ONE;
+        b[6] = NVN_BOP_MAX;
+        break;
+    case PSO_BLEND_ONE_ONE:
+        b[1] = NVN_BF_ONE;
+        b[2] = NVN_BF_ONE;
+        b[3] = NVN_BF_ONE;
+        b[4] = NVN_BF_ONE;
+        break;
+    case PSO_BLEND_ALPHA_MAX:
+        b[1] = NVN_BF_SRC_ALPHA;
+        b[2] = NVN_BF_ONE_MINUS_SRC_ALPHA;
+        b[3] = NVN_BF_SRC_ALPHA;
+        b[4] = NVN_BF_ONE_MINUS_SRC_ALPHA;
+        b[6] = NVN_BOP_MAX;
+        break;
+    case PSO_BLEND_COLOR_MAX:
+        b[1] = NVN_BF_SRC_ALPHA;
+        b[2] = NVN_BF_ONE_MINUS_SRC_ALPHA;
+        b[3] = NVN_BF_SRC_ALPHA;
+        b[4] = NVN_BF_ONE_MINUS_SRC_ALPHA;
+        b[5] = NVN_BOP_MAX;
+        b[6] = NVN_BOP_MAX;
+        break;
+    case PSO_BLEND_COLOR_MIN:
+        b[1] = NVN_BF_SRC_ALPHA;
+        b[2] = NVN_BF_ONE_MINUS_SRC_ALPHA;
+        b[3] = NVN_BF_SRC_ALPHA;
+        b[4] = NVN_BF_ONE_MINUS_SRC_ALPHA;
+        b[5] = NVN_BOP_MIN;
+        b[6] = NVN_BOP_MIN;
+        break;
+    case PSO_BLEND_ALPHA_MAX_Z:
+        b[1] = NVN_BF_SRC_ALPHA;
+        b[2] = NVN_BF_ONE_MINUS_SRC_ALPHA;
+        b[3] = NVN_BF_ZERO;
+        b[4] = NVN_BF_ONE_MINUS_SRC_ALPHA;
         b[6] = NVN_BOP_MAX;
         break;
     default:
@@ -212,9 +254,8 @@ bool pso_synth_rehydrate_record(PipeManifestRec *rec, bool fp16_scene, bool clas
 }
 
 uint32_t pso_synth_budget_from_pcache_limit(size_t pcache_limit_bytes) {
-    /* High-RAM (>= 192 MiB pcache limit: 12 GB SM-X730 / 16 GB PLG110) scales up to 18,000 PSOs,
-     * strictly bounded by run_pipeline_stage()'s 90% pcache_soft_cap (172.8 MiB) so vk_pipelines.bin
-     * never overshoots pcache_save_limit(). Smaller limits scale proportionally. */
+    /* RAM-tiered Tier-2 PSO cap strictly bounded by run_pipeline_stage()'s 90% pcache_soft_cap:
+     * 64 MiB -> 3,800, 128 MiB -> 9,500, 192 MiB -> 18,000, >= 256 MiB (12 GB+ high-RAM) -> 24,000. */
     size_t mb = pcache_limit_bytes >> 20;
     if (mb == 0) return 0u;
     if (mb < 64u) {
@@ -225,13 +266,16 @@ uint32_t pso_synth_budget_from_pcache_limit(size_t pcache_limit_bytes) {
     }
     if (mb <= 64u) return 3800u;
     if (mb <= 128u) return 9500u;
-    return 18000u;
+    if (mb < 256u) return 18000u;
+    return 24000u;
 }
 
-static bool emit_candidate_ex(const PsoShaderMeta *m, const PsoSynthProfile *prof,
+/* wm_override: 0 = default (0xF where fs_out_mask writes RT i), UINT32_MAX = force all color write_masks to 0
+ * (depth-prepass), or bitmask (4 bits per RT slot, e.g. 0x3 for RG8 clipmap writes). */
+static bool emit_candidate_wm(const PsoShaderMeta *m, const PsoSynthProfile *prof,
                               uint32_t ncolor, const VkFormat color[8], VkFormat depth, VkFormat stencil,
-                              PsoBlendKind blend0, bool a2c, uint8_t roaa_mode, uint8_t subpass,
-                              uint8_t hdr_rt_mask, uint32_t extra_flags,
+                              PsoBlendKind blend0, PsoBlendKind blend1, bool a2c, uint8_t roaa_mode, uint8_t subpass,
+                              uint8_t hdr_rt_mask, uint32_t extra_flags, uint32_t wm_override,
                               PipeManifestRec *out_recs, uint32_t *io_cnt, uint32_t max_out) {
     if (*io_cnt >= max_out) return false;
     if (!prof->dyn_vi || !prof->eds) return false; /* Tier-2 synthesis requires dynamic vertex input + EDS */
@@ -245,13 +289,23 @@ static bool emit_candidate_ex(const PsoShaderMeta *m, const PsoSynthProfile *pro
     for (uint32_t i = 0; i < ncolor && i < 8u; i++) {
         bk.color[i] = color[i];
         if (!prof->eds3_blend && color[i] != VK_FORMAT_UNDEFINED) {
-            /* Match exec.c pipe_key_fill() exact write_mask rule: full 0xF when FS writes RT i, 0 otherwise. */
-            uint32_t wm = (m->fs_out_mask >> (i * 4u)) & 0xFu;
-            bk.write_mask[i] = wm ? 0xFu : 0u;
+            if (wm_override == UINT32_MAX) {
+                bk.write_mask[i] = 0u;
+            } else if (wm_override != 0u) {
+                bk.write_mask[i] = (wm_override >> (i * 4u)) & 0xFu;
+            } else {
+                /* Match exec.c pipe_key_fill() exact write_mask rule: full 0xF when FS writes RT i, 0 otherwise. */
+                uint32_t wm = (m->fs_out_mask >> (i * 4u)) & 0xFu;
+                bk.write_mask[i] = wm ? 0xFu : 0u;
+            }
         }
     }
-    if (!prof->eds3_blend && blend0 != PSO_BLEND_OPAQUE && ncolor > 0 && color[0] != VK_FORMAT_UNDEFINED)
-        set_blend_slot(&bk, 0, blend0);
+    if (!prof->eds3_blend) {
+        if (blend0 != PSO_BLEND_OPAQUE && ncolor > 0 && color[0] != VK_FORMAT_UNDEFINED)
+            set_blend_slot(&bk, 0, blend0);
+        if (blend1 != PSO_BLEND_OPAQUE && ncolor > 1 && color[1] != VK_FORMAT_UNDEFINED)
+            set_blend_slot(&bk, 1, blend1);
+    }
     bk.a2c = (!prof->eds3_poly_a2c && a2c) ? 1u : 0u;
     bk.topo_class = m->vs_writes_point_size ? 0u : 2u; /* 0=points, 2=triangles */
     bk.poly_fill = prof->eds3_poly_a2c ? 0u : 1u;
@@ -281,6 +335,15 @@ static bool emit_candidate_ex(const PsoShaderMeta *m, const PsoSynthProfile *pro
     }
     out_recs[(*io_cnt)++] = rec;
     return true;
+}
+
+static bool emit_candidate_ex(const PsoShaderMeta *m, const PsoSynthProfile *prof,
+                              uint32_t ncolor, const VkFormat color[8], VkFormat depth, VkFormat stencil,
+                              PsoBlendKind blend0, bool a2c, uint8_t roaa_mode, uint8_t subpass,
+                              uint8_t hdr_rt_mask, uint32_t extra_flags,
+                              PipeManifestRec *out_recs, uint32_t *io_cnt, uint32_t max_out) {
+    return emit_candidate_wm(m, prof, ncolor, color, depth, stencil, blend0, PSO_BLEND_OPAQUE, a2c,
+                             roaa_mode, subpass, hdr_rt_mask, extra_flags, 0u, out_recs, io_cnt, max_out);
 }
 
 static bool emit_candidate(const PsoShaderMeta *m, const PsoSynthProfile *prof,
@@ -338,19 +401,7 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
         return cnt;
     }
 
-    /* 2. Integer color output (e.g. BC4 noise volume RGBA16_UINT; never blended). */
-    if (m->fs_int_out_mask != 0) {
-        memset(c, 0, sizeof c);
-        for (uint32_t i = 0; i < max_rt; i++) {
-            if (!((m->fs_out_mask >> (i * 4u)) & 0xFu)) { c[i] = undef; continue; }
-            c[i] = ((m->fs_int_out_mask >> i) & 1u) ? VK_FORMAT_R16G16B16A16_UINT : VK_FORMAT_R8G8B8A8_UNORM;
-        }
-        emit_candidate(m, prof, max_rt, c, undef, undef, PSO_BLEND_OPAQUE, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        return cnt;
-    }
-
-    /* 3. UI / Layout shaders (Bootup.pack/Layout/Common.sblarc). */
+    /* 2. UI / Layout shaders (Bootup.pack/Layout/Common.sblarc). */
     if (m->archive_role == PSO_ROLE_LAYOUT_UI) {
         memset(c, 0, sizeof c);
         c[0] = out_fmt;
@@ -360,6 +411,8 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
                           VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_OUT_BIT, out_recs, &cnt, max_out);
         emit_candidate_ex(m, prof, 1, c, undef, undef, PSO_BLEND_UI_MAX, false,
                           VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_OUT_BIT, out_recs, &cnt, max_out);
+        emit_candidate_ex(m, prof, 1, c, undef, undef, PSO_BLEND_ALPHA_MAX, false,
+                          VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_OUT_BIT, out_recs, &cnt, max_out);
         emit_candidate_ex(m, prof, 1, c, undef, undef, PSO_BLEND_ADD, false,
                           VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_OUT_BIT, out_recs, &cnt, max_out);
         if (prof->fp16_scene) {
@@ -367,13 +420,18 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
             c[0] = VK_FORMAT_R8G8B8A8_UNORM;
             emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
                            VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ALPHA, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
             emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_UI_MAX, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ALPHA_MAX, false,
                            VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
         }
         return cnt;
     }
 
-    /* 4. Deferred G-Buffer MRT pass (3+ written RTs or sparse slots 0,1,3[,5,7]: uking_mat / terrain / foliage).
+    /* 3. Deferred G-Buffer MRT pass (3+ written RTs or sparse slots 0,1,3[,5,7]: uking_mat / terrain / foliage).
+     * Handled BEFORE fs_int_out_mask so bit-packed normal/material G-buffer writes still receive full MRT templates.
      * Canonical layout: [RGBA8|RG8|R8, RGBA8_SRGB, UNDEF, RGBA8, UNDEF, B10G11R11_UFLOAT (, UNDEF, R32F)], D32F. */
     if (n_written >= 3u || max_rt >= 4u) {
         memset(c, 0, sizeof c);
@@ -383,40 +441,92 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
         c[3] = VK_FORMAT_R8G8B8A8_UNORM;
         c[4] = undef;
         c[5] = scene_fmt;
-        /* batch[0]: 6-RT RGBA8 primary (matches main world + skinned actor dissolve G-buffer). */
+        /* batch[0]: 6-RT RGBA8 primary (Wave A: main world + skinned actor dissolve G-buffer). */
         emit_candidate(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
         /* batch[1]: 6-RT RG8 secondary (Wave B: high-frequency normal/spec G-buffer variant). */
         c[0] = VK_FORMAT_R8G8_UNORM;
         emit_candidate(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[2]: 6-RT RGBA8 ROAA single-subpass (classic ROAA on Mali r49+). */
-        c[0] = VK_FORMAT_R8G8B8A8_UNORM;
-        if (prof->classic_roaa) {
-            emit_candidate(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, false,
-                           VK_RP_ROAA_SINGLE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[2]: D16 shadow-caster for discard/skinned G-buffer actors (Wave C top priority!). */
+        if (!m->fs_no_ds_write && (m->fs_uses_discard || m->vs_has_int_attr)) {
+            VkFormat zc[8] = {0};
+            emit_candidate(m, prof, 0u, zc, d16, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
         }
         /* batch[3]: 8-RT RGBA8 (+ R32F slot 7 linear-depth/aux). */
+        c[0] = VK_FORMAT_R8G8B8A8_UNORM;
         c[6] = undef;
         c[7] = VK_FORMAT_R32_SFLOAT;
         emit_candidate(m, prof, 8u, c, d32, undef, PSO_BLEND_OPAQUE, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[4]: 6-RT R8 variant. */
+        /* batch[4..5]: 6-RT RGBA8 ROAA single + split2 subpass 0 (classic ROAA on Mali r49+). */
+        if (prof->classic_roaa) {
+            emit_candidate(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_SINGLE, 0, 0, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_SPLIT2, 0, 0, out_recs, &cnt, max_out);
+        }
+        /* batch[6]: 6-RT R8 variant. */
         c[0] = VK_FORMAT_R8_UNORM;
         emit_candidate(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[5]: 8-RT RG8 variant. */
+        /* batch[7]: 6-RT RGBA8 depth-prepass (color write_mask=0). */
+        if (!m->fs_no_ds_write) {
+            c[0] = VK_FORMAT_R8G8B8A8_UNORM;
+            emit_candidate_wm(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, PSO_BLEND_OPAQUE, false,
+                              VK_RP_ROAA_NONE, 0, 0, 0u, UINT32_MAX, out_recs, &cnt, max_out);
+        }
+        /* batch[8]: 8-RT RG8 variant. */
         c[0] = VK_FORMAT_R8G8_UNORM;
         emit_candidate(m, prof, 8u, c, d32, undef, PSO_BLEND_OPAQUE, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[9..12]: ROAA RG8 m1/m2, 8-RT ROAA, and split2 subpass 1. */
         if (prof->classic_roaa) {
             c[0] = VK_FORMAT_R8G8_UNORM;
             emit_candidate(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, false,
                            VK_RP_ROAA_SINGLE, 0, 0, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_SPLIT2, 0, 0, out_recs, &cnt, max_out);
             c[0] = VK_FORMAT_R8G8B8A8_UNORM;
             emit_candidate(m, prof, 8u, c, d32, undef, PSO_BLEND_OPAQUE, false,
                            VK_RP_ROAA_SINGLE, 0, 0, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 6u, c, d32, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_SPLIT2, 1, 0, out_recs, &cnt, max_out);
         }
+        /* batch[13..15]: AGL_SYS-only 6-RT cloud/env probe [RGBA8, B10G11R11F x3, R8, RGBA8] + D16 (opaque & wm=0),
+         * plus all-B10G11R11F depthless cubemap/bloom MRT passes (nc=6, nc=8). */
+        if (m->archive_role == PSO_ROLE_AGL_SYS) {
+            VkFormat ec[8] = {VK_FORMAT_R8G8B8A8_UNORM, scene_fmt, scene_fmt, scene_fmt,
+                              VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, undef, undef};
+            emit_candidate(m, prof, 6u, ec, d16, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            if (!m->fs_no_ds_write) {
+                emit_candidate_wm(m, prof, 6u, ec, d16, undef, PSO_BLEND_OPAQUE, PSO_BLEND_OPAQUE, false,
+                                  VK_RP_ROAA_NONE, 0, 0, 0u, UINT32_MAX, out_recs, &cnt, max_out);
+            }
+            VkFormat bc[8] = {scene_fmt, scene_fmt, scene_fmt, scene_fmt,
+                              scene_fmt, scene_fmt, scene_fmt, scene_fmt};
+            if (max_rt >= 7u) {
+                emit_candidate(m, prof, 8u, bc, undef, undef, PSO_BLEND_OPAQUE, false,
+                               VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            } else {
+                emit_candidate(m, prof, 6u, bc, undef, undef, PSO_BLEND_OPAQUE, false,
+                               VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            }
+        }
+        return cnt;
+    }
+
+    /* 4. Single/Dual-RT Integer color output (e.g. AGL BC4 noise volume RGBA16_UINT; never blended). */
+    if (m->fs_int_out_mask != 0 && m->archive_role == PSO_ROLE_AGL_SYS) {
+        memset(c, 0, sizeof c);
+        for (uint32_t i = 0; i < max_rt; i++) {
+            if (!((m->fs_out_mask >> (i * 4u)) & 0xFu)) { c[i] = undef; continue; }
+            c[i] = ((m->fs_int_out_mask >> i) & 1u) ? VK_FORMAT_R16G16B16A16_UINT : VK_FORMAT_R8G8B8A8_UNORM;
+        }
+        emit_candidate(m, prof, max_rt, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
         return cnt;
     }
 
@@ -433,72 +543,123 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
         /* batch[2]: B10G11R11F + D32F opaque. */
         emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_OPAQUE, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        if (m->archive_role == PSO_ROLE_RESIDENT_VFX) {
-            /* Secondary VFX passes: RGBA16F depth-tested (ZERO alpha) + B10G11R11F ZERO alpha + D16 premul. */
-            c[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
-            emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ALPHA_Z, false,
-                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-            emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ADD_Z, false,
-                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-            c[0] = scene_fmt;
-            emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ALPHA_Z, false,
-                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-            emit_candidate(m, prof, 1, c, d16, undef, PSO_BLEND_PREMUL_SA, false,
-                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        }
-        return cnt;
-    }
-
-    /* 6. AGL System / Deferred Lighting / Post-Process (depthless + depth-tested light/bloom/AO/HUD passes). */
-    if (m->archive_role == PSO_ROLE_AGL_SYS) {
-        memset(c, 0, sizeof c);
-        /* batch[0]: RGBA16F depthless opaque (HDR lighting/bloom/composite). */
-        c[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
-        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+        /* batch[3]: B10G11R11F + D32F alpha-Z. */
+        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ALPHA_Z, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[1]: RGBA16F depthless alpha blend. */
-        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ALPHA, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[2]: RGBA16F depthless additive blend. */
-        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ADD, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[3]: B10G11R11F depthless opaque. */
-        c[0] = scene_fmt;
-        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[4]: RGBA8 depthless opaque (SDR post/HUD/shadow masks). */
-        c[0] = VK_FORMAT_R8G8B8A8_UNORM;
-        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[5]: R16_UNORM depthless opaque (shadow gather / height / AO). */
-        c[0] = VK_FORMAT_R16_UNORM;
-        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[6]: R8_UNORM depthless opaque (SSAO / cloud / mask). */
-        c[0] = VK_FORMAT_R8_UNORM;
-        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[7]: B10G11R11F + D32F opaque (sky/fog/light volumes). */
-        c[0] = scene_fmt;
-        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_OPAQUE, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[8..9]: RGBA16F + D32F depth-tested alpha/add (ZERO alpha). */
+        /* batch[4..5]: RGBA16F + D32F alpha-Z / add-Z. */
         c[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
         emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ALPHA_Z, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
         emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ADD_Z, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[10]: RGB10A2 depthless opaque in SDR (under fp16_scene batch[0] already emits RGBA16F). */
+        if (m->archive_role == PSO_ROLE_RESIDENT_VFX) {
+            /* Depthless RGBA16F + D16 premul + ALPHA_MAX_Z + D16 shadow-casting VFX. */
+            emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ALPHA, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ADD, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            c[0] = scene_fmt;
+            emit_candidate(m, prof, 1, c, d16, undef, PSO_BLEND_PREMUL_SA, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ALPHA_MAX_Z, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        }
+        if (!m->fs_no_ds_write) {
+            VkFormat zc[8] = {0};
+            emit_candidate(m, prof, 0, zc, d16, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        }
+        return cnt;
+    }
+
+    /* 6. AGL System / Deferred Lighting / Post-Process (ordered by real BOTW frequency so Wave A/B hit highest value). */
+    if (m->archive_role == PSO_ROLE_AGL_SYS) {
+        memset(c, 0, sizeof c);
+        /* batch[0]: B10G11R11F depthless opaque (#1 AGL pass). */
+        c[0] = scene_fmt;
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[1]: B10G11R11F + D16 premul-SA (#2 AGL pass: light/shadow scatter). */
+        emit_candidate(m, prof, 1, c, d16, undef, PSO_BLEND_PREMUL_SA, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[2]: RGBA16F depthless opaque (#3 AGL pass: HDR lighting/bloom/composite). */
+        c[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[3]: RGBA8 depthless opaque (#4 AGL pass: post/HUD/shadow masks). */
+        c[0] = VK_FORMAT_R8G8B8A8_UNORM;
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[4]: R16_UNORM depthless opaque (#5 AGL pass: shadow gather / height / AO). */
+        c[0] = VK_FORMAT_R16_UNORM;
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[5]: R8_UNORM depthless opaque (#6 AGL pass: SSAO / cloud / mask). */
+        c[0] = VK_FORMAT_R8_UNORM;
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[6..7]: B10G11R11F + D32F opaque / alpha-Z (sky/fog/light volumes). */
+        c[0] = scene_fmt;
+        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ALPHA_Z, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[8]: RGB10A2 depthless opaque (always emit non-display RGB10A2 even under HDR10/P3!). */
         if (!prof->fp16_scene) {
             c[0] = rgb10_fmt;
             emit_candidate_ex(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
                               VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_RGB10_BIT, out_recs, &cnt, max_out);
+        } else {
+            c[0] = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
         }
-        /* batch[11]: B10G11R11F + D16 premul-SA. */
-        c[0] = scene_fmt;
-        emit_candidate(m, prof, 1, c, d16, undef, PSO_BLEND_PREMUL_SA, false,
+        /* batch[9..11]: R16F depthless, R16F + D32F opaque/add, R32F + D32F. */
+        c[0] = VK_FORMAT_R16_SFLOAT;
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ADD, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        c[0] = VK_FORMAT_R32_SFLOAT;
+        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[13..16]: RGBA16F depthless alpha/add & + D32F alpha-Z/add-Z. */
+        c[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ALPHA, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ADD, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ALPHA_Z, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ADD_Z, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[17..18]: B10G11R11F + D32F add, + D16 opaque. */
+        c[0] = scene_fmt;
+        emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ADD, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate(m, prof, 1, c, d16, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[19]: RG8 depthless opaque, RGBA32F, RG16F. */
+        c[0] = VK_FORMAT_R8G8_UNORM;
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        c[0] = VK_FORMAT_R32G32B32A32_SFLOAT;
+        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        if (max_rt >= 2u) {
+            c[0] = scene_fmt;
+            c[1] = scene_fmt;
+            emit_candidate_wm(m, prof, 2u, c, d32, undef, PSO_BLEND_ONE_ONE, PSO_BLEND_ONE_ONE, false,
+                              VK_RP_ROAA_NONE, 0, 0, 0u, 0u, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 2u, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        }
         if (prof->classic_roaa && m->vs_screen_uv != 0) {
+            memset(c, 0, sizeof c);
             c[0] = scene_fmt;
             emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
                            VK_RP_ROAA_SINGLE, 0, 0, out_recs, &cnt, max_out);
@@ -518,32 +679,83 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
     /* batch[0]: B10G11R11F + D32F opaque (largest single template in BOTW: 449 PSOs). */
     emit_candidate(m, prof, nc, c, d32, undef, PSO_BLEND_OPAQUE, false,
                    VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-    /* batch[1]: B10G11R11F + D32F alpha blend (SA/1-SA, SA/1-SA). */
+    /* batch[1]: B10G11R11F + D32F alpha blend (SA/1-SA, SA/1-SA; forward dissolve!). */
     emit_candidate(m, prof, nc, c, d32, undef, PSO_BLEND_ALPHA, false,
                    VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-    /* batch[2]: B10G11R11F + D32F additive blend (SA/ONE, SA/ONE). */
+    /* batch[2]: Promoted D16 shadow-caster (#4 largest BOTW template: 218+ PSOs, opaque + discard/skinned!). */
+    if (!m->fs_no_ds_write) {
+        VkFormat zc[8] = {0};
+        emit_candidate(m, prof, 0, zc, d16, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+    }
+    /* batch[3]: B10G11R11F + D32F additive blend (SA/ONE, SA/ONE). */
     emit_candidate(m, prof, nc, c, d32, undef, PSO_BLEND_ADD, false,
                    VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-    /* batch[3]: B10G11R11F + D16 premul-SA (shadow/light scatter pass). */
+    /* batch[4]: Promoted nc=1 B10G11R11F + D32F write_mask=0 z-prepass. */
+    if (!m->fs_no_ds_write) {
+        emit_candidate_wm(m, prof, 1, c, d32, undef, PSO_BLEND_OPAQUE, PSO_BLEND_OPAQUE, false,
+                          VK_RP_ROAA_NONE, 0, 0, 0u, UINT32_MAX, out_recs, &cnt, max_out);
+    }
+    /* batch[5]: B10G11R11F + D16 premul-SA (shadow/light scatter pass). */
     emit_candidate(m, prof, 1, c, d16, undef, PSO_BLEND_PREMUL_SA, false,
                    VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-    /* batch[4]: B10G11R11F + D32F alpha-Z. */
+    /* batch[6]: B10G11R11F + D32F alpha-Z. */
     emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ALPHA_Z, false,
                    VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-    /* batch[5]: B10G11R11F + D16 opaque. */
+    /* batch[7]: B10G11R11F + D16 opaque. */
     emit_candidate(m, prof, 1, c, d16, undef, PSO_BLEND_OPAQUE, false,
                    VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+    /* batch[8..9]: RGBA16F + D32F alpha-Z / add-Z (translucents / reflections / water). */
+    {
+        VkFormat f16[8] = {VK_FORMAT_R16G16B16A16_SFLOAT};
+        emit_candidate(m, prof, 1, f16, d32, undef, PSO_BLEND_ALPHA_Z, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate(m, prof, 1, f16, d32, undef, PSO_BLEND_ADD_Z, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+    }
+    if (max_rt >= 2u) {
+        VkFormat c2[8] = {scene_fmt, scene_fmt};
+        emit_candidate_wm(m, prof, 2u, c2, d32, undef, PSO_BLEND_ONE_ONE, PSO_BLEND_ONE_ONE, false,
+                          VK_RP_ROAA_NONE, 0, 0, 0u, 0u, out_recs, &cnt, max_out);
+    }
+    if (!m->fs_no_ds_write) {
+        VkFormat gc[8] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, undef,
+                          VK_FORMAT_R8G8B8A8_UNORM, undef, scene_fmt};
+        emit_candidate_wm(m, prof, 6u, gc, d32, undef, PSO_BLEND_OPAQUE, PSO_BLEND_OPAQUE, false,
+                          VK_RP_ROAA_NONE, 0, 0, 0u, UINT32_MAX, out_recs, &cnt, max_out);
+    }
+    if (m->archive_role == PSO_ROLE_TERRAIN) {
+        /* Terrain clipmap & heightmap bake passes (only ~274 pairs). */
+        VkFormat tc[8] = {0};
+        tc[0] = VK_FORMAT_R8G8B8A8_UNORM;
+        emit_candidate(m, prof, 1, tc, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate(m, prof, 1, tc, undef, undef, PSO_BLEND_COLOR_MAX, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate_wm(m, prof, 1, tc, undef, undef, PSO_BLEND_COLOR_MIN, PSO_BLEND_OPAQUE, false,
+                          VK_RP_ROAA_NONE, 0, 0, 0u, 0x2u, out_recs, &cnt, max_out);
+        tc[0] = VK_FORMAT_R16_UNORM;
+        emit_candidate(m, prof, 1, tc, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        tc[0] = VK_FORMAT_R8G8_UNORM;
+        emit_candidate(m, prof, 1, tc, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        emit_candidate_wm(m, prof, 1, tc, undef, undef, PSO_BLEND_OPAQUE, PSO_BLEND_OPAQUE, false,
+                          VK_RP_ROAA_NONE, 0, 0, 0u, 0x3u, out_recs, &cnt, max_out);
+        emit_candidate_wm(m, prof, 1, tc, undef, undef, PSO_BLEND_COLOR_MIN, PSO_BLEND_OPAQUE, false,
+                          VK_RP_ROAA_NONE, 0, 0, 0u, 0x2u, out_recs, &cnt, max_out);
+        tc[0] = VK_FORMAT_R16G16_SFLOAT;
+        emit_candidate(m, prof, 1, tc, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        tc[0] = VK_FORMAT_R32G32B32A32_SFLOAT;
+        emit_candidate(m, prof, 1, tc, undef, undef, PSO_BLEND_OPAQUE, false,
+                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+    }
     if (prof->classic_roaa) {
         emit_candidate(m, prof, nc, c, d32, undef, PSO_BLEND_OPAQUE, false,
                        VK_RP_ROAA_SINGLE, 0, 0, out_recs, &cnt, max_out);
         emit_candidate(m, prof, nc, c, d32, undef, PSO_BLEND_ALPHA, false,
                        VK_RP_ROAA_SINGLE, 0, 0, out_recs, &cnt, max_out);
-    }
-    if (m->fs_uses_discard && !m->fs_no_ds_write) {
-        /* Discard-masked forward/dissolve actors may also cast into D16 shadow cascades. */
-        memset(c, 0, sizeof c);
-        emit_candidate(m, prof, 0, c, d16, undef, PSO_BLEND_OPAQUE, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
     }
     return cnt;
 }

@@ -3416,6 +3416,7 @@ static bool insn_has_no_gpr_dst(uint64_t w) {
            opm64(w, 0x5b60000000000000ull, 0xffe0000000000000ull) || /* ISETP */
            opm64(w, 0x4b60000000000000ull, 0xffe0000000000000ull) ||
            opm64(w, 0x3660000000000000ull, 0xfee0000000000000ull) ||
+           opm64(w, 0x5d20000000000000ull, 0xfff8000000000000ull) || /* HSETP2 */
            opm64(w, 0x50a0000000000000ull, 0xfff8000000000000ull) || /* CSETP */
            opm64(w, 0x38f0000000000000ull, 0xfef8000000000000ull) || /* R2P */
            opm64(w, 0x5cf0000000000000ull, 0xfff8000000000000ull) ||
@@ -4255,7 +4256,10 @@ static bool mw_op_is_float_consumer(uint64_t w) {
 }
 
 /* Format-exact Maxwell SASS operand classifier for vertex attribute type inference.
- * Returns 1 if instruction consumes its GPR sources as integers, 2 as floats, 0 otherwise.
+ * Returns:
+ *   1 = general integer consumer
+ *   2 = float consumer
+ *   3 = definite integer indexing/shift/address consumer (locks integer classification against later reused-reg floats)
  * Populates out_srcs[0..*out_n) strictly with actual GPR indices (never 32-bit immediates or cbuf offsets). */
 static int mw_classify_attr_consumer(uint64_t w, int out_srcs[3], int *out_n) {
     int n = 0;
@@ -4265,23 +4269,39 @@ static int mw_classify_attr_consumer(uint64_t w, int out_srcs[3], int *out_n) {
     int rc = (int)bits(w, 39, 8);
     int kind = 0;
 
-    /* ---- 32-bit Immediate 1-GPR integer ops (bits 20..51 = imm32, ONLY ra is a GPR!) ---- */
-    if (opm64(w, 0x1c00000000000000ull, 0xfe00000000000000ull) || /* IADD32I */
-        opm64(w, 0x1400000000000000ull, 0xfc00000000000000ull) || /* ISCADD32I */
-        opm64(w, 0x0400000000000000ull, 0xfc00000000000000ull) || /* LOP32I */
-        opm64(w, 0x1f00000000000000ull, 0xff00000000000000ull) || /* IMUL32I */
+    /* ---- Definite integer address / indirect cbuf / scaled-add 1-GPR ops (ONLY ra is a GPR!) ---- */
+    if (opm64(w, 0x1400000000000000ull, 0xfc00000000000000ull) || /* ISCADD32I */
         opm64(w, 0xef90000000000000ull, 0xfff8000000000000ull) || /* LDC (ra = byte offset for bone matrices) */
         opm64(w, 0xeed0000000000000ull, 0xfff0000000000000ull) || /* LDG / STG (ra = address) */
         opm64(w, 0xef40000000000000ull, 0xffe0000000000000ull)) { /* LDL / LDS / STL / STS (ra = address) */
         out_srcs[n++] = ra;
+        kind = 3;
+    } else if (opm64(w, 0x1c00000000000000ull, 0xfe00000000000000ull) || /* IADD32I */
+               opm64(w, 0x0400000000000000ull, 0xfc00000000000000ull) || /* LOP32I */
+               opm64(w, 0x1f00000000000000ull, 0xff00000000000000ull)) { /* IMUL32I */
+        out_srcs[n++] = ra;
         kind = 1;
     }
-    /* ---- 3-source Integer ops (RRR / RCbufR / RImmR / RReg39Cbuf) ---- */
-    else if (opm64(w, 0x5cc0000000000000ull, 0xfff0000000000000ull) || /* IADD3 RRR */
-             opm64(w, 0x5b00000000000000ull, 0xffc0000000000000ull) || /* XMAD RRR */
-             opm64(w, 0x5bc0000000000000ull, 0xfff0000000000000ull) || /* PRMT RRR */
+    /* ---- Definite 3-source integer index / shift ops (XMAD, SHF) ---- */
+    else if (opm64(w, 0x5b00000000000000ull, 0xffc0000000000000ull) || /* XMAD RRR */
              opm64(w, 0x5cf8000000000000ull, 0xfff8000000000000ull) || /* SHF.R RRR */
-             opm64(w, 0x5bf8000000000000ull, 0xfff8000000000000ull) || /* SHF.L RRR */
+             opm64(w, 0x5bf8000000000000ull, 0xfff8000000000000ull)) { /* SHF.L RRR */
+        out_srcs[n++] = ra;
+        out_srcs[n++] = rb;
+        out_srcs[n++] = rc;
+        kind = 3;
+    } else if (opm64(w, 0x4e00000000000000ull, 0xfe00000000000000ull) || /* XMAD RCbufR */
+               opm64(w, 0x3600000000000000ull, 0xfec0000000000000ull) || /* XMAD RImm16R */
+               opm64(w, 0x5100000000000000ull, 0xff80000000000000ull) || /* XMAD RReg39Cbuf */
+               opm64(w, 0x38f8000000000000ull, 0xfef8000000000000ull) || /* SHF.R RImmR */
+               opm64(w, 0x36f8000000000000ull, 0xfef8000000000000ull)) { /* SHF.L RImmR */
+        out_srcs[n++] = ra;
+        out_srcs[n++] = rc;
+        kind = 3;
+    }
+    /* ---- Other 3-source Integer ops (IADD3, PRMT, LOP3, BFI) ---- */
+    else if (opm64(w, 0x5cc0000000000000ull, 0xfff0000000000000ull) || /* IADD3 RRR */
+             opm64(w, 0x5bc0000000000000ull, 0xfff0000000000000ull) || /* PRMT RRR */
              opm64(w, 0x5be0000000000000ull, 0xfff8000000000000ull) || /* LOP3 RRR */
              opm64(w, 0x5bf0000000000000ull, 0xfff8000000000000ull)) { /* BFI RRR */
         out_srcs[n++] = ra;
@@ -4290,14 +4310,9 @@ static int mw_classify_attr_consumer(uint64_t w, int out_srcs[3], int *out_n) {
         kind = 1;
     } else if (opm64(w, 0x4cc0000000000000ull, 0xfff0000000000000ull) || /* IADD3 RCbufR */
                opm64(w, 0x38c0000000000000ull, 0xfef0000000000000ull) || /* IADD3 RImmR */
-               opm64(w, 0x4e00000000000000ull, 0xfe00000000000000ull) || /* XMAD RCbufR */
-               opm64(w, 0x3600000000000000ull, 0xfec0000000000000ull) || /* XMAD RImm16R */
-               opm64(w, 0x5100000000000000ull, 0xff80000000000000ull) || /* XMAD RReg39Cbuf */
                opm64(w, 0x4bc0000000000000ull, 0xfff0000000000000ull) || /* PRMT RCbufR */
                opm64(w, 0x36c0000000000000ull, 0xfef0000000000000ull) || /* PRMT RImmR */
                opm64(w, 0x53c0000000000000ull, 0xfff0000000000000ull) || /* PRMT RReg39Cbuf */
-               opm64(w, 0x38f8000000000000ull, 0xfef8000000000000ull) || /* SHF.R RImmR */
-               opm64(w, 0x36f8000000000000ull, 0xfef8000000000000ull) || /* SHF.L RImmR */
                opm64(w, 0x3c00000000000000ull, 0xfc00000000000000ull) || /* LOP3 RImmR */
                opm64(w, 0x0200000000000000ull, 0xfe00000000000000ull) || /* LOP3 RCbufR */
                opm64(w, 0x4bf0000000000000ull, 0xfff8000000000000ull) || /* BFI RCbufR */
@@ -4323,15 +4338,28 @@ static int mw_classify_attr_consumer(uint64_t w, int out_srcs[3], int *out_n) {
         out_srcs[n++] = rb;
         kind = 1;
     }
-    /* ---- 2-source Integer ALU (BFE, IADD, ISCADD, IMNMX, SHR, IMUL, LOP, SHL, ISET, ISETP) ---- */
+    /* ---- Definite 2-source integer shift / scaled-add ops (ISCADD, SHR, SHL) ---- */
+    else if (opm64(w, 0x5c18000000000000ull, 0xfff8000000000000ull) || /* ISCADD reg */
+             opm64(w, 0x5c28000000000000ull, 0xfff8000000000000ull) || /* SHR reg */
+             opm64(w, 0x5c48000000000000ull, 0xfff8000000000000ull)) { /* SHL reg */
+        out_srcs[n++] = ra;
+        out_srcs[n++] = rb;
+        kind = 3;
+    } else if (opm64(w, 0x4c18000000000000ull, 0xfff8000000000000ull) || /* ISCADD cbuf */
+               opm64(w, 0x3818000000000000ull, 0xfef8000000000000ull) || /* ISCADD imm */
+               opm64(w, 0x4c28000000000000ull, 0xfff8000000000000ull) || /* SHR cbuf */
+               opm64(w, 0x3828000000000000ull, 0xfef8000000000000ull) || /* SHR imm */
+               opm64(w, 0x4c48000000000000ull, 0xfff8000000000000ull) || /* SHL cbuf */
+               opm64(w, 0x3848000000000000ull, 0xfef8000000000000ull)) { /* SHL imm */
+        out_srcs[n++] = ra;
+        kind = 3;
+    }
+    /* ---- Other 2-source Integer ALU (BFE, IADD, IMNMX, IMUL, LOP, ISET, ISETP) ---- */
     else if (opm64(w, 0x5c00000000000000ull, 0xfff8000000000000ull) || /* BFE reg */
              opm64(w, 0x5c10000000000000ull, 0xfff8000000000000ull) || /* IADD reg */
-             opm64(w, 0x5c18000000000000ull, 0xfff8000000000000ull) || /* ISCADD reg */
              opm64(w, 0x5c20000000000000ull, 0xfff8000000000000ull) || /* IMNMX reg */
-             opm64(w, 0x5c28000000000000ull, 0xfff8000000000000ull) || /* SHR reg */
              opm64(w, 0x5c38000000000000ull, 0xfff8000000000000ull) || /* IMUL reg */
              opm64(w, 0x5c40000000000000ull, 0xfff8000000000000ull) || /* LOP reg */
-             opm64(w, 0x5c48000000000000ull, 0xfff8000000000000ull) || /* SHL reg */
              opm64(w, 0x5b50000000000000ull, 0xfff0000000000000ull) || /* ISET reg */
              opm64(w, 0x5b60000000000000ull, 0xfff0000000000000ull)) { /* ISETP reg */
         out_srcs[n++] = ra;
@@ -4341,18 +4369,12 @@ static int mw_classify_attr_consumer(uint64_t w, int out_srcs[3], int *out_n) {
                opm64(w, 0x3800000000000000ull, 0xfef8000000000000ull) || /* BFE imm */
                opm64(w, 0x4c10000000000000ull, 0xfff8000000000000ull) || /* IADD cbuf */
                opm64(w, 0x3810000000000000ull, 0xfef8000000000000ull) || /* IADD imm */
-               opm64(w, 0x4c18000000000000ull, 0xfff8000000000000ull) || /* ISCADD cbuf */
-               opm64(w, 0x3818000000000000ull, 0xfef8000000000000ull) || /* ISCADD imm */
                opm64(w, 0x4c20000000000000ull, 0xfff8000000000000ull) || /* IMNMX cbuf */
                opm64(w, 0x3820000000000000ull, 0xfef8000000000000ull) || /* IMNMX imm */
-               opm64(w, 0x4c28000000000000ull, 0xfff8000000000000ull) || /* SHR cbuf */
-               opm64(w, 0x3828000000000000ull, 0xfef8000000000000ull) || /* SHR imm */
                opm64(w, 0x4c38000000000000ull, 0xfff8000000000000ull) || /* IMUL cbuf */
                opm64(w, 0x3838000000000000ull, 0xfef8000000000000ull) || /* IMUL imm */
                opm64(w, 0x4c40000000000000ull, 0xfff8000000000000ull) || /* LOP cbuf */
                opm64(w, 0x3840000000000000ull, 0xfef8000000000000ull) || /* LOP imm */
-               opm64(w, 0x4c48000000000000ull, 0xfff8000000000000ull) || /* SHL cbuf */
-               opm64(w, 0x3848000000000000ull, 0xfef8000000000000ull) || /* SHL imm */
                opm64(w, 0x4b50000000000000ull, 0xfff0000000000000ull) || /* ISET cbuf */
                opm64(w, 0x3650000000000000ull, 0xfef0000000000000ull) || /* ISET imm */
                opm64(w, 0x4b60000000000000ull, 0xfff0000000000000ull) || /* ISETP cbuf */
@@ -4416,6 +4438,49 @@ static int mw_classify_attr_consumer(uint64_t w, int out_srcs[3], int *out_n) {
     return kind;
 }
 
+static void mw_clear_dst_taint(uint64_t w, int d, int8_t reg_attr[256]) {
+    if (opm64(w, 0xd000000000000000ull, 0xf600000000000000ull) ||
+        opm64(w, 0xd200000000000000ull, 0xf600000000000000ull) ||
+        opm64(w, 0xdf00000000000000ull, 0xff40000000000000ull)) { /* TEXS / TLDS / TLD4S */
+        int d1 = (int)bits(w, 28, 8);
+        bool tld4s = opm64(w, 0xdf00000000000000ull, 0xff40000000000000ull);
+        uint32_t mask = tld4s ? 0xfu : texs_mask(w, d1);
+        bool f16 = tld4s ? bits(w, 55, 1) : !bits(w, 59, 1);
+        int wregs[4];
+        int nw = tex_written_regs(mask, d, d1, true, f16, wregs);
+        for (int k = 0; k < nw; k++)
+            if (wregs[k] >= 0 && wregs[k] < RZ) reg_attr[wregs[k]] = -1;
+        return;
+    }
+    if (opm64(w, 0xc038000000000000ull, 0xfc38000000000000ull) ||
+        opm64(w, 0xc838000000000000ull, 0xfc38000000000000ull) ||
+        opm64(w, 0xdc00000000000000ull, 0xffc0000000000000ull) ||
+        opm64(w, 0xdf48000000000000ull, 0xfff8000000000000ull)) { /* TEX / TLD4 / TLD / TXQ */
+        int wregs[4];
+        int nw = tex_written_regs((uint32_t)bits(w, 31, 4), d, RZ, false, false, wregs);
+        for (int k = 0; k < nw; k++)
+            if (wregs[k] >= 0 && wregs[k] < RZ) reg_attr[wregs[k]] = -1;
+        return;
+    }
+    if (opm64(w, 0xdeb8000000000000ull, 0xfff8000000000000ull) ||
+        opm64(w, 0xdf58000000000000ull, 0xfff8000000000000ull) ||
+        opm64(w, 0xdf60000000000000ull, 0xfff8000000000000ull)) { /* TEX.B / TMML / TMML.B */
+        for (int k = 0; k < 4 && d + k < RZ; k++) reg_attr[d + k] = -1;
+        return;
+    }
+    if (d >= RZ) return;
+    int width = 1;
+    if (opm64(w, 0xef90000000000000ull, 0xfff8000000000000ull) || /* LDC */
+        opm64(w, 0xeed0000000000000ull, 0xfff8000000000000ull) || /* LDG */
+        opm64(w, 0xef40000000000000ull, 0xfff8000000000000ull) || /* LDL */
+        opm64(w, 0xef48000000000000ull, 0xfff8000000000000ull)) { /* LDS */
+        int sz = (int)bits(w, 48, 3);
+        if (sz == 5) width = 2;      /* .64 */
+        else if (sz >= 6) width = 4; /* .128 (size 6 or 7) */
+    }
+    for (int k = 0; k < width && d + k < RZ; k++) reg_attr[d + k] = -1;
+}
+
 bool maxwell_infer_attr_kind(const uint8_t *blob, size_t max_size, uint8_t out_attr_kind[32]) {
     if (!out_attr_kind) return false;
     memset(out_attr_kind, 0, 32);
@@ -4427,7 +4492,7 @@ bool maxwell_infer_attr_kind(const uint8_t *blob, size_t max_size, uint8_t out_a
 
     int8_t reg_attr[256];
     memset(reg_attr, -1, sizeof reg_attr);
-    uint32_t int_used = 0, float_used = 0;
+    uint32_t int_used = 0, float_used = 0, locked_int = 0;
 
     const uint8_t *code = blob + 0x80u;
     size_t nw = (max_size - 0x80u) / 8u;
@@ -4440,6 +4505,9 @@ bool maxwell_infer_attr_kind(const uint8_t *blob, size_t max_size, uint8_t out_a
         if (w == 0 && i > 4u) break;
         if ((w & 0xfff0000000000000ull) == 0xe240000000000000ull && sbits(w, 20, 24) == -8 && saw) break;
         saw = true;
+        bool never = false;
+        (void)insn_guarded(w, &never);
+        if (never) continue;
 
         int d = (int)bits(w, 0, 8);
         int ra = (int)bits(w, 8, 8);
@@ -4449,27 +4517,40 @@ bool maxwell_infer_attr_kind(const uint8_t *blob, size_t max_size, uint8_t out_a
             int n = 1 + (int)bits(w, 47, 2);
             uint32_t addr = (uint32_t)bits(w, 20, 10);
             if (ra == RZ) {
-                for (int k = 0; k < n && d + k < 255; k++) {
+                for (int k = 0; k < n && d + k < RZ; k++) {
                     uint32_t ca = addr + 4u * (uint32_t)k;
                     if (ca >= 0x80u && ca < 0x280u) reg_attr[d + k] = (int8_t)((ca - 0x80u) >> 4);
                     else reg_attr[d + k] = -1;
                 }
+            } else {
+                if (ra < RZ && reg_attr[ra] >= 0) {
+                    uint32_t bit = 1u << (uint32_t)reg_attr[ra];
+                    int_used |= bit;
+                    if (!(float_used & bit)) locked_int |= bit;
+                }
+                for (int k = 0; k < n && d + k < RZ; k++) reg_attr[d + k] = -1;
             }
             continue;
         }
         /* MOV reg -> propagate attribute taint */
         if (opm64(w, 0x5c98000000000000ull, 0xfff8000000000000ull)) {
-            if (d < 255) reg_attr[d] = (rb < 255) ? reg_attr[rb] : -1;
+            if (d < RZ) reg_attr[d] = (rb < RZ) ? reg_attr[rb] : -1;
             continue;
         }
         int srcs[3], nsrcs = 0;
         int ckind = mw_classify_attr_consumer(w, srcs, &nsrcs);
         for (int s = 0; s < nsrcs; s++) {
             int r = srcs[s];
-            if (r >= 0 && r < 255 && reg_attr[r] >= 0) {
+            if (r >= 0 && r < RZ && reg_attr[r] >= 0) {
                 uint32_t bit = 1u << (uint32_t)reg_attr[r];
-                if (ckind == 1) int_used |= bit;
-                else if (ckind == 2) float_used |= bit;
+                if (ckind == 3) {
+                    int_used |= bit;
+                    if (!(float_used & bit)) locked_int |= bit;
+                } else if (ckind == 1) {
+                    int_used |= bit;
+                } else if (ckind == 2) {
+                    float_used |= bit;
+                }
             }
         }
         /* Do not clobber live attribute taint on non-GPR-writing instructions (NOP, DEPBAR, BRA, *SETP, ST*). */
@@ -4477,11 +4558,10 @@ bool maxwell_infer_attr_kind(const uint8_t *blob, size_t max_size, uint8_t out_a
                       opm64(w, 0x5090000000000000ull, 0xfff8000000000000ull) || /* PSETP */
                       opm64(w, 0xeed8000000000000ull, 0xfff8000000000000ull) || /* STG */
                       opm64(w, 0xef50000000000000ull, 0xfff0000000000000ull);   /* STL / STS */
-        if (d < 255 && !no_dst)
-            reg_attr[d] = -1;
+        if (!no_dst) mw_clear_dst_taint(w, d, reg_attr);
     }
 
-    uint32_t pure_int = int_used & ~float_used;
+    uint32_t pure_int = (int_used & ~float_used) | locked_int;
     if (!pure_int) return false;
     for (int a = 0; a < 32; a++)
         if (pure_int & (1u << a)) out_attr_kind[a] = 2u; /* UINT (R8G8B8A8_UINT bone indices) */

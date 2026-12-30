@@ -1999,6 +1999,7 @@ static void build_done_wake(void) {
 static __thread bool g_helper_build;  // (a helper thread: build_helper_start)
 static _Atomic int g_helpers_active;  // (jobs_all_idle counts them: a helper still building keeps a reset waiting)
 static _Atomic int g_helpers_pipe;    // (of them, those in a pipeline's build: jobs_drain waits only so long for these)
+bool vk_exec_pipe_helpers_busy(void) { return atomic_load_explicit(&g_helpers_pipe, memory_order_acquire) > 0; }
 static void build_pipeline(void *arg);
 #ifdef __ANDROID__
 // The helper a draw waits for goes on the fast cores (cpu_capacity at least half of the best one's), one of them idle
@@ -2347,11 +2348,14 @@ static _Atomic uint64_t stat_meta_hits, stat_meta_misses;
 #ifdef __ANDROID__
 static VkWarmInlineBudget warm_budget = {.frame = ~0ull};
 static VkWarmPipeBurstBudget warm_pipe_burst = {.frame = ~0ull};
+static VkWarmShaderBurstBudget warm_shader_burst = {.frame = ~0ull};
 static uint64_t warm_budget_fps_frame = ~0ull;
 static bool warm_budget_env_checked, warm_budget_env_override;
 static uint64_t warm_budget_env_ns;
 static bool warm_pipe_burst_inited;
-static uint64_t g_cold_la_frame = ~0ull;
+static bool warm_shader_burst_inited;
+static uint64_t g_cold_prog_la_frame = ~0ull;
+static uint64_t g_cold_pipe_la_frame = ~0ull;
 static _Atomic uint64_t stat_warm_prog_hits, stat_warm_pipe_hits, stat_warm_pipe_misses;
 static inline void warm_inline_budget_refresh(uint64_t frame) {
     if (!warm_budget_env_checked) {
@@ -2366,9 +2370,17 @@ static inline void warm_inline_budget_refresh(uint64_t frame) {
                              !(warm_budget_env_override && warm_budget_env_ns == 0 && (!be || !*be));
         vk_warm_pipe_burst_init(&warm_pipe_burst, vk_warm_pipe_burst_ns(be, burst_allowed));
     }
+    if (!warm_shader_burst_inited) {
+        warm_shader_burst_inited = true;
+        const char *se = getenv("LARECOMP_INLINE_WARM_SHADER_BURST_US");
+        bool sburst_allowed = g_vk.pipe_cache_ctrl &&
+                              !(warm_budget_env_override && warm_budget_env_ns == 0 && (!se || !*se));
+        vk_warm_shader_burst_init(&warm_shader_burst, vk_warm_shader_burst_ns(se, sburst_allowed));
+    }
     if (!g_vk.pipe_cache_ctrl) {
         warm_budget.limit_ns = 0;
         warm_pipe_burst.hit_limit_ns = 0;
+        warm_shader_burst.hit_limit_ns = 0;
         return;
     }
     if (warm_budget_env_override) {
@@ -2533,7 +2545,7 @@ static void render_dispatch_program(void (*fn)(void *), void *arg, bool urgent, 
 static uint64_t stat_build_wait_ns;
 static _Atomic uint64_t boot_build_wait_ns, stat_build_wait_max_ns, stat_build_waits, stat_stolen_jobs;
 #ifdef __ANDROID__
-static _Atomic uint64_t stat_aot_inline_warm_hits, stat_aot_no_vanish_rescues, stat_aot_async_skips;
+static _Atomic uint64_t stat_aot_inline_warm_hits, stat_aot_no_vanish_rescues, stat_aot_zero_skip_rescues, stat_aot_async_skips;
 static VkNoVanishBudget g_no_vanish_budget = {.frame = ~0ull, .spent_ns = 0, .limit_ns = 0};
 static bool g_no_vanish_inited;
 static uint64_t no_vanish_remaining_ns(uint64_t frame) {
@@ -2542,6 +2554,15 @@ static uint64_t no_vanish_remaining_ns(uint64_t frame) {
         g_no_vanish_inited = true;
     }
     return vk_no_vanish_remaining_ns(&g_no_vanish_budget, frame);
+}
+static VkZeroSkipBudget g_zero_skip_budget = {.frame = ~0ull, .spent_ns = 0, .limit_ns = 0};
+static bool g_zero_skip_inited;
+static uint64_t zero_skip_remaining_ns(uint64_t frame) {
+    if (!g_zero_skip_inited) {
+        g_zero_skip_budget.limit_ns = vk_zero_skip_budget_ns(getenv("LARECOMP_ZERO_SKIP_MS"));
+        g_zero_skip_inited = true;
+    }
+    return vk_zero_skip_remaining_ns(&g_zero_skip_budget, frame);
 }
 #endif
 
@@ -2593,10 +2614,12 @@ void vk_shader_build_report(const char *where) {
     }
     uint64_t aot_wh = atomic_exchange_explicit(&stat_aot_inline_warm_hits, 0, memory_order_relaxed);
     uint64_t aot_nv = atomic_exchange_explicit(&stat_aot_no_vanish_rescues, 0, memory_order_relaxed);
+    uint64_t aot_zs = atomic_exchange_explicit(&stat_aot_zero_skip_rescues, 0, memory_order_relaxed);
     uint64_t aot_sk = atomic_exchange_explicit(&stat_aot_async_skips, 0, memory_order_relaxed);
-    if (aot_wh || aot_nv || aot_sk)
-        LOG("[aot-verify] (%s): inline_warm_hits=%llu no_vanish_rescues=%llu async_skips=%llu\n",
-            where ? where : "?", (unsigned long long)aot_wh, (unsigned long long)aot_nv, (unsigned long long)aot_sk);
+    if (aot_wh || aot_nv || aot_zs || aot_sk)
+        LOG("[aot-verify] (%s): inline_warm_hits=%llu no_vanish_rescues=%llu zero_skip_rescues=%llu async_skips=%llu\n",
+            where ? where : "?", (unsigned long long)aot_wh, (unsigned long long)aot_nv,
+            (unsigned long long)aot_zs, (unsigned long long)aot_sk);
 #endif
 }
 
@@ -5244,6 +5267,7 @@ typedef struct Prog {
 #ifdef __ANDROID__
     uint64_t vs_spv_hash, fs_spv_hash;
     uint32_t vs_nwords, fs_nwords;
+    uint32_t zs_waited_ms;
 #endif
 } Prog;
 
@@ -5972,12 +5996,12 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
         p->meta_key_ok[0] = prog_compute_vs_meta_key(p, vs_tf, fs_tf, &p->meta_h1[0], &p->meta_h2[0]);
         if (p->meta_key_ok[0] && prog_meta_exists(p->meta_h1[0], p->meta_h2[0])) {
 #ifdef __ANDROID__
-            // Try inline SPIR-V meta load only when both .smeta headers and both .spv binaries exist on disk
-            // (bounded for regular draws, direct on urgent keep draws); cold .spv misses dispatch async.
+            // Try inline SPIR-V meta load only when both .smeta headers and both .spv binaries exist in shader_cache.pack
+            // (dedicated 50 ms / 96-hit warm_shader_burst separate from pipe burst and cold translate budgets).
             if (g_vk.pipe_cache_ctrl && g_vk.pcache && !sync_shaders() && !g_inline_steal) {
                 uint64_t frame = renderer_present_count();
                 if (!urgent) warm_inline_budget_refresh(frame);
-                if (urgent || vk_warm_budget_allow(&warm_budget, frame)) {
+                if (urgent || vk_warm_shader_burst_allow(&warm_shader_burst, frame)) {
                     WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, p->code[1]);
                     uint64_t bench_t0 = bench_clock();
                     uint64_t t0 = plat_now_ns();
@@ -5986,8 +6010,9 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
                     bool hit = prog_inline_warm_ready(p, fs_tf, &vs_out_mask, &fs_h1, &fs_h2) &&
                                prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2);
                     uint64_t dt = plat_now_ns() - t0;
-                    if (!urgent) vk_warm_budget_account(&warm_budget, frame, dt);
+                    if (!urgent) vk_warm_shader_burst_account_ex(&warm_shader_burst, frame, dt, hit);
                     account_build_wait(dt);
+                    vk_async_note_block_wait_ns(dt);
                     if (hit && bench_t0) {
                         bench_elapsed(BP_BUILD_NS, bench_t0);
                         bench_record(BP_BUILDS, 1);
@@ -6333,6 +6358,7 @@ typedef struct {
 #ifdef __ANDROID__
     bool prewarmed;
     bool from_lookahead;
+    uint32_t zs_waited_ms;
 #endif
 } Pipe;
 // A pipeline that failed for lack of memory (build_pipeline): pipe_evict frees the unused ones at once, whatever
@@ -6961,7 +6987,80 @@ static void build_pipeline_urgent(Pipe *pp) {
 #endif
 }
 
-static void schedule_pipeline_build(Pipe *pp, bool keep) {
+#ifdef __ANDROID__
+static void zero_skip_promote_pipe(Pipe *pp) {
+    if (!pp) return;
+    if (bump_queue(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, pp)) return;
+    Job *j = mw_job_steal(&wjobs_lock, &wjobs_head, &wjobs_tail, pp);
+    if (j) {
+        pthread_mutex_lock(&jobs_lock);
+        j->next = jobs_head;
+        jobs_head = j;
+        if (!jobs_tail) jobs_tail = j;
+        pthread_cond_signal(&jobs_cond);
+        pthread_mutex_unlock(&jobs_lock);
+    }
+}
+static void zero_skip_promote_prog(Prog *p) {
+    if (!p) return;
+    atomic_store_explicit(&p->urgent, 1, memory_order_release);
+    if (!bump_queue(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, p))
+        bump_queue(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, p);
+}
+static bool zero_skip_wait_build(_Atomic int *state, _Atomic int *urgent_flag, uint32_t *io_waited_ms,
+                                 uint64_t wd_arg, uint64_t frame, bool allow_lookahead, bool is_pipe) {
+    if (atomic_load_explicit(state, memory_order_acquire) != 0) return false;
+    if (g_inline_steal || sync_shaders() || atomic_load_explicit(&jobs_abort, memory_order_acquire)) return false;
+    if (wd_arg && stuck_shader(wd_arg)) return false;
+    /* Cap cumulative Zero-Skip wait per object to 600 ms so a slow/hung driver compile degrades cleanly to async skip
+     * instead of pinning gameplay to ~3.3 FPS forever. */
+    if (io_waited_ms && *io_waited_ms >= 600u) return false;
+    uint64_t rem = zero_skip_remaining_ns(frame);
+    if (!rem) return false;
+    if (urgent_flag) atomic_store_explicit(urgent_flag, 1, memory_order_release);
+    /* Pre-enqueue sibling draws across all 4 vk-shaderc workers BEFORE blocking on condvar so multi-part
+     * actors (e.g. Link dissolve) compile concurrently at t=0 within the 300 ms budget. */
+    uint64_t *la_frame = is_pipe ? &g_cold_pipe_la_frame : &g_cold_prog_la_frame;
+    if (allow_lookahead && keep_lookahead_on() && *la_frame != frame) {
+        *la_frame = frame;
+        (void)keep_lookahead_dispatch();
+    }
+    WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, wd_arg);
+    uint64_t t0 = plat_now_ns();
+    pthread_mutex_lock(&build_done_lock);
+    while (!atomic_load_explicit(state, memory_order_acquire) &&
+           !atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
+        uint64_t el = plat_now_ns() - t0;
+        if (el >= rem) break;
+        /* Cap each CLOCK_REALTIME timedwait slice to 50 ms so backward NTP adjustments cannot oversleep. */
+        uint64_t slice = rem - el;
+        if (slice > 50000000ull) slice = 50000000ull;
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        uint64_t nsec = (uint64_t)until.tv_nsec + slice;
+        until.tv_sec += (time_t)(nsec / 1000000000ull);
+        until.tv_nsec = (long)(nsec % 1000000000ull);
+        int rc = pthread_cond_timedwait(&build_done_cond, &build_done_lock, &until);
+        if (rc != 0 && rc != EINTR && rc != ETIMEDOUT) break;
+    }
+    pthread_mutex_unlock(&build_done_lock);
+    uint64_t dt = plat_now_ns() - t0;
+    bool rescued = atomic_load_explicit(state, memory_order_acquire) == 1;
+    if (!rescued && io_waited_ms) {
+        uint32_t add_ms = (uint32_t)((dt + 999999ull) / 1000000ull);
+        *io_waited_ms = (*io_waited_ms > UINT32_MAX - add_ms) ? UINT32_MAX : (*io_waited_ms + add_ms);
+    }
+    vk_zero_skip_account(&g_zero_skip_budget, frame, dt);
+    account_build_wait(dt);
+    vk_async_note_block_wait_ns(dt);
+    vk_wd_leave(wm);
+    if (rescued)
+        atomic_fetch_add_explicit(&stat_aot_zero_skip_rescues, 1, memory_order_relaxed);
+    return rescued;
+}
+#endif
+
+static void schedule_pipeline_build_ex(Pipe *pp, bool keep, bool zero_skip) {
     pp->waited = keep;
     StuckShader *s = stuck_shader(pp->k.prog->code[1]);
     if (s) {  // (a build of its ran past the ceiling: never waited for again, two at a time, off the workers)
@@ -7040,10 +7139,19 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
             atomic_fetch_add_explicit(&stat_warm_pipe_misses, 1, memory_order_relaxed);
         }
     }
+    /* Layer 2 Zero-Skip (when AOT is Ready): synchronously wait up to 300 ms cumulative/frame for
+     * residual cold 3D actor/G-buffer/shadow-caster misses, dispatching sibling draws in parallel BEFORE wait. */
+    if (zero_skip && !g_inline_steal && !atomic_load_explicit(&jobs_abort, memory_order_acquire) &&
+        zero_skip_remaining_ns(nv_frame) > 0) {
+        run_job_ex(build_pipeline, pp, true);
+        (void)zero_skip_wait_build(&pp->state, NULL, &pp->zs_waited_ms,
+                                   pp->k.prog ? pp->k.prog->code[1] : 0, nv_frame, true, true);
+        return;
+    }
     /* On a genuine cold miss burst, pre-enqueue sibling sub-meshes in the current pass across all 4 workers
      * once per frame so multi-part actors (e.g. Link dissolve) compile in parallel instead of serially. */
-    if (probed_miss && !g_inline_steal && keep_lookahead_on() && g_cold_la_frame != nv_frame) {
-        g_cold_la_frame = nv_frame;
+    if (probed_miss && !g_inline_steal && keep_lookahead_on() && g_cold_pipe_la_frame != nv_frame) {
+        g_cold_pipe_la_frame = nv_frame;
         (void)keep_lookahead_dispatch();
     }
     /* Bounded cumulative per-frame No-Vanish guard for residual (<1%) unpredicted PSO misses:
@@ -7077,8 +7185,14 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
             atomic_fetch_add_explicit(&stat_aot_no_vanish_rescues, 1, memory_order_relaxed);
         return;
     }
+#else
+    (void)zero_skip;
 #endif
     run_job_ex(build_pipeline, pp, false);
+}
+
+static void schedule_pipeline_build(Pipe *pp, bool keep) {
+    schedule_pipeline_build_ex(pp, keep, false);
 }
 
 #ifdef __ANDROID__
@@ -7112,6 +7226,7 @@ static void init_pipe_manifest_from_exec(void) {
     PipeManifestEnv env;
     fill_pipe_manifest_env(&env);
     vk_pipe_manifest_init(&env);
+    vk_precompile_refresh_ready(NULL);
 }
 
 // [translator-id begin]
@@ -11141,14 +11256,21 @@ void vk_exec_reset(void) {
     g_present_scaled = -1;  // (back at the start screen: the Scaling filter's row was left greyed out by the last game image, #788)
 #ifdef __ANDROID__
     vk_precompile_stop_and_drain();
+    vk_precompile_clear_ready();
     prewarm_reset();
     cw_reset();
     vk_warm_budget_reset(&warm_budget);
     vk_warm_pipe_burst_reset(&warm_pipe_burst);
+    vk_warm_shader_burst_reset(&warm_shader_burst);
     vk_no_vanish_reset(&g_no_vanish_budget);
+    vk_zero_skip_reset(&g_zero_skip_budget);
     warm_budget_fps_frame = ~0ull;
     warm_pipe_burst_inited = false;
-    g_cold_la_frame = ~0ull;
+    warm_shader_burst_inited = false;
+    g_no_vanish_inited = false;
+    g_zero_skip_inited = false;
+    g_cold_prog_la_frame = ~0ull;
+    g_cold_pipe_la_frame = ~0ull;
     mali_dclear_reset(&g_mali_dclears);
     mali_dclear_publish_count();
     mali_active_pass_reset(&g_mali_active_pass);
@@ -13263,17 +13385,46 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     Prog *pr = get_program(st.program, &vkey, &fkey, keep && urgent_shaders_on());
     if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+#ifdef __ANDROID__
+    bool has_int_attr = false;
+    for (int i = 0; i < st.nattrib; i++) if (vkey.attr_kind[i]) { has_int_attr = true; break; }
+    bool zs_depth_tested = st.rt.depth != NULL && st.ds[0];
+    bool zs_depth_write = zs_depth_tested && st.ds[1];
+    /* Cover 3D G-buffer MRT, depth-writing shadow-casters & actors, skinned actors, and depth-tested 3D forward draws. */
+    bool zero_skip_draw = vk_precompile_is_ready() && !keep && !g_inline_steal && !sync_shaders() &&
+                          (st.rt.ncolor >= 3 ||
+                           (st.rt.depth != NULL && (has_int_attr || zs_depth_write || (st.rt.ncolor >= 1 && zs_depth_tested))));
+    if (zero_skip_draw && pr && atomic_load_explicit(&pr->state, memory_order_acquire) == 0) {
+        zero_skip_promote_prog(pr);
+        (void)zero_skip_wait_build(&pr->state, &pr->urgent, &pr->zs_waited_ms, pr->code[1],
+                                   renderer_present_count(), in_pass && !st.rt_dirty, false);
+    }
+#endif
     if (lr_done && fkey.local_read_slot[0] && (!pr || atomic_load(&pr->state) != 1)) {
         memset(fkey.local_read_slot, 0, sizeof fkey.local_read_slot);
         memset(fkey.local_read_att, 0, sizeof fkey.local_read_att);
         pr = get_program(st.program, &vkey, &fkey, keep && urgent_shaders_on());
         if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+#ifdef __ANDROID__
+        if (zero_skip_draw && pr && atomic_load_explicit(&pr->state, memory_order_acquire) == 0) {
+            zero_skip_promote_prog(pr);
+            (void)zero_skip_wait_build(&pr->state, &pr->urgent, &pr->zs_waited_ms, pr->code[1],
+                                       renderer_present_count(), in_pass && !st.rt_dirty, false);
+        }
+#endif
     }
     if (masks_done && (vkey.soft_linear || fkey.soft_linear) && (!pr || atomic_load(&pr->state) == 2)) {
         vkey = vbase;
         fkey = fbase;
         pr = get_program(st.program, &vkey, &fkey, keep && urgent_shaders_on());
         if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+#ifdef __ANDROID__
+        if (zero_skip_draw && pr && atomic_load_explicit(&pr->state, memory_order_acquire) == 0) {
+            zero_skip_promote_prog(pr);
+            (void)zero_skip_wait_build(&pr->state, &pr->urgent, &pr->zs_waited_ms, pr->code[1],
+                                       renderer_present_count(), in_pass && !st.rt_dirty, false);
+        }
+#endif
     }
     if (pr && !atomic_load(&pr->state)) stat_skipped_building++;
     if (!pr || atomic_load(&pr->state) != 1) {
@@ -14032,11 +14183,23 @@ static void draw_(CmdRec *r, bool indexed) {
             entry->object = pp;
 #ifdef __ANDROID__
             if (prewarm_enabled() && !pr->fetch_n) prewarm_record(&k);
+            bool zs_pipe = zero_skip_draw ||
+                           (vk_precompile_is_ready() && !keep && !g_inline_steal && !sync_shaders() &&
+                            st.rt.depth != NULL && pr && pr->fi && (pr->fi->uses_discard || pr->fi->writes_depth));
+            schedule_pipeline_build_ex(pp, keep, zs_pipe);
+#else
+            schedule_pipeline_build_ex(pp, keep, false);
 #endif
-            schedule_pipeline_build(pp, keep);
         } else if (pp->evicted) {  // (destroyed by pipe_evict: built again)
             pp->evicted = false;
-            schedule_pipeline_build(pp, keep);
+#ifdef __ANDROID__
+            bool zs_pipe = zero_skip_draw ||
+                           (vk_precompile_is_ready() && !keep && !g_inline_steal && !sync_shaders() &&
+                            st.rt.depth != NULL && pr && pr->fi && (pr->fi->uses_discard || pr->fi->writes_depth));
+            schedule_pipeline_build_ex(pp, keep, zs_pipe);
+#else
+            schedule_pipeline_build_ex(pp, keep, false);
+#endif
             if (!pp->evicted) bench_add(BP_REBUILDS, 1);  // (not one held back again)
         } else if (pp->retry_s && g_exec_s >= pp->retry_s && atomic_load(&pp->state) == 2) {  // (out of memory before)
             static int nlog;
@@ -14044,7 +14207,14 @@ static void draw_(CmdRec *r, bool indexed) {
                                  (unsigned long long)pp->k.prog->code[0], (unsigned long long)pp->k.prog->code[1]);
             pp->retry_s = 0;
             atomic_store(&pp->state, 0);
-            schedule_pipeline_build(pp, keep);
+#ifdef __ANDROID__
+            bool zs_pipe = zero_skip_draw ||
+                           (vk_precompile_is_ready() && !keep && !g_inline_steal && !sync_shaders() &&
+                            st.rt.depth != NULL && pr && pr->fi && (pr->fi->uses_discard || pr->fi->writes_depth));
+            schedule_pipeline_build_ex(pp, keep, zs_pipe);
+#else
+            schedule_pipeline_build_ex(pp, keep, false);
+#endif
         }
         // Verification rebuilds the original key to detect missing invalidations during later device tests.
         if (hit && memcmp(&k, &last_pipeline->k, sizeof k)) {
@@ -14065,6 +14235,15 @@ static void draw_(CmdRec *r, bool indexed) {
             (unsigned long long)(pp->k.prog ? pp->k.prog->code[1] : 0), la_dt / 1e6);
     } else if (keep) {
         wait_built_job(&pp->state, NULL, pp, pp->k.prog ? pp->k.prog->code[1] : 0);
+    } else if (atomic_load_explicit(&pp->state, memory_order_acquire) == 0 &&
+               (zero_skip_draw ||
+                (vk_precompile_is_ready() && !g_inline_steal && !sync_shaders() &&
+                 st.rt.depth != NULL && pr && pr->fi && (pr->fi->uses_discard || pr->fi->writes_depth)))) {
+        /* Covers sibling sub-mesh pipelines pre-enqueued by keep_lookahead_dispatch() or vk-warm earlier! */
+        zero_skip_promote_pipe(pp);
+        (void)zero_skip_wait_build(&pp->state, NULL, &pp->zs_waited_ms,
+                                   pp->k.prog ? pp->k.prog->code[1] : 0,
+                                   renderer_present_count(), true, true);
     }
 #else
     if (keep) wait_built_job(&pp->state, NULL, pp, pp->k.prog ? pp->k.prog->code[1] : 0);

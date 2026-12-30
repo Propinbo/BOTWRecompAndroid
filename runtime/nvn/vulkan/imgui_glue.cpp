@@ -105,7 +105,7 @@ extern "C" bool vk_imgui_backend_init(void) {
     ii.MinImageCount = 2;
     ii.ImageCount = (g_vk.sc_count > 3 ? g_vk.sc_count : 3) + 1;  // vertex buffers rotate per image: cover frames in flight
     ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-    ii.PipelineCache = g_vk.pcache;
+    ii.PipelineCache = VK_NULL_HANDLE;  // (ImGui builds 1 trivial pipeline; avoid aliasing g_vk.pcache across re-bake resets)
     ii.UseDynamicRendering = g_vk.dyn_render;
     ii.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
     ii.PipelineRenderingCreateInfo.colorAttachmentCount = 1;

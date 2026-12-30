@@ -75,11 +75,13 @@ static inline uint64_t rd_le64(const uint8_t *p) {
     return v;
 }
 
+#ifdef __ANDROID__
 static uint64_t pc_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
+#endif
 
 static void pc_hash128(const void *data, size_t len, uint32_t tag1, uint32_t tag2,
                        uint64_t *out_h1, uint64_t *out_h2) {
@@ -941,9 +943,9 @@ static uint64_t compute_romfs_fingerprint(const char *root, const VkPrecompileEn
         h1 = (h1 ^ t1) * 0x9E3779B97F4A7C15ull;
         h2 ^= t2;
     }
-    uint32_t cfg[7] = {
+    uint32_t cfg[8] = {
         MW_META_VERSION, env->vs_tf, env->fs_tf, (uint32_t)env->trsw_perf,
-        env->reserved_flags, effects_on ? 1u : 0u, (uint32_t)env->game_version
+        env->reserved_flags, effects_on ? 1u : 0u, (uint32_t)env->game_version, PSO_SYNTH_VERSION
     };
     uint64_t c1, c2;
     pc_hash128(cfg, sizeof cfg, 0x3333u, 0, &c1, &c2);
@@ -974,6 +976,8 @@ static struct {
     bool need_shaders;
     bool need_synth;
     bool need_pipes;
+    bool reset_pcache_for_rebake;
+    bool skipped_rebake_reset;
     bool shaders_current;  /* (or made current by this run: the state may say so) */
     uint8_t reason;
     char driver_label[96];
@@ -981,6 +985,7 @@ static struct {
     _Atomic int low_space;
     _Atomic int stale;  /* the shader settings aren't env's any more */
     _Atomic int save_failed;
+    _Atomic int aot_ready;
     _Atomic uint64_t start_ns;
 
     _Atomic int stage;
@@ -1191,7 +1196,7 @@ static bool pc_process_pair_variant(void *sc_comp, void *sc_opts, ShaderPack *pk
                              g_pc.env.meta_build_id, &fh1, &fh2) &&
                 shader_pack_peek_smeta(pk, fh1, fh2, STAGE_FRAGMENT, NULL, &cached_fs_spv) &&
                 vk_spirv_has_cached(cached_fs_spv)) {
-                if (record_meta && g_pc.need_synth && fs_int_mask == 0) {
+                if (record_meta && g_pc.need_synth) {
                     size_t vsz = 0, fsz = 0;
                     uint8_t *vmb = shader_pack_load(pk, SHADER_PACK_KIND_SMETA_V6, pair_h1, pair_h2, &vsz, NULL, NULL);
                     uint8_t *fmb = shader_pack_load(pk, SHADER_PACK_KIND_SMETA_V6, fh1, fh2, &fsz, NULL, NULL);
@@ -1322,7 +1327,7 @@ static bool pc_process_pair_variant(void *sc_comp, void *sc_opts, ShaderPack *pk
                 pc_store_smeta_pack(pk, fh1, fh2, STAGE_FRAGMENT, nds && fi_nds ? fi_nds : fi, nds ? nds_spv_h : fs_spv_h,
                                     false, fs_gather);
         }
-        if (record_meta && g_pc.need_synth && fs_int_mask == 0) {
+        if (record_meta && g_pc.need_synth) {
             PsoShaderMeta sm = {0};
             sm.vs_spv_hash = vs_spv_h;
             sm.fs_spv_hash = fs_spv_h;
@@ -1422,6 +1427,19 @@ static void *shader_worker_fn(void *arg_p) {
                 bool skin_cached = false;
                 pc_process_pair_variant(sc_comp, sc_opts, pk, vb, vcmax, vcb, fb, fcmax, fcb,
                                         &vskin, &fcur, pr->role, fs_int_mask, true, true, &skin_cached);
+                /* BOTW 8-bone uber-shaders infer both a6 (0x40) and a7 (0x80 -> 0xc0), while 4-bone meshes
+                 * (including Link dissolve armor/weapons) bind only a6 as UINT (0x40) and a7 as UNORM float weights.
+                 * Emit the a6-only (0x40) variant too when inf_ak has a6 plus additional attributes. */
+                int n_inf = 0;
+                for (int ai = 0; ai < 32; ai++) if (inf_ak[ai]) n_inf++;
+                if (inf_ak[6] && n_inf > 1 && !pc_stale() &&
+                    !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
+                    ShaderKey vskin4 = vbase;
+                    vskin4.attr_kind[6] = inf_ak[6];
+                    bool skin4_cached = false;
+                    pc_process_pair_variant(sc_comp, sc_opts, pk, vb, vcmax, vcb, fb, fcmax, fcb,
+                                            &vskin4, &fcur, pr->role, fs_int_mask, true, true, &skin4_cached);
+                }
             }
         } else {
             atomic_fetch_add_explicit(&ctx->failed, 1u, memory_order_relaxed);
@@ -1489,6 +1507,7 @@ typedef struct {
     _Atomic uint32_t compiled_since_save;
     _Atomic uint64_t last_save_ns;
     _Atomic uint32_t total_ok;
+    _Atomic uint32_t total_merged;
     _Atomic uint32_t total_fail;
     _Atomic int budget_hit;
     pthread_mutex_t merge_lock;
@@ -1524,8 +1543,10 @@ static bool pc_merge_and_maybe_checkpoint(PipeWorkerCtx *ctx, VkPipelineCache *w
 
     if (!merged) {
         PC_LOG("[precompile] vkMergePipelineCaches failed\n");
-    } else if (pm && pending_ok && pending_n > 0) {
-        pipe_manifest_mark_compiled(pm, pending_ok, pending_n);
+    } else {
+        atomic_fetch_add_explicit(&ctx->total_merged, local_built, memory_order_relaxed);
+        if (pm && pending_ok && pending_n > 0)
+            pipe_manifest_mark_compiled(pm, pending_ok, pending_n);
     }
 
     size_t cur_bytes = vk_pipeline_cache_current_bytes();
@@ -1652,7 +1673,10 @@ static void *pipe_worker_fn(void *arg_p) {
             for (uint32_t j = 0; j < n; j++) {
                 if (ok_mask[j >> 5] & (1u << (j & 31u))) ok_idx[ok_cnt++] = ctx->indices[start + j];
             }
-            if (ok_cnt > 0) pipe_manifest_mark_compiled(pm, ok_idx, ok_cnt);
+            if (ok_cnt > 0) {
+                pipe_manifest_mark_compiled(pm, ok_idx, ok_cnt);
+                atomic_fetch_add_explicit(&ctx->total_merged, ok_cnt, memory_order_relaxed);
+            }
         }
 
         atomic_fetch_add_explicit(&ctx->total_ok, built, memory_order_relaxed);
@@ -1688,14 +1712,14 @@ static uint32_t pc_emit_wave_slice(PipeManifest *pm, const PsoShaderMeta *metas,
                                    uint8_t want_role, int prio_filter, uint32_t j_start, uint32_t j_end,
                                    uint32_t role_cap, uint32_t *io_added, uint32_t remain) {
     uint32_t wave_added = 0;
-    PipeManifestRec batch[16];
+    PipeManifestRec batch[PSO_SYNTH_MAX_PER_PAIR];
     for (uint32_t i = 0; i < nmeta && *io_added < remain && wave_added < role_cap; i++) {
         if ((i & 63u) == 0u && atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) break;
         if (metas[i].archive_role != want_role) continue;
         bool is_prio = metas[i].fs_uses_discard || metas[i].vs_has_int_attr || metas[i].fs_out_mask == 0u;
         if (prio_filter > 0 && !is_prio) continue;
         if (prio_filter < 0 && is_prio) continue;
-        uint32_t em = pso_synth_emit_for_pair(&metas[i], prof, hints, batch, 16u);
+        uint32_t em = pso_synth_emit_for_pair(&metas[i], prof, hints, batch, PSO_SYNTH_MAX_PER_PAIR);
         uint32_t hi = (j_end < em) ? j_end : em;
         for (uint32_t j = j_start; j < hi && *io_added < remain && wave_added < role_cap; j++) {
             if (pipe_manifest_record_ex(pm, batch[j].vs_spv_hash, batch[j].fs_spv_hash,
@@ -1743,16 +1767,16 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
     uint32_t role_in[8] = {0}, wA[8] = {0}, wB[8] = {0}, wC[8] = {0};
     for (uint32_t i = 0; i < nmeta; i++) if (metas[i].archive_role < 8u) role_in[metas[i].archive_role]++;
 
-    /* Scale per-wave caps cleanly for low/mid/high RAM so every role and Pass-1 (incl. UKING_MAT RG8 G-Buffer)
-     * gets guaranteed coverage before hitting the 18,000 count cap or 90% byte soft-cap. */
-    uint32_t mat_wa_prio = (remain >= 12000u) ? 4500u : (remain >= 6000u ? 2000u : (remain / 4u));
-    uint32_t mat_wa_rest = (remain >= 12000u) ? 2800u : (remain >= 6000u ? 1400u : (remain / 6u));
-    uint32_t agl_wa_cap  = (remain >= 12000u) ? 1800u : (remain >= 6000u ? 1000u : (remain / 6u));
-    uint32_t eff_wa_cap  = (remain >= 12000u) ? 1200u : (remain >= 6000u ? 700u  : (remain / 8u));
-    uint32_t agl_wb_cap  = (remain >= 12000u) ? 900u  : (remain >= 6000u ? 450u  : (remain / 10u));
-    uint32_t mat_wb_prio = (remain >= 12000u) ? 2400u : (remain >= 6000u ? 1100u : (remain / 6u));
-    uint32_t mat_wb_rest = (remain >= 12000u) ? 1600u : (remain >= 6000u ? 700u  : (remain / 10u));
-    uint32_t eff_wb_cap  = (remain >= 12000u) ? 600u  : (remain >= 6000u ? 350u  : (remain / 12u));
+    /* Scale per-wave caps cleanly for low/mid/high/24k RAM so every role, Pass-1 (incl. UKING_MAT RG8 G-Buffer &
+     * SA/1-SA forward dissolve), and Wave C (D16 shadow-casters, 8-RT, ROAA, wm=0, TERRAIN clipmaps) fit without starvation. */
+    uint32_t mat_wa_prio = (remain >= 18000u) ? 8500u : (remain >= 12000u ? 5200u : (remain >= 6000u ? 2000u : (remain / 4u)));
+    uint32_t mat_wa_rest = (remain >= 18000u) ? 2000u : (remain >= 12000u ? 2800u : (remain >= 6000u ? 1400u : (remain / 6u)));
+    uint32_t agl_wa_cap  = (remain >= 18000u) ? 1600u : (remain >= 12000u ? 1800u : (remain >= 6000u ? 1000u : (remain / 6u)));
+    uint32_t eff_wa_cap  = (remain >= 18000u) ? 1200u : (remain >= 12000u ? 1200u : (remain >= 6000u ? 700u  : (remain / 8u)));
+    uint32_t agl_wb_cap  = (remain >= 18000u) ? 800u  : (remain >= 12000u ? 900u  : (remain >= 6000u ? 450u  : (remain / 10u)));
+    uint32_t mat_wb_prio = (remain >= 18000u) ? 3000u : (remain >= 12000u ? 2800u : (remain >= 6000u ? 1100u : (remain / 6u)));
+    uint32_t mat_wb_rest = (remain >= 18000u) ? 600u  : (remain >= 12000u ? 1600u : (remain >= 6000u ? 700u  : (remain / 10u)));
+    uint32_t eff_wb_cap  = (remain >= 18000u) ? 400u  : (remain >= 12000u ? 600u  : (remain >= 6000u ? 350u  : (remain / 12u)));
 
     /* ---- Wave A: Core Pass-0 across ALL 7 roles (zero role starvation even on low/mid RAM!) ---- */
     wA[PSO_ROLE_LAYOUT_UI]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_LAYOUT_UI,    0, 0, 1, UINT32_MAX, &added, remain);
@@ -1765,8 +1789,8 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
     wA[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,    1, 0, 1, mat_wa_prio, &added, remain);
     wA[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,   -1, 0, 1, mat_wa_rest, &added, remain);
 
-    /* ---- Wave B: High-Value Pass-1 Variants (RG8 G-Buffer across ALL mat/ter/fol, SA/ONE VFX, UI blends) ---- */
-    wB[PSO_ROLE_LAYOUT_UI]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_LAYOUT_UI,    0, 1, 6, UINT32_MAX, &added, remain);
+    /* ---- Wave B: High-Value Pass-1 Variants (RG8 G-Buffer & SA/1-SA dissolve across mat/ter/fol, VFX, UI) ---- */
+    wB[PSO_ROLE_LAYOUT_UI]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_LAYOUT_UI,    0, 1, 10, UINT32_MAX, &added, remain);
     wB[PSO_ROLE_FOLIAGE]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_FOLIAGE,      0, 1, 2, UINT32_MAX, &added, remain);
     wB[PSO_ROLE_TERRAIN]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_TERRAIN,      0, 1, 2, UINT32_MAX, &added, remain);
     wB[PSO_ROLE_RESIDENT_VFX] += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_RESIDENT_VFX, 0, 1, 2, UINT32_MAX, &added, remain);
@@ -1775,17 +1799,22 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
     wB[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,    1, 1, 2, mat_wb_prio, &added, remain);
     wB[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,   -1, 1, 2, mat_wb_rest, &added, remain);
 
-    /* ---- Wave C: Long-Tail Fill (remaining Pass-0 & secondary variants up to count / 90% byte cap) ---- */
+    /* ---- Wave C: Prioritized Long-Tail Fill (D16 shadow-casters & 8-RT first, then tiny roles + ROAA) ---- */
+    wC[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,    1, 2, 3, UINT32_MAX, &added, remain);
     wC[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,    0, 0, 1, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_TERRAIN]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_TERRAIN,      0, 2, PSO_SYNTH_MAX_PER_PAIR, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_FOLIAGE]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_FOLIAGE,      0, 2, PSO_SYNTH_MAX_PER_PAIR, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_RESIDENT_VFX] += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_RESIDENT_VFX, 0, 2, PSO_SYNTH_MAX_PER_PAIR, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,    1, 3, 4, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,   -1, 2, 4, UINT32_MAX, &added, remain);
     wC[PSO_ROLE_AGL_SYS]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_AGL_SYS,      0, 0, 1, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_AGL_SYS]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_AGL_SYS,      0, 4, 10, UINT32_MAX, &added, remain);
     wC[PSO_ROLE_EFFECT]       += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_EFFECT,       0, 0, 1, UINT32_MAX, &added, remain);
     wC[PSO_ROLE_UNKNOWN]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UNKNOWN,      0, 0, 2, UINT32_MAX, &added, remain);
-    wC[PSO_ROLE_FOLIAGE]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_FOLIAGE,      0, 3, 16, UINT32_MAX, &added, remain);
-    wC[PSO_ROLE_TERRAIN]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_TERRAIN,      0, 3, 16, UINT32_MAX, &added, remain);
-    wC[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,    0, 1, 16, UINT32_MAX, &added, remain);
-    wC[PSO_ROLE_AGL_SYS]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_AGL_SYS,      0, 1, 16, UINT32_MAX, &added, remain);
-    wC[PSO_ROLE_RESIDENT_VFX] += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_RESIDENT_VFX, 0, 1, 16, UINT32_MAX, &added, remain);
-    wC[PSO_ROLE_EFFECT]       += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_EFFECT,       0, 1, 16, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,    1, 4, 10, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_AGL_SYS]      += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_AGL_SYS,      0, 10, PSO_SYNTH_MAX_PER_PAIR, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_UKING_MAT]    += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_UKING_MAT,    0, 1, PSO_SYNTH_MAX_PER_PAIR, UINT32_MAX, &added, remain);
+    wC[PSO_ROLE_EFFECT]       += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_EFFECT,       0, 1, PSO_SYNTH_MAX_PER_PAIR, UINT32_MAX, &added, remain);
 
     free(metas);
     PC_LOG("[precompile] Tier-2 PSO synth: %u pairs -> %u canonical records added (existing=%u budget=%u fp16=%d roaa=%d eds3_dc=%d fres=%u)\n",
@@ -1803,10 +1832,36 @@ static void run_pipeline_stage(void) {
     PipeManifest *pm = vk_pipe_manifest_global();
     if (!pm || !g_vk.pcache || atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) return;
 
+    /* On a full schema/epoch/manual re-bake, reset stale VkPipelineCache in foreground before Stage 2
+     * so dead legacy binaries cannot bloat vk_pipelines.bin and trigger premature soft-cap truncation. */
+    bool did_reset_pcache = false;
+    if (g_pc.reset_pcache_for_rebake && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
+        pthread_mutex_lock(&g_pc.fg_lock);
+        if (!atomic_load_explicit(&g_pc.bg_mode, memory_order_acquire)) {
+            g_pc.fg_merge_workers++;
+            pthread_mutex_unlock(&g_pc.fg_lock);
+            size_t old_bytes = vk_pipeline_cache_current_bytes();
+            did_reset_pcache = vk_pipeline_cache_reset_for_rebake();
+            if (did_reset_pcache) {
+                uint32_t cleared_t2 = pipe_manifest_clear_tier2(pm);
+                pipe_manifest_reset_compiled_epochs(pm);
+                atomic_store_explicit(&g_pc.cache_mb_x10, 0u, memory_order_relaxed);
+                PC_LOG("[precompile] reset stale VkPipelineCache (%.2f MiB -> 0.00 MiB, cleared %u old Tier-2 records) for clean v%u re-bake\n",
+                       old_bytes / 1048576.0, cleared_t2, PSO_SYNTH_VERSION);
+            }
+            pthread_mutex_lock(&g_pc.fg_lock);
+            if (g_pc.fg_merge_workers > 0) g_pc.fg_merge_workers--;
+            if (g_pc.fg_merge_workers == 0) pthread_cond_broadcast(&g_pc.fg_cond);
+        } else {
+            g_pc.skipped_rebake_reset = true;
+        }
+        pthread_mutex_unlock(&g_pc.fg_lock);
+    }
+
     if (g_pc.need_synth) pc_populate_tier2_manifest(pm);
     if (atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) return;
 
-    bool all_recs = g_pc.env.pcache_empty || g_pc.force_run;
+    bool all_recs = g_pc.env.pcache_empty || g_pc.force_run || did_reset_pcache;
     uint32_t need = pipe_manifest_count_uncompiled(pm, all_recs);
     if (need == 0) return;
 
@@ -1869,22 +1924,28 @@ static void run_pipeline_stage(void) {
     }
     for (int i = 0; i < spawned; i++) pthread_join(th[i], NULL);
 
-    /* If soft cache budget cap stopped Stage 2 early, mark ALL Tier-2 synthesized records deferred
-     * (including any unmerged worker tails) so next boot still fast-skips cleanly. */
-    if (atomic_load_explicit(&ctx.budget_hit, memory_order_acquire)) {
-        for (uint32_t i = 0; i < got; ) {
-            uint32_t chunk_idx[128], cn = 0;
-            while (i < got && cn < 128u) {
-                if ((recs[i].flags & PM_FLAG_TIER_MASK) == PM_FLAG_TIER_SYNTH)
-                    chunk_idx[cn++] = indices[i];
-                i++;
-            }
-            if (cn > 0) pipe_manifest_mark_compiled(pm, chunk_idx, cn);
+    /* Honest truncation & failed-record cleanup:
+     * - If soft cache budget cap stopped Stage 2 early at K < N, prune only uncompiled Tier-2 records
+     *   (preserving unattempted Tier-1 records) and match pipes_done to merged_n.
+     * - If Stage 2 ran to completion (!abort_flag && !hit_budget) and fail_n > 0 (e.g. legacy Tier-1
+     *   records whose SPIR-V no longer exists in v2 shader_cache.pack), prune all remaining uncompiled
+     *   records so next boot achieves <1 ms fast-skip, Ready badge, and Layer 2 Zero-Skip! */
+    uint32_t ok_n = atomic_load_explicit(&ctx.total_ok, memory_order_relaxed);
+    uint32_t merged_n = atomic_load_explicit(&ctx.total_merged, memory_order_relaxed);
+    uint32_t fail_n = atomic_load_explicit(&ctx.total_fail, memory_order_relaxed);
+    bool hit_budget = atomic_load_explicit(&ctx.budget_hit, memory_order_acquire) != 0;
+    if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) && (hit_budget || fail_n > 0u)) {
+        uint32_t pruned = hit_budget ? pipe_manifest_prune_uncompiled_tier2(pm)
+                                     : pipe_manifest_prune_uncompiled_all(pm);
+        if (hit_budget) {
+            atomic_store_explicit(&g_pc.pipes_done, merged_n, memory_order_relaxed);
+            atomic_store_explicit(&g_pc.pipes_total, merged_n + fail_n, memory_order_relaxed);
+        }
+        if (pruned > 0u) {
+            PC_LOG("[precompile] pruned %u uncompiled %s records (budget_hit=%d merged=%u built=%u failed=%u)\n",
+                   pruned, hit_budget ? "Tier-2" : "failed", hit_budget ? 1 : 0, merged_n, ok_n, fail_n);
         }
     }
-
-    uint32_t ok_n = atomic_load_explicit(&ctx.total_ok, memory_order_relaxed);
-    uint32_t fail_n = atomic_load_explicit(&ctx.total_fail, memory_order_relaxed);
     size_t wrote = 0;
     bool save_ok = true;
     if (ok_n > 0) {
@@ -2085,6 +2146,7 @@ static void *precompile_coord_fn(void *arg) {
     pc_clear_synth_metas();
 
     if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) && g_pc.shaders_current &&
+        !g_pc.skipped_rebake_reset &&
         !atomic_load_explicit(&g_pc.low_space, memory_order_acquire) &&
         !atomic_load_explicit(&g_pc.stale, memory_order_acquire) &&
         !atomic_load_explicit(&g_pc.save_failed, memory_order_acquire)) {
@@ -2097,6 +2159,11 @@ static void *precompile_coord_fn(void *arg) {
         st.pipelines_done = atomic_load_explicit(&g_pc.pipes_done, memory_order_relaxed);
         mkdir("cache", 0755);
         precompile_state_save(pc_state_path(), &st);
+        PipeManifest *pm_done = vk_pipe_manifest_global();
+        uint32_t pm_tot = pm_done ? pipe_manifest_count(pm_done) : 0u;
+        uint32_t pm_unc = pm_done ? pipe_manifest_count_uncompiled(pm_done, false) : 0u;
+        if (pm_tot >= 1000u && pm_unc == 0u && vk_pipeline_cache_current_bytes() >= 4096u)
+            atomic_store_explicit(&g_pc.aot_ready, 1, memory_order_release);
         PC_LOG("[precompile] COMPLETE in %.2f s: shaders=%u/%u (cached=%u), pipes=%u/%u (failed=%u), cache=%.1f MiB, peak_rss=%u MiB\n",
                (pc_now_ns() - atomic_load_explicit(&g_pc.start_ns, memory_order_relaxed)) / 1e9,
                st.shaders_done, atomic_load_explicit(&g_pc.shaders_total, memory_order_relaxed),
@@ -2172,9 +2239,10 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
 
     bool have_pcache = (g_vk.pcache != VK_NULL_HANDLE);
     bool synth_on = pc_synth_enabled() && have_pcache;
-    bool need_synth = synth_on && (manual || force || total_pipes == 0u ||
+    bool need_synth = synth_on && (manual || force || !have_state || total_pipes == 0u ||
                                    (env.pcache_empty && total_pipes < 1000u));
     bool need_pipes = have_pcache && ((uncompiled_pipes > 0u) || need_synth);
+    bool reset_pcache = have_pcache && !env.pcache_empty && (manual || force || !have_state);
 
     uint8_t reason = PRECOMPILE_REASON_NONE;
     if (manual) reason = PRECOMPILE_REASON_MANUAL;
@@ -2189,6 +2257,8 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
         precompile_state_matches(&saved, romfs_fp, env.driver_epoch, env.pcache_empty, uncompiled_pipes) &&
         pack_populated) {
         double ms = (pc_now_ns() - t0) / 1e6;
+        bool is_ready = (total_pipes >= 1000u && uncompiled_pipes == 0u && !env.pcache_empty);
+        atomic_store_explicit(&g_pc.aot_ready, is_ready ? 1 : 0, memory_order_release);
         PC_LOG("[precompile] fast-skip in %.2f ms (fp=%016llx epoch=%08x spv=%d smeta=%d pipes=%u uncompiled_pipes=0)\n",
                ms, (unsigned long long)romfs_fp, env.driver_epoch, spv_n, smeta_n, total_pipes);
         pc_start_maintenance_locked(&env);
@@ -2200,6 +2270,8 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
             saved.driver_epoch = env.driver_epoch;
             precompile_state_save(pc_state_path(), &saved);
         }
+        bool is_ready = (shaders_up_to_date && total_pipes >= 1000u && uncompiled_pipes == 0u && !env.pcache_empty);
+        atomic_store_explicit(&g_pc.aot_ready, is_ready ? 1 : 0, memory_order_release);
         double ms = (pc_now_ns() - t0) / 1e6;
         PC_LOG("[precompile] fast-skip in %.2f ms (shaders %s, 0 pending pipes)\n", ms, shaders_up_to_date ? "current" : "not prepared");
         pc_start_maintenance_locked(&env);
@@ -2217,7 +2289,10 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
     g_pc.need_shaders = need_shaders;
     g_pc.need_synth = need_synth;
     g_pc.need_pipes = need_pipes;
+    g_pc.reset_pcache_for_rebake = reset_pcache;
+    g_pc.skipped_rebake_reset = false;
     g_pc.shaders_current = need_shaders || shaders_up_to_date;
+    atomic_store_explicit(&g_pc.aot_ready, 0, memory_order_release);
     char drv_lbl[96], prof_lbl[48];
     vk_driver_banner_str(drv_lbl, sizeof drv_lbl);
     pc_format_profile_label(&env, prof_lbl, sizeof prof_lbl);
@@ -2305,6 +2380,8 @@ void vk_precompile_get_status(const char *root, PrecompileStatus *out) {
     bool state_ok = have_state && pack_ok &&
                     precompile_state_matches(&saved, romfs_fp, env.driver_epoch, env.pcache_empty, uncompiled);
 
+    bool active = !atomic_load_explicit(&g_pc.done_flag, memory_order_acquire) &&
+                  atomic_load_explicit(&g_pc.stage, memory_order_acquire) != PRECOMPILE_STAGE_IDLE;
     if (state_ok && (total_pipes > 0u || !pc_synth_enabled())) {
         out->ready = true;
         out->update_needed = false;
@@ -2317,6 +2394,23 @@ void vk_precompile_get_status(const char *root, PrecompileStatus *out) {
             out->reason = env.pcache_empty ? PRECOMPILE_REASON_DRIVER_CHANGED : PRECOMPILE_REASON_PROFILE_CHANGED;
         else out->reason = PRECOMPILE_REASON_FIRST_TIME;
     }
+    atomic_store_explicit(&g_pc.aot_ready,
+                          (!active && out->ready && out->psos_cached >= 1000u && !env.pcache_empty) ? 1 : 0,
+                          memory_order_release);
+}
+
+void vk_precompile_refresh_ready(const char *root) {
+    if (!g_vk.dev || !vk_pipe_manifest_global()) return;
+    PrecompileStatus st;
+    vk_precompile_get_status(root, &st);
+}
+
+bool vk_precompile_is_ready(void) {
+    return atomic_load_explicit(&g_pc.aot_ready, memory_order_acquire) != 0;
+}
+
+void vk_precompile_clear_ready(void) {
+    atomic_store_explicit(&g_pc.aot_ready, 0, memory_order_release);
 }
 
 void vk_precompile_get_progress(PrecompileProgress *out) {
@@ -2414,5 +2508,8 @@ void vk_precompile_get_progress(PrecompileProgress *out) { if (out) memset(out, 
 void vk_precompile_detach_to_background(void) {}
 void vk_precompile_stop_and_drain(void) {}
 void vk_precompile_run_headless(const char *root) { (void)root; }
+bool vk_precompile_is_ready(void) { return false; }
+void vk_precompile_clear_ready(void) {}
+void vk_precompile_refresh_ready(const char *root) { (void)root; }
 
 #endif

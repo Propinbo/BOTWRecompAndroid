@@ -1507,21 +1507,73 @@ bool vk_pipeline_cache_save_checked(size_t *out_written) {
 }
 size_t vk_pipeline_cache_save_limit(void) { return pcache_save_limit(); }
 size_t vk_pipeline_cache_current_bytes(void) {
-    if (!g_vk.dev || !g_vk.pcache) return 0;
+    if (!g_vk.dev) return 0;
     pthread_mutex_lock(&pcache_op_lock);
     size_t sz = 0;
-    VkResult r = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL);
+    VkResult r = g_vk.pcache ? vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL)
+                             : VK_ERROR_INITIALIZATION_FAILED;
     pthread_mutex_unlock(&pcache_op_lock);
     return (r == VK_SUCCESS) ? sz : 0;
 }
 
 // ================================================================== swapchain
-bool vk_pipeline_cache_merge_from(VkPipelineCache src) {
-    if (!g_vk.dev || !g_vk.pcache || !src) return false;
+#ifdef __ANDROID__
+static _Atomic size_t g_pcs_saved;
+static _Atomic uint64_t g_pcs_saved_ms;
+static bool pcs_query_cache_bytes(size_t *out_sz, size_t *out_loaded) {
+    if (!g_vk.dev) return false;
     pthread_mutex_lock(&pcache_op_lock);
-    VkResult r = vkMergePipelineCaches(g_vk.dev, g_vk.pcache, 1, &src);
+    size_t sz = 0;
+    VkResult r = g_vk.pcache ? vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL)
+                             : VK_ERROR_INITIALIZATION_FAILED;
+    size_t loaded = g_pcache_loaded_bytes;
+    pthread_mutex_unlock(&pcache_op_lock);
+    if (r != VK_SUCCESS) return false;
+    if (out_sz) *out_sz = sz;
+    if (out_loaded) *out_loaded = loaded;
+    return true;
+}
+#endif
+bool vk_pipeline_cache_merge_from(VkPipelineCache src) {
+#ifdef __ANDROID__
+    if (!g_vk.dev || !src) return false;
+    pthread_mutex_lock(&pcache_op_lock);
+    VkResult r = g_vk.pcache ? vkMergePipelineCaches(g_vk.dev, g_vk.pcache, 1, &src)
+                             : VK_ERROR_INITIALIZATION_FAILED;
     pthread_mutex_unlock(&pcache_op_lock);
     return r == VK_SUCCESS;
+#else
+    (void)src;
+    return false;
+#endif
+}
+/* Strictly foreground Start-Screen precompile use (zero gameplay concurrency on g_vk.pcache):
+ * replaces a stale/bloated VkPipelineCache with a fresh empty handle before a full Stage-2 re-bake. */
+bool vk_pipeline_cache_reset_for_rebake(void) {
+#ifdef __ANDROID__
+    extern bool vk_exec_pipe_helpers_busy(void);
+    if (!g_vk.dev || vk_exec_pipe_helpers_busy()) return false;
+    pthread_mutex_lock(&pcache_op_lock);
+    if (!g_vk.pcache) {
+        pthread_mutex_unlock(&pcache_op_lock);
+        return false;
+    }
+    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCache fresh = VK_NULL_HANDLE;
+    VkResult r = vkCreatePipelineCache(g_vk.dev, &ci, NULL, &fresh);
+    if (r == VK_SUCCESS && fresh != VK_NULL_HANDLE) {
+        VkPipelineCache old = g_vk.pcache;
+        g_vk.pcache = fresh;
+        g_pcache_loaded_bytes = 0;
+        atomic_store_explicit(&g_pcs_saved, 0, memory_order_release);
+        atomic_store_explicit(&g_pcs_saved_ms, 0, memory_order_release);
+        vkDestroyPipelineCache(g_vk.dev, old, NULL);
+    }
+    pthread_mutex_unlock(&pcache_op_lock);
+    return r == VK_SUCCESS && fresh != VK_NULL_HANDLE;
+#else
+    return false;
+#endif
 }
 void vk_driver_banner_str(char *out, size_t cap) {
     if (!out || !cap) return;
@@ -4152,8 +4204,6 @@ static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
 static bool pcs_req, pcs_up;
 static bool pcs_now;          // (this request: whatever is new, without the waits below)
-static size_t pcs_saved;      // (the cache's size at the last read or save)
-static uint64_t pcs_saved_ms;
 static unsigned pcs_big_mb(void) {
     const char *e = getenv("LARECOMP_PCACHE_BIG_MB");
     return e && *e ? (unsigned)strtoul(e, NULL, 10) : 32u;
@@ -4163,24 +4213,26 @@ static uint64_t pcs_big_wait_ms(void) {
     return (e && *e ? (uint64_t)strtoull(e, NULL, 10) : 150ull) * 1000ull;
 }
 static void pcs_save_if_grown(bool now) {
-    if (!g_vk.dev || !g_vk.pcache) return;
     uint64_t t0 = SDL_GetTicks();
-    size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
-    if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
-    size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
+    size_t sz = 0, loaded = 0;
+    if (!pcs_query_cache_bytes(&sz, &loaded) || sz < 4096) return;
+    size_t saved = atomic_load_explicit(&g_pcs_saved, memory_order_acquire);
+    if (!saved) saved = loaded;
+    uint64_t saved_ms = atomic_load_explicit(&g_pcs_saved_ms, memory_order_acquire);
+    size_t grown = sz > saved ? sz - saved : 0;
     if (now ? !grown : grown <= 65536) return;
     // (a large cache with little new in it - under 1 MB, past 64 MB under 1/64 of it: later, a rewrite is all of it)
     size_t little = sz >> 6 > 1u << 20 ? sz >> 6 : 1u << 20;
-    if (!now && pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < little && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
+    if (!now && saved_ms && sz >> 20 >= pcs_big_mb() && grown < little && t0 - saved_ms < pcs_big_wait_ms()) return;
     size_t wrote = pcache_save_locked();
     if (!wrote && sz <= pcache_save_limit()) return;  // (failed: again at the next poll)
     if (wrote > sz) grown += wrote - sz, sz = wrote;  // (what was made meanwhile went along)
-    pcs_saved = sz;
-    pcs_saved_ms = SDL_GetTicks();
+    uint64_t done_ms = SDL_GetTicks();
+    atomic_store_explicit(&g_pcs_saved, sz, memory_order_release);
+    atomic_store_explicit(&g_pcs_saved_ms, done_ms, memory_order_release);
     if (wrote)
         LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
-            (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
+            (unsigned long long)(done_ms - t0), (int)pcs_up);
 }
 static void *pcache_saver(void *a) {
     (void)a;

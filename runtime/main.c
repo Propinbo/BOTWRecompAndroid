@@ -278,9 +278,12 @@ int main(int argc, char **argv) {
             extern bool vk_precompile_enabled(bool headless);
             extern void ui_window_init(void);
             extern void vk_precompile_run_headless(const char *root);
+            extern void vk_precompile_refresh_ready(const char *root);
             if (vk_precompile_enabled(true)) {
                 ui_window_init();
                 vk_precompile_run_headless(root);
+            } else {
+                vk_precompile_refresh_ready(root);
             }
         }
         { extern void plat_game_running(bool on); plat_game_running(true); }  // (GameKeepAlive: not the start screen)
