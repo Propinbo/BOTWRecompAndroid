@@ -1032,7 +1032,7 @@ static void pc_format_profile_label(const VkPrecompileEnv *env, char *out, size_
     bool p3 = (g_settings.color_gamut != 0);
     if (g_vk.hdr_active) {
         snprintf(out, cap, p3 ? "HDR10 · Display P3" : "HDR10");
-    } else if (g_vk.wcg_sdr_active || (env && env->fp16_scene)) {
+    } else if (g_vk.wcg_sdr_active || (env && (env->target_profile == PSO_TARGET_WCG_RGB10A2 || env->fp16_scene))) {
         snprintf(out, cap, "10-bit SDR · Display P3");
     } else {
         snprintf(out, cap, "SDR");
@@ -1747,6 +1747,7 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
 
     PsoSynthProfile prof = {0};
     prof.fp16_scene = g_pc.env.fp16_scene;
+    prof.target_profile = g_pc.env.target_profile;
     prof.classic_roaa = g_pc.env.classic_roaa;
     prof.dyn_vi = g_pc.env.dyn_vi;
     prof.eds = g_pc.env.eds;
@@ -1817,8 +1818,8 @@ static uint32_t pc_populate_tier2_manifest(PipeManifest *pm) {
     wC[PSO_ROLE_EFFECT]       += pc_emit_wave_slice(pm, metas, nmeta, &prof, &hints, PSO_ROLE_EFFECT,       0, 1, PSO_SYNTH_MAX_PER_PAIR, UINT32_MAX, &added, remain);
 
     free(metas);
-    PC_LOG("[precompile] Tier-2 PSO synth: %u pairs -> %u canonical records added (existing=%u budget=%u fp16=%d roaa=%d eds3_dc=%d fres=%u)\n",
-           nmeta, added, existing, budget, prof.fp16_scene ? 1 : 0, prof.classic_roaa ? 1 : 0,
+    PC_LOG("[precompile] Tier-2 PSO synth: %u pairs -> %u canonical records added (existing=%u budget=%u fp16=%d tp=%u roaa=%d eds3_dc=%d fres=%u)\n",
+           nmeta, added, existing, budget, prof.fp16_scene ? 1 : 0, (unsigned)prof.target_profile, prof.classic_roaa ? 1 : 0,
            prof.eds3_depth_clamp ? 1 : 0, hints.fres_scanned);
     PC_LOG("[precompile] Tier-2 roles: in=[unk:%u mat:%u ter:%u fol:%u agl:%u rvfx:%u ui:%u eff:%u] wA=[%u,%u,%u,%u,%u,%u,%u,%u] wB=[%u,%u,%u,%u,%u,%u,%u,%u] wC=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
            role_in[0], role_in[1], role_in[2], role_in[3], role_in[4], role_in[5], role_in[6], role_in[7],
@@ -1858,7 +1859,10 @@ static void run_pipeline_stage(void) {
         pthread_mutex_unlock(&g_pc.fg_lock);
     }
 
-    if (g_pc.need_synth) pc_populate_tier2_manifest(pm);
+    if (g_pc.need_synth) {
+        if (!did_reset_pcache) (void)pipe_manifest_clear_tier2(pm);
+        pc_populate_tier2_manifest(pm);
+    }
     if (atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) return;
 
     bool all_recs = g_pc.env.pcache_empty || g_pc.force_run || did_reset_pcache;
@@ -2240,13 +2244,15 @@ static bool vk_precompile_begin_impl(const char *root, bool manual) {
     bool have_pcache = (g_vk.pcache != VK_NULL_HANDLE);
     bool synth_on = pc_synth_enabled() && have_pcache;
     bool need_synth = synth_on && (manual || force || !have_state || total_pipes == 0u ||
+                                   uncompiled_pipes > 0u ||
                                    (env.pcache_empty && total_pipes < 1000u));
     bool need_pipes = have_pcache && ((uncompiled_pipes > 0u) || need_synth);
     bool reset_pcache = have_pcache && !env.pcache_empty && (manual || force || !have_state);
 
     uint8_t reason = PRECOMPILE_REASON_NONE;
     if (manual) reason = PRECOMPILE_REASON_MANUAL;
-    else if (!have_state) reason = PRECOMPILE_REASON_FIRST_TIME;
+    else if (!have_state) reason = (nstates > 0 && !env.pcache_empty && spv_n > 0 && tagged > 0)
+                                 ? PRECOMPILE_REASON_PROFILE_CHANGED : PRECOMPILE_REASON_FIRST_TIME;
     else if (saved.driver_epoch != env.driver_epoch) {
         reason = env.pcache_empty ? PRECOMPILE_REASON_DRIVER_CHANGED : PRECOMPILE_REASON_PROFILE_CHANGED;
     } else if (env.pcache_empty || total_pipes == 0u) {

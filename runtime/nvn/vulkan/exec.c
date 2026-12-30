@@ -109,6 +109,7 @@ static inline void k1_slab_reset(void) {}
 #endif
 #include "../renderer.h"
 #include "hdr_tonemap.h"
+#include "wide_gamut.h"
 #include "edge_aa.h"
 #include "prerot_math.h"
 #include "sampler_cache.h"
@@ -666,8 +667,13 @@ static __attribute__((noinline)) uint64_t vk_adpf_adapt_target_ns(double gpu_ms,
     static uint64_t logged_changes;
     int en = atomic_load_explicit(&adapt_on, memory_order_relaxed);
     if (en < 0) {
-        const char *e = getenv("LARECOMP_ADPF_ADAPT");
-        en = (e && *e) ? (atoi(e) != 0 ? 1 : 0) : (vk_driver_is_mali() ? 1 : 0);
+        const char *ov = getenv("LARECOMP_ADPF_TARGET_US");
+        if (ov && *ov && atoi(ov) > 0) {
+            en = 0;
+        } else {
+            const char *e = getenv("LARECOMP_ADPF_ADAPT");
+            en = (e && *e) ? (atoi(e) != 0 ? 1 : 0) : (vk_driver_is_mali() ? 1 : 0);
+        }
         atomic_store_explicit(&adapt_on, en, memory_order_relaxed);
     }
     uint32_t rgen = atomic_load_explicit(&g_adpf_ctrl_reset_gen, memory_order_acquire);
@@ -866,6 +872,7 @@ void vk_pace_frame(void) {
         double hint_busy = game_busy;
         double render_cpu = vk_async_on() ? vk_async_frame_cpu_ns() / 1e6 : 0;
         if (render_cpu > hint_busy) hint_busy = render_cpu;
+        if (hint_busy > 100.0) hint_busy = 100.0;
         uint64_t adpf_budget = vk_adpf_adapt_target_ns(g_pace_gpu_ms, render_cpu, vk_adpf_compute_ns());
         atomic_store_explicit(&g_adpf_target_ns, adpf_budget, memory_order_relaxed);
         uint64_t gpu_report = (!no_gpu && vk_counter_mode() == 2 && gpu > 0 && gpu < 100000000ull) ? gpu : 0;
@@ -6361,6 +6368,7 @@ typedef struct {
 #ifdef __ANDROID__
     bool prewarmed;
     bool from_lookahead;
+    uint8_t rt0_promo_role;  // 0=none, 1=disp_0x25 (PM_FLAG_HDR_OUT_BIT), 2=promo_0x3d (PM_FLAG_HDR_RGB10_BIT)
     uint32_t zs_waited_ms;
 #endif
 } Pipe;
@@ -6862,7 +6870,11 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
 #ifdef __ANDROID__
         if (k->prog && !k->prog->fetch_n && k->prog->vs_spv_hash && k->prog->fs_spv_hash) {
             uint32_t pm_flags = PM_FLAG_TIER_LIVE;
-            if (g_vk.hdr_active || g_vk.wcg_sdr_active) {
+            if (pp->rt0_promo_role == 1u) {
+                pm_flags |= PM_FLAG_HDR_OUT_BIT | (1u << PM_FLAG_HDR_RT_SHIFT);
+            } else if (pp->rt0_promo_role == 2u) {
+                pm_flags |= PM_FLAG_HDR_RGB10_BIT | (1u << PM_FLAG_HDR_RT_SHIFT);
+            } else if (g_vk.hdr_active || (g_vk.wcg_sdr_active && !g_vk.wcg_sdr_10bit_rt)) {
                 for (uint32_t ci = 0; ci < k->ncolor && ci < 8u; ci++)
                     if (k->color[ci] == VK_FORMAT_R16G16B16A16_SFLOAT)
                         pm_flags |= (1u << (PM_FLAG_HDR_RT_SHIFT + ci));
@@ -7218,8 +7230,10 @@ static void fill_pipe_manifest_env(PipeManifestEnv *env) {
     env->driver_version = g_vk.props.driverVersion;
     env->vk_flags = prewarm_vk_flags();
     env->hdr_mode = (uint32_t)g_vk.sc_format;
-    bool fp16_scene = g_vk.hdr_active || g_vk.wcg_sdr_active;
-    env->reserved_flags = (g_vk.vb_compact ? 1u : 0u) | (g_vk.mali_rp_store_opt ? 2u : 0u) | (fp16_scene ? 4u : 0u);
+    bool fp16_scene = g_vk.hdr_active || (g_vk.wcg_sdr_active && !g_vk.wcg_sdr_10bit_rt);
+    bool rgb10_out = g_vk.wcg_sdr_active && g_vk.wcg_sdr_10bit_rt && !g_vk.hdr_active;
+    env->reserved_flags = (g_vk.vb_compact ? 1u : 0u) | (g_vk.mali_rp_store_opt ? 2u : 0u) |
+                          (fp16_scene ? 4u : 0u) | (rgb10_out ? 8u : 0u);
     env->trsw_perf = trsw_perf();
     env->baked_size = PW_BAKED_SIZE;
     memcpy(env->cache_uuid, g_vk.props.pipelineCacheUUID, VK_UUID_SIZE);
@@ -7275,6 +7289,14 @@ void vk_exec_prepare_maxwell_globals(void) {
 }
 // [translator-id end]
 
+void vk_exec_sync_pipe_manifest(void) {
+    PipeManifest *pm = vk_pipe_manifest_global();
+    if (!pm) return;
+    PipeManifestEnv pme;
+    fill_pipe_manifest_env(&pme);
+    pipe_manifest_sync_env(pm, &pme);
+}
+
 void vk_exec_get_precompile_env(VkPrecompileEnv *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
@@ -7304,7 +7326,10 @@ void vk_exec_get_precompile_env(VkPrecompileEnv *out) {
     if (pm) pipe_manifest_sync_env(pm, &pme);
     out->pipe_cache_ctrl = g_vk.pipe_cache_ctrl;
     out->mali_g1_emulate_linear = vk_driver_is_mali() && strstr(g_vk.props.deviceName, "Mali-G1-Ultra") != NULL;
-    out->fp16_scene = g_vk.hdr_active || g_vk.wcg_sdr_active;
+    out->fp16_scene = g_vk.hdr_active || (g_vk.wcg_sdr_active && !g_vk.wcg_sdr_10bit_rt);
+    out->target_profile = out->fp16_scene ? PSO_TARGET_HDR_FP16
+                        : (g_vk.wcg_sdr_active && g_vk.wcg_sdr_10bit_rt) ? PSO_TARGET_WCG_RGB10A2
+                        : PSO_TARGET_SDR_RGBA8;
     out->classic_roaa = g_vk.classic_roaa;
     out->dyn_vi = g_vk.dyn_vi;
     out->eds = g_vk.eds;
@@ -14203,6 +14228,11 @@ static void draw_(CmdRec *r, bool indexed) {
             pp->k = k;
             entry->object = pp;
 #ifdef __ANDROID__
+            if (st.rt.ncolor >= 1 && st.rt.color[0]) {
+                NvnTexture *rt0 = st.rt.color[0];
+                if (rt0->format == 0x25u && (rt0->flags & 1u) != 0u) pp->rt0_promo_role = 1u;
+                else if (rt0->format == 0x3Du && vk_texture_scale_group(rt0) != RS_NONE) pp->rt0_promo_role = 2u;
+            }
             if (prewarm_enabled() && !pr->fetch_n) prewarm_record(&k);
             bool zs_pipe = zero_skip_draw ||
                            (vk_precompile_is_ready() && !keep && !g_inline_steal && !sync_shaders() &&
@@ -15065,13 +15095,14 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst, uint64_t 
     vk_full_barrier(cb);
     VkImage srcimg = b->image;
     VmaAllocation small_mem = NULL;
-    bool need_conv_copy = (b->hdr_fp16_rt || ((tsx != 1 || tsy != 1) && level == 0)) &&
+    bool need_conv_copy = (b->hdr_fp16_rt || (b->wcg_sdr_rgb10_rt && b->format != vk_format(t->format)) ||
+                           ((tsx != 1 || tsy != 1) && level == 0)) &&
                           !renderer_format_is_depth(t->format);
     if (need_conv_copy) {
-        // the CPU expects guest-sized texels in the guest's format: filter/convert the scaled or promoted FP16 allocation first
+        // the CPU expects guest-sized texels in the guest's format: filter/convert the scaled or promoted allocation first
         VkFormat tmp_fmt = b->promoted_linear_rt
                                ? (b->linear_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM)
-                               : (b->hdr_fp16_rt ? vk_format(t->format) : b->format);
+                               : ((b->hdr_fp16_rt || b->wcg_sdr_rgb10_rt) ? vk_format(t->format) : b->format);
         uint32_t sw = level_extent(b->width, (uint32_t)level), sh = level_extent(b->height, (uint32_t)level);
         uint32_t dw = level_extent(t->width, (uint32_t)level), dh = level_extent(t->height, (uint32_t)level);
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = tmp_fmt,
@@ -15221,7 +15252,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
             dt->height, dt->format, dlv, dr[0], dr[1], dr[3], dr[4], d->width, d->height, sx0, sy0, sw, sh, dx0, dy0, dw, dh,
             (unsigned long long)flags);
     bool dst_whole = dx0 == 0 && dy0 == 0 && dw == (int)d->width && dh == (int)d->height && dlv == 0 && dly == 0;
-    bool src_lin = s->promoted_linear_rt ? s->linear_srgb : (s->hdr_fp16_rt || vk_format_is_srgb(s->format));
+    bool src_lin = s->promoted_linear_rt ? s->linear_srgb : (s->hdr_fp16_rt || s->wcg_sdr_rgb10_rt || vk_format_is_srgb(s->format));
     if (copy_opt() && sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 && sw == (int)s->width && sh == (int)s->height && dw == (int)d->width &&
         dh == (int)d->height && slv == 0 && dlv == 0 && sly == 0 && dly == 0 && alias_make(st_, dt, s, d)) {
         if (d->promoted_linear_rt) d->linear_srgb = src_lin;
@@ -15230,7 +15261,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     }
     alias_before_write(dt, 0, "copy dst");
     if (naliases) s = alias_read(st_)->backend;
-    src_lin = s->promoted_linear_rt ? s->linear_srgb : (s->hdr_fp16_rt || vk_format_is_srgb(s->format));
+    src_lin = s->promoted_linear_rt ? s->linear_srgb : (s->hdr_fp16_rt || s->wcg_sdr_rgb10_rt || vk_format_is_srgb(s->format));
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     VkImageAspectFlags sa = s->aspect, da = d->aspect;
@@ -15430,7 +15461,7 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
         // (the scene's EASU output, A2B10G10R10: compressed (UBWC) on Turnip, RCAS's texelFetch of it read 16x4 blocks
         // of zeros - black dashes in the grass, about one a frame on the Adreno 830; uncompressed with a mutable
         // format, as SGSR's single pass and an RGBA8 intermediate showed none either)
-        bool plain = i == 5 && f == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        bool plain = (i == 5 || !vk_driver_is_mali()) && f == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
         // Slot 8 (Edge AA intermediate): omit STORAGE, MUTABLE_FORMAT, and TRANSFER_SRC so Mali preserves full AFBC.
         VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                   (i == 8 ? 0 : VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -15629,7 +15660,9 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
     vk_frame_suspend();
-    VkFormat post_fmt = (b->hdr_fp16_rt && (g_vk.hdr_active || g_vk.wcg_sdr_active)) ? b->format : VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat post_fmt = (b->hdr_fp16_rt && (g_vk.hdr_active || g_vk.wcg_sdr_active)) ? b->format
+                      : (b->wcg_sdr_rgb10_rt && g_vk.wcg_sdr_10bit_rt) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                      : VK_FORMAT_R8G8B8A8_UNORM;
     if (smaa || fxaa) {
         TexBackend *out = post_image(2, b->width, b->height, post_fmt);
         v = run_aa_pass(cb, smaa ? AA_SMAA : AA_FXAA, v, b->width, b->height, out, out->format, 0xFu, false);
@@ -15640,7 +15673,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         TexBackend *o = post_image(3, ow, oh, post_fmt);
         float sharp = settings_eff_sgsr_sharpness();
         bool lin_hdr = b->hdr_fp16_rt && g_vk.hdr_active && (!b->promoted_linear_rt || b->linear_srgb);
-        bool lin_p3 = b->hdr_fp16_rt && g_vk.wcg_sdr_active && (!b->promoted_linear_rt || b->linear_srgb);
+        bool lin_p3 = (b->hdr_fp16_rt || b->wcg_sdr_rgb10_rt) && g_vk.wcg_sdr_active && (!b->promoted_linear_rt || b->linear_srgb);
         float pq_scale = lin_hdr ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f) : (lin_p3 ? -1.0f : 0.0f);
         float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, sharp, pq_scale};
         VkImageView si[3] = {v};
@@ -15660,7 +15693,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     if (color) {  // Video > Color: the last pass, at the size of the image it gets (b's, or the upscaled ow x oh)
         uint32_t cw = fsr ? ow : b->width, ch = fsr ? oh : b->height;
         TexBackend *o = post_image(7, cw, ch, post_fmt);
-        bool lin_hdr = b->hdr_fp16_rt && (g_vk.hdr_active || g_vk.wcg_sdr_active) && (!b->promoted_linear_rt || b->linear_srgb);
+        bool lin_hdr = (b->hdr_fp16_rt || b->wcg_sdr_rgb10_rt) && (g_vk.hdr_active || g_vk.wcg_sdr_active) && (!b->promoted_linear_rt || b->linear_srgb);
         float pc[8] = {g_settings.color_saturation, g_settings.color_contrast, 1.0f / g_settings.color_brightness,
                        lin_hdr ? 1.0f : 0.0f};
         VkImageView ci_[3] = {v};
@@ -15720,6 +15753,8 @@ static VkImageView tex_swizzled_entry_view(const NvnTexEntry *e, TexBackend *b, 
     return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, fmt, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
+static uint64_t g_wcg10_p3_frame = UINT64_MAX;
+
 static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
     static int tm_on = -1;
     if (tm_on < 0) {
@@ -15740,7 +15775,8 @@ static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
         (int64_t)st.scissor[0][1] + (int64_t)st.scissor[0][3] < (int64_t)rt->height)
         return false;
     TexBackend *rt_b = vk_tex(rt, true);
-    if (!rt_b || !rt_b->image || !rt_b->hdr_fp16_rt || rt_b->layers != 1 || rt_b->depth != 1 || rt_b->samples != 1)
+    bool rt_wcg10 = g_vk.wcg_sdr_10bit_rt && rt_b && rt_b->wcg_sdr_rgb10_rt;
+    if (!rt_b || !rt_b->image || (!rt_b->hdr_fp16_rt && !rt_wcg10) || rt_b->layers != 1 || rt_b->depth != 1 || rt_b->samples != 1)
         return false;
     NvnTexEntry *e0 = shader_texture_entry(1, &pr->fi->tex[0]);
     NvnTexEntry *e1 = shader_texture_entry(1, &pr->fi->tex[1]);
@@ -15779,11 +15815,12 @@ static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
         cb1[2], cb3[0], cb3[1], peak,
         0.0f, 0.0f, 0.0f, 0.0f,
         0.0f, 0.0f, 0.0f, 0.0f,
-        (float)gamut_mode, 0.0f, 0.0f, 0.0f,
+        (float)gamut_mode, rt_wcg10 ? 1.0f : 0.0f, 0.0f, 0.0f,
     };
     gp_mark(cb, "hdr tonemap %ux%u (peak=%.2fx gamut=%d)", rt_b->width, rt_b->height, peak, gamut_mode);
     post_pass_ex_smp(cb, vk_post_fp16_on() ? "hdr_tonemap_fp16.frag" : "hdr_tonemap.frag", views, samplers, 2, rt_b, rt_b->format, pc, 80, false, rt_wmask != 0xFu, rt_wmask);
     vk_full_barrier(cb);
+    if (rt_wcg10) g_wcg10_p3_frame = renderer_present_count();
     if (rt_b->promoted_linear_rt && (rt_wmask & 7u) == 7u) rt_b->linear_srgb = true;
     snapshots_invalidate_for(rt, "hdr-tonemap");
     snapshots_invalidate(rt);
@@ -15860,7 +15897,7 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
             VkFormat cand = vk_format(e->view.format);
             if (!b->fixed_fmt || cand == b->format || cand == b->view_alt) src_vfmt = cand;
         }
-        bool src_linear = b->promoted_linear_rt ? b->linear_srgb : (b->hdr_fp16_rt || vk_format_is_srgb(src_vfmt));
+        bool src_linear = b->promoted_linear_rt ? b->linear_srgb : (b->hdr_fp16_rt || b->wcg_sdr_rgb10_rt || vk_format_is_srgb(src_vfmt));
         bool dst_req_srgb = rt_b && !rt_b->promoted_linear_rt &&
                             (vk_format_is_srgb(rt_b->format) ||
                              (st.rt.has_cview[0] && (st.rt.cview[0].setmask & 4) &&
@@ -15881,8 +15918,9 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
         }
         if (replace_fxaa && rt_b->promoted_linear_rt && (rt_wmask & 7u) != 7u && rt_b->linear_srgb != src_linear)
             replace_fxaa = false;
+        bool dst_linear_att = rt_b && (rt_b->hdr_fp16_rt || rt_b->wcg_sdr_rgb10_rt || dst_has_srgb_att);
         if (replace_fxaa && !rt_b->promoted_linear_rt &&
-            ((!src_linear && dst_req_srgb) || (src_linear && !dst_has_srgb_att)))
+            ((!src_linear && (dst_req_srgb || dst_linear_att)) || (src_linear && !dst_linear_att)))
             replace_fxaa = false;
         if (!need_upscale && !do_aa && !replace_fxaa) return false;
 #ifdef __ANDROID__
@@ -15904,7 +15942,7 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
             float iw = (float)b->width, ih = (float)b->height;
             float pq_scale = (b->hdr_fp16_rt && g_vk.hdr_active)
                            ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f)
-                           : (b->hdr_fp16_rt && g_vk.wcg_sdr_active ? -1.0f : 0.0f);
+                           : ((b->hdr_fp16_rt || b->wcg_sdr_rgb10_rt) && g_vk.wcg_sdr_active ? -1.0f : 0.0f);
             float pea[8] = {1.0f / iw, 1.0f / ih, iw, ih, pq_scale, 0.0f, 0.0f, 0.0f};
             bool direct_edge = !need_upscale && replace_fxaa && rt_b->width == b->width && rt_b->height == b->height &&
                                (rt_b->format == b->format || rt_b->hdr_fp16_rt);
@@ -15952,7 +15990,7 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
                     float sharp = settings_eff_sgsr_sharpness();
                     float pq_scale = (b->hdr_fp16_rt && g_vk.hdr_active)
                                    ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f)
-                                   : (b->hdr_fp16_rt && g_vk.wcg_sdr_active) ? -1.0f : 0.0f;
+                                   : ((b->hdr_fp16_rt || b->wcg_sdr_rgb10_rt) && g_vk.wcg_sdr_active) ? -1.0f : 0.0f;
                     float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, sharp, pq_scale};
                     bool narrow_sgsr = false;
                     const char *sg_sh = vk_post_fp16_on() ? "sgsr1_fp16.frag" : "sgsr1.frag";
@@ -15983,7 +16021,7 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
         }
         if (do_aa) {
             bool direct_rt = replace_fxaa && cur->width == rt_b->width && cur->height == rt_b->height &&
-                             (rt_b->promoted_linear_rt || !src_linear || dst_has_srgb_att);
+                             (rt_b->promoted_linear_rt || rt_b->hdr_fp16_rt || rt_b->wcg_sdr_rgb10_rt || !src_linear || dst_has_srgb_att);
             TexBackend *aa_dst = direct_rt ? rt_b : post_image(need_upscale ? 2 : 6, cur->width, cur->height, b->format);
             VkFormat aa_fmt = direct_rt ? dst_vfmt : aa_dst->format;
             uint32_t aa_wmask = direct_rt ? rt_wmask : 0xFu;
@@ -16096,6 +16134,9 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     float pw = g_vk.hdr_applied_paper_white > 1.0f ? g_vk.hdr_applied_paper_white : settings_eff_hdr_paper_white();
     float peak = g_vk.hdr_applied_peak > pw ? g_vk.hdr_applied_peak : settings_eff_hdr_peak_nits();
     bool src_lin = b->promoted_linear_rt && b->linear_srgb;
+    bool p3_already = g_vk.wcg_sdr_10bit_rt && b->wcg_sdr_rgb10_rt && src_lin &&
+                      (g_wcg10_p3_frame == renderer_present_count());
+    int pres_kind = p3_already ? VK_HDR_SC_NONE : g_vk.hdr_swapchain_kind;
 #ifdef __ANDROID__
     float scrgb_scale = 1.0f;
 #else
@@ -16105,7 +16146,7 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     memcpy(pv_rot, pv, sizeof pv_rot);
     if (g_vk.direct_prerot_mode) pv_rot[1] = (float)g_vk.direct_prerot_mode;
     float pc[16];
-    vk_present_fill_pc(pc, pv_rot, g_vk.hdr_swapchain_kind, src_lin, pw, peak, scrgb_scale);
+    vk_present_fill_pc(pc, pv_rot, pres_kind, src_lin, pw, peak, scrgb_scale);
     if (fuse_color && filter != SCALE_FILTER_BICUBIC) {
         pc[13] = g_settings.color_saturation;
         pc[14] = g_settings.color_contrast;
@@ -16230,6 +16271,21 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
     vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &c);
     renderer_flush();
     vk_readback_ready((uint64_t)w * h * 4);
+    if (g_vk.wcg_sdr_10bit_rt && b->wcg_sdr_rgb10_rt && b->promoted_linear_rt && b->linear_srgb &&
+        g_wcg10_p3_frame == renderer_present_count() && !strstr(path, "pass_")) {
+        uint8_t *px = (uint8_t *)out.ptr;
+        uint64_t npx = (uint64_t)w * h;
+        for (uint64_t i = 0; i < npx; i++) {
+            float pr = vk_hdr_srgb_to_linear((float)px[i * 4 + 0] / 255.0f);
+            float pg = vk_hdr_srgb_to_linear((float)px[i * 4 + 1] / 255.0f);
+            float pb = vk_hdr_srgb_to_linear((float)px[i * 4 + 2] / 255.0f);
+            float c7[3];
+            vk_wcg_p3_to_rec709(pr, pg, pb, c7);
+            px[i * 4 + 0] = vk_hdr_linear_to_srgb_u8(c7[0]);
+            px[i * 4 + 1] = vk_hdr_linear_to_srgb_u8(c7[1]);
+            px[i * 4 + 2] = vk_hdr_linear_to_srgb_u8(c7[2]);
+        }
+    }
     vk_save_png(path, out.ptr, w, h);
     vk_rp_forget_view(tv);
     vkDestroyImageView(g_vk.dev, tv, NULL);

@@ -233,16 +233,39 @@ static void test_hdr_sdr_rehydration(void) {
     assert(bk->color[0] == VK_FORMAT_R8G8B8A8_UNORM);
     bk->depth_clamp = 1u;
 
-    /* Re-hydrate RS_OUT SDR -> HDR10/P3 */
-    bool changed = pso_synth_rehydrate_record(&recs[0], true, true, true, (uint32_t)sizeof(PsoBakedPipeKey));
+    /* Re-hydrate RS_OUT 3-way: SDR RGBA8 <-> 10-bit SDR P3 RGB10A2 <-> HDR10 RGBA16F */
+    bool changed = pso_synth_rehydrate_record_ex(&recs[0], PSO_TARGET_WCG_RGB10A2, true, true, (uint32_t)sizeof(PsoBakedPipeKey));
     assert(changed);
-    assert(bk->color[0] == VK_FORMAT_R16G16B16A16_SFLOAT);
+    assert(bk->color[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
     assert(bk->depth_clamp == 0u);
 
-    /* Re-hydrate back HDR10 -> SDR */
+    changed = pso_synth_rehydrate_record_ex(&recs[0], PSO_TARGET_HDR_FP16, true, true, (uint32_t)sizeof(PsoBakedPipeKey));
+    assert(changed);
+    assert(bk->color[0] == VK_FORMAT_R16G16B16A16_SFLOAT);
+
+    changed = pso_synth_rehydrate_record_ex(&recs[0], PSO_TARGET_WCG_RGB10A2, true, true, (uint32_t)sizeof(PsoBakedPipeKey));
+    assert(changed);
+    assert(bk->color[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+
+    /* Re-hydrate back -> SDR RGBA8 via legacy wrapper */
     changed = pso_synth_rehydrate_record(&recs[0], false, true, true, (uint32_t)sizeof(PsoBakedPipeKey));
     assert(changed);
     assert(bk->color[0] == VK_FORMAT_R8G8B8A8_UNORM);
+
+    /* Verify direct synthesis under PSO_TARGET_WCG_RGB10A2 emits BOTH RGB10A2 display UI & RGBA8 offscreen UI */
+    PsoSynthProfile prof_wcg10 = make_mali_g1_profile(false);
+    prof_wcg10.target_profile = PSO_TARGET_WCG_RGB10A2;
+    uint32_t n_wcg = pso_synth_emit_for_pair(&ui, &prof_wcg10, NULL, recs, 16);
+    bool ui_rgb10 = false, ui_rgba8 = false;
+    for (uint32_t i = 0; i < n_wcg; i++) {
+        VkFormat cf = ((PsoBakedPipeKey *)recs[i].baked)->color[0];
+        if (cf == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ui_rgb10 = true;
+        if (cf == VK_FORMAT_R8G8B8A8_UNORM) ui_rgba8 = true;
+    }
+    assert(ui_rgb10 && ui_rgba8);
+    /* Restore recs[0] as SDR UI for remaining assertions */
+    n = pso_synth_emit_for_pair(&ui, &prof_sdr, NULL, recs, 16);
+    assert(n >= 1u);
 
     /* Re-hydrate PM_FLAG_HDR_RGB10_BIT SDR <-> HDR10, and verify RS_SCENE (B10G11R11) is NEVER mutated. */
     PsoShaderMeta agl = {0};
@@ -257,9 +280,11 @@ static void test_hdr_sdr_rehydration(void) {
         if (recs[i].flags & PM_FLAG_HDR_RGB10_BIT) {
             saw_rgb10 = true;
             assert(rbk->color[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
-            assert(pso_synth_rehydrate_record(&recs[i], true, true, true, (uint32_t)sizeof(PsoBakedPipeKey)));
+            assert(pso_synth_rehydrate_record_ex(&recs[i], PSO_TARGET_HDR_FP16, true, true, (uint32_t)sizeof(PsoBakedPipeKey)));
             assert(rbk->color[0] == VK_FORMAT_R16G16B16A16_SFLOAT);
-            assert(pso_synth_rehydrate_record(&recs[i], false, true, true, (uint32_t)sizeof(PsoBakedPipeKey)));
+            assert(pso_synth_rehydrate_record_ex(&recs[i], PSO_TARGET_WCG_RGB10A2, true, true, (uint32_t)sizeof(PsoBakedPipeKey)));
+            assert(rbk->color[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+            assert(!pso_synth_rehydrate_record_ex(&recs[i], PSO_TARGET_SDR_RGBA8, true, true, (uint32_t)sizeof(PsoBakedPipeKey)));
             assert(rbk->color[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
         } else if (rbk->color[0] == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
             saw_scene = true;
@@ -268,6 +293,21 @@ static void test_hdr_sdr_rehydration(void) {
         }
     }
     assert(saw_rgb10 && saw_scene);
+
+    /* Verify AGL_SYS under WCG_RGB10A2 places RGB10A2 in Wave B (index 3) and emits blended RGB10A2 variants. */
+    uint32_t n_agl_wcg = pso_synth_emit_for_pair(&agl, &prof_wcg10, NULL, recs, 24);
+    assert(n_agl_wcg >= 12u);
+    assert(((PsoBakedPipeKey *)recs[3].baked)->color[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    assert((recs[3].flags & PM_FLAG_HDR_OUT_BIT) != 0u);
+    bool agl_rgb10_blend = false;
+    for (uint32_t i = 0; i < n_agl_wcg; i++) {
+        PsoBakedPipeKey *rbk = (PsoBakedPipeKey *)recs[i].baked;
+        if (rbk->color[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && rbk->blend_on != 0u) agl_rgb10_blend = true;
+    }
+    assert(agl_rgb10_blend);
+    /* Restore recs[0] as SDR UI for ROAA test below */
+    n = pso_synth_emit_for_pair(&ui, &prof_sdr, NULL, recs, 16);
+    assert(n >= 1u);
 
     /* !classic_roaa clears rp_roaa_mode AND PM_FLAG_ROAA bit. */
     recs[0].flags |= PM_FLAG_ROAA;

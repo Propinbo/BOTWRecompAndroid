@@ -457,6 +457,20 @@ static void test_pipe_manifest_and_fast_skip(void) {
     assert(got == 64u);
     pipe_manifest_mark_compiled(&m, idxs, got);
     assert(pipe_manifest_count_uncompiled(&m, false) == 57u);
+
+    /* 3-way target_profile epoch uniqueness (SDR_RGBA8=0u, WCG_RGB10A2=8u, HDR_FP16=4u) + live tier preservation on sync_env */
+    PipeManifestEnv e_sdr = env, e_wcg = env, e_hdr = env;
+    e_sdr.reserved_flags = 0u; e_wcg.reserved_flags = 8u; e_hdr.reserved_flags = 4u;
+    uint32_t ep_sdr = pipe_manifest_compute_epoch(&e_sdr);
+    uint32_t ep_wcg = pipe_manifest_compute_epoch(&e_wcg);
+    uint32_t ep_hdr = pipe_manifest_compute_epoch(&e_hdr);
+    assert(ep_sdr != ep_wcg && ep_wcg != ep_hdr && ep_sdr != ep_hdr);
+    pipe_manifest_sync_env(&m, &e_wcg);
+    assert(m.cur_epoch == ep_wcg);
+    pipe_manifest_sync_env(&m, &e_sdr);
+    assert(m.cur_epoch == ep_sdr);
+    pipe_manifest_sync_env(&m, &e_hdr);
+    assert(m.cur_epoch == ep_hdr);
     pipe_manifest_close(&m);
 
     /* Corrupt state file -> CRC32C rejects cleanly */

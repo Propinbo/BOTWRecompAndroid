@@ -106,7 +106,7 @@ typedef struct {
     uint32_t sc_count;
     VkImage sc_images[VK_MAX_SWAP_IMAGES];
     VkImageView sc_views[VK_MAX_SWAP_IMAGES];
-    bool aniso, hdr_active, wcg_sdr_active, shader_float16;
+    bool aniso, hdr_active, wcg_sdr_active, wcg_sdr_10bit_rt, shader_float16;
     uint8_t hdr_swapchain_kind;
     int direct_prerot_mode;  // 0: off/offscreen, 1: ROTATE_270 (0x8), 2: ROTATE_90 (0x2)
     float max_aniso, hdr_applied_paper_white, hdr_applied_peak;
@@ -219,7 +219,8 @@ typedef struct TexBackend {
     struct BcShadow *bc_shadow;  // (bc_vf) drawn into through a view of the block's size: the blocks (textures.c)
     VkFormat view_alt;  // (a render target made without MUTABLE_FORMAT: textures.c rt_formats) the one other format its
     bool fixed_fmt;     // views may have - its sRGB / UNORM twin, or none
-    bool hdr_fp16_rt, promoted_linear_rt, linear_srgb, hdr_fp16_failed;
+    bool hdr_fp16_rt, wcg_sdr_rgb10_rt, promoted_linear_rt, linear_srgb;
+    uint8_t rt_promo_failed;
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)

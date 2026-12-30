@@ -426,14 +426,19 @@ static inline uint64_t late_latch_update(LateLatchPacer *l, bool eligible, doubl
     return (uint64_t)(l->current_offset_ms * 1e6 + 0.5);
 }
 
-// Thermal-aware closed-loop ADPF target duration controller for Mali 40 FPS (25.00 ms budget):
-// Dynamically tightens effective ADPF target gently (22.0 -> 20.5 ms floor in 0.5 ms steps) ONLY
-// when thermally cool (thermal_status <= 0) and rolling gpu_p95 > 24.8 ms (or non-blocking
-// rt_p95 > 22.8 ms). Holds a wide deadband across [18.5, 24.8] ms so medium-heavy scenes (Korok/Zora
-// at ~21..24 ms) never relax into lower GPU OPPs; backs off smoothly to 22.5..23.0 ms whenever
-// thermal_status >= 1 to prevent TS=2 thermal spirals, and relaxes only on truly light plains (< 18.5 ms).
-// All retarget steps are quantized (0.5 ms) and dwell-limited (40..60 frames, 1.0..1.5 s).
+// Anti-oscillation thermal-aware closed-loop ADPF target controller for Mali 40 FPS (25.00 ms budget, Stage S17.3):
+// - Fast-attack tightening (4 frames) down to Probe A1's proven 16.67 ms floor when gpu_p95 > 20.8 ms or
+//   rt_p95 > 19.0 ms across BOTH thermal_status == 0 AND Samsung's premature thermal_status == 1 (38.0 C SKIN).
+// - Wide anti-oscillation deadband [14.5, 20.8] ms + light-scene relax ceiling 20.0 ms (< 20.8 ms hot threshold)
+//   guarantees zero MediaTek GED 1196 <-> 884 MHz limit-cycle ping-pong across ALL scene weights (14.5*1.353=19.62<20.8).
+// - Strict light-scene relaxation (gpu_p95 < 14.5 && rt_p95 < 14.5 continuously for >= 140 frames = 3.5 s)
+//   steps smoothly back up to 20.0 ms in shrines/menus to save battery.
+// - Thermal back-off activates gently at thermal_status == 2 (Moderate >= 40 C SKIN -> 20.0 ms ceiling) and
+//   fully at thermal_status >= 3 (Severe >= 42 C SKIN -> 22.5 ms ceiling).
 #define MALI_ADPF_WIN 32u
+#define MALI_ADPF_FLOOR_MS     16.67
+#define MALI_ADPF_COOL_CEIL_MS 20.00
+#define MALI_ADPF_CEIL_MS      22.50
 
 typedef struct {
     float gpu_ring[MALI_ADPF_WIN];
@@ -472,7 +477,7 @@ static inline double mali_adpf_ring_p95(const float *ring, uint32_t count) {
     return (double)tmp[idx];
 }
 
-// Feed one frame's gpu_ms, non-blocking render CPU ms, and Android thermal_status (-1/0=cool, 1=light, 2+=moderate);
+// Feed one frame's gpu_ms, non-blocking render CPU ms, and Android thermal_status (-1/0=cool, 1=light, 2=moderate, 3+=severe);
 // returns raw targetDurationNs (pre-20% margin, so eff_target_ms / 0.80) when active at 40 FPS, or base_raw_ns.
 static inline uint64_t mali_adpf_ctrl_update(MaliAdpfCtrl *c, bool active_40fps, double gpu_ms,
                                              double rt_cpu_ms, int thermal_status, uint64_t base_raw_ns) {
@@ -481,7 +486,7 @@ static inline uint64_t mali_adpf_ctrl_update(MaliAdpfCtrl *c, bool active_40fps,
         if (c->ring_count != 0 || c->eff_target_ms != 22.0) mali_adpf_ctrl_reset(c);
         return base_raw_ns;
     }
-    if (c->eff_target_ms < 20.5 || c->eff_target_ms > 23.5) c->eff_target_ms = 22.0;
+    if (c->eff_target_ms < MALI_ADPF_FLOOR_MS || c->eff_target_ms > MALI_ADPF_CEIL_MS + 1.0) c->eff_target_ms = 22.0;
     if (c->dwell_frames > 0u) c->dwell_frames--;
 
     // Reject invalid zero samples and >60 ms scene-load / compile hitches from rolling p95.
@@ -497,21 +502,22 @@ static inline uint64_t mali_adpf_ctrl_update(MaliAdpfCtrl *c, bool active_40fps,
         c->relax_streak = 0;
     }
 
-    if (c->ring_count >= 16u) {
+    if (c->ring_count >= 8u) {
         double gp95 = mali_adpf_ring_p95(c->gpu_ring, c->ring_count);
         double rp95 = mali_adpf_ring_p95(c->rt_ring, c->ring_count);
         c->last_gpu_p95_ms = gp95;
         c->last_rt_p95_ms = rp95;
 
-        if (thermal_status >= 1) {
-            // Thermal back-off: arrest DVFS overdrive before hitting TS=2 throttling.
+        if (thermal_status >= 2) {
+            // Thermal back-off: gentle ceiling (20.0 ms) at Moderate (ts=2), full (22.5 ms) at Severe (ts>=3).
             c->tight_streak = 0;
-            double th_ceil = thermal_status >= 2 ? 23.0 : 22.5;
-            if (c->eff_target_ms < th_ceil) {
+            double th_ceil = thermal_status >= 3 ? MALI_ADPF_CEIL_MS : 20.0;
+            uint32_t req = thermal_status >= 3 ? 16u : 24u;
+            if (c->eff_target_ms < th_ceil - 0.01) {
                 c->relax_streak++;
-                if (c->relax_streak >= 16u && c->dwell_frames == 0u) {
-                    double next = c->eff_target_ms + 0.5;
-                    if (next > th_ceil) next = th_ceil;
+                if (c->relax_streak >= req && c->dwell_frames == 0u) {
+                    double next = c->eff_target_ms + 1.0;
+                    if (next > th_ceil || (th_ceil - next) < 0.5) next = th_ceil;
                     c->eff_target_ms = next;
                     c->relax_streak = 0;
                     c->dwell_frames = 40u;  // >= 1.00 s dwell
@@ -520,34 +526,36 @@ static inline uint64_t mali_adpf_ctrl_update(MaliAdpfCtrl *c, bool active_40fps,
             } else {
                 c->relax_streak = 0;
             }
-        } else {
-            bool hot = (gp95 > 24.8) || (rp95 > 22.8);
-            bool cool = (gp95 < 18.5) && (rp95 < 16.5);
+        } else if (gpu_ok && rt_ok) {
+            // ts == 0 (None) or ts == 1 (Light, 38 C SKIN on SM-X730): allow full fast-attack tightening.
+            // Gated on (gpu_ok && rt_ok) so gpu_ms == 0 and >60 ms hitch frames never advance streaks on stale ring data.
+            bool hot = (gp95 > 20.8) || (rp95 > 19.0);
+            bool cool = (gp95 < 14.5) && (rp95 < 14.5);
             if (hot) {
                 c->tight_streak++;
                 c->relax_streak = 0;
-                if (c->tight_streak >= 24u && c->dwell_frames == 0u && c->eff_target_ms > 20.5) {
-                    double next = c->eff_target_ms - 0.5;
-                    if (next < 20.5) next = 20.5;
+                if (c->tight_streak >= 4u && c->dwell_frames == 0u && c->eff_target_ms > MALI_ADPF_FLOOR_MS + 0.01) {
+                    double next = c->eff_target_ms - 2.7;
+                    if (next < MALI_ADPF_FLOOR_MS || (next - MALI_ADPF_FLOOR_MS) < 0.5) next = MALI_ADPF_FLOOR_MS;
                     c->eff_target_ms = next;
                     c->tight_streak = 0;
-                    c->dwell_frames = 60u;  // >= 1.50 s dwell at 40 FPS
+                    c->dwell_frames = 24u;  // 0.60 s attack dwell (hits 16.67 ms in 2 steps)
                     c->retarget_down_count++;
                 }
             } else if (cool) {
                 c->relax_streak++;
                 c->tight_streak = 0;
-                double ceiling = (gp95 < 16.0 && rp95 < 14.0) ? 23.5 : 23.0;
-                if (c->relax_streak >= 60u && c->dwell_frames == 0u && c->eff_target_ms < ceiling) {
-                    double next = c->eff_target_ms + 0.5;
-                    if (next > ceiling) next = ceiling;
+                if (c->relax_streak >= 140u && c->dwell_frames == 0u && c->eff_target_ms < MALI_ADPF_COOL_CEIL_MS - 0.01) {
+                    double next = c->eff_target_ms + 1.0;
+                    if (next > MALI_ADPF_COOL_CEIL_MS || (MALI_ADPF_COOL_CEIL_MS - next) < 0.5)
+                        next = MALI_ADPF_COOL_CEIL_MS;
                     c->eff_target_ms = next;
                     c->relax_streak = 0;
-                    c->dwell_frames = 40u;  // >= 1.00 s dwell on relax
+                    c->dwell_frames = 60u;  // 1.50 s dwell on relax
                     c->retarget_up_count++;
                 }
             } else {
-                // Deadband [18.5 .. 24.8 ms]: zero retargeting, zero OPP-drop hunting.
+                // Wide anti-oscillation deadband [14.5 .. 20.8 ms]: zero relax, zero GED 1196<->884 MHz ping-pong.
                 c->tight_streak = 0;
                 c->relax_streak = 0;
             }
@@ -555,7 +563,6 @@ static inline uint64_t mali_adpf_ctrl_update(MaliAdpfCtrl *c, bool active_40fps,
     }
 
     // Convert effective target (post-20% margin) back to raw targetDurationNs passed to android.c.
-    // Quantize cleanly to 0.5 ms effective (625 us raw) steps.
     uint64_t raw_ns = (uint64_t)((c->eff_target_ms / 0.80) * 1e6 + 0.5);
     return raw_ns ? raw_ns : base_raw_ns;
 }

@@ -18,7 +18,7 @@ extern "C" {
 #endif
 
 #define PRECOMPILE_STATE_MAGIC   "BOTWPC01"
-#define PRECOMPILE_STATE_VERSION 3u  /* 3: S16.2 v3 PSO synth schema + clean pcache reset & honest truncation */
+#define PRECOMPILE_STATE_VERSION 4u  /* 4: S17 v4 3-way PSO synth (SDR_RGBA8 / WCG_RGB10A2 / HDR_FP16) */
 #define PRECOMPILE_STATE_MAX     4
 #define PRECOMPILE_STATE_PATH    "cache/precompile_state.bin"
 
@@ -106,6 +106,7 @@ typedef struct {
     bool pipe_cache_ctrl;
     bool mali_g1_emulate_linear;
     bool fp16_scene;
+    uint8_t target_profile;
     bool classic_roaa;
     bool dyn_vi;
     bool eds;

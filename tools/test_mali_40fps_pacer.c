@@ -394,57 +394,97 @@ static void test_pacer_zora_signed_net_offset(void) {
     assert(p.net_phase_steps == 1);
 }
 
-// Guardrail 2 regression: thermal-aware closed-loop ADPF hysteresis, deadband, backoff, hitch rejection, and dwell.
+// Stage S17.3 regression: anti-oscillation ADPF hysteresis, fast-attack to 16.67 ms across ts=0/1,
+// wide [16.0, 20.8] ms deadband (zero 1196<->884 MHz ping-pong), ts=2/3 thermal backoff, and strict light relax.
 static void test_adpf_closed_loop_ctrl(void) {
     MaliAdpfCtrl c;
     mali_adpf_ctrl_reset(&c);
     const uint64_t base_40 = 27500000ull;  // 22.0 ms effective @ 20% margin
 
-    // 1. Deadband [18.5 .. 24.8 ms]: zero retargets across 100 frames (Korok ~20.8 ms & Zora ~23.5 ms stay calm).
-    for (int i = 0; i < 100; i++) {
-        uint64_t raw = mali_adpf_ctrl_update(&c, true, (i & 1) ? 24.0 : 20.8, 17.2, 0, base_40);
+    // 1. Wide anti-oscillation deadband [16.0 .. 20.8 ms]: zero retargets across 200 frames (18.9 ms S17.2 Korok
+    //    never relaxes into MediaTek GED's 884-988 MHz OPP 24 trap!).
+    for (int i = 0; i < 200; i++) {
+        uint64_t raw = mali_adpf_ctrl_update(&c, true, (i & 1) ? 20.2 : 18.8, 17.2, 0, base_40);
         assert(raw == base_40);
     }
     assert(c.retarget_down_count == 0 && c.retarget_up_count == 0);
     assert(fabs(c.eff_target_ms - 22.0) < 1e-6);
 
-    // 2. Heavy GPU load (25.2 ms > 24.8 ms) when cool (TS=0) with clean stripped CPU (17.0 ms) steps down
-    //    smoothly in -0.5 ms increments with >= 60-frame dwell down to 20.5 ms floor (25.625 ms raw).
+    // 2. Fast-attack tightening (4 frames) on dynamic Korok spike (21.5 ms > 20.8 ms) hits Probe A1's proven
+    //    16.67 ms floor (20.8375 ms raw) in 2 steps across BOTH ts=0 AND Samsung's premature ts=1 (38 C SKIN).
+    mali_adpf_ctrl_reset(&c);
     uint64_t prev_raw = base_40;
-    int last_change_frame = -100;
-    for (int i = 0; i < 360; i++) {
-        uint64_t raw = mali_adpf_ctrl_update(&c, true, 25.2, 17.0, 0, base_40);
+    for (int i = 0; i < 80; i++) {
+        int ts = (i >= 20) ? 1 : 0;  // transitions to Samsung ts=1 mid-attack; MUST still reach 16.67 ms!
+        uint64_t raw = mali_adpf_ctrl_update(&c, true, 21.8, 17.5, ts, base_40);
         if (raw != prev_raw) {
-            assert(i - last_change_frame >= 60);  // >= 1.5 s Binder rate-limit dwell respected
             assert(raw < prev_raw);
-            last_change_frame = i;
             prev_raw = raw;
         }
     }
-    assert(fabs(c.eff_target_ms - 20.5) < 1e-6);
-    assert(prev_raw == 25625000ull);
-    assert(c.retarget_down_count == 3u);
+    assert(fabs(c.eff_target_ms - MALI_ADPF_FLOOR_MS) < 1e-6);
+    assert(c.retarget_down_count == 2u && c.retarget_up_count == 0u);
 
-    // 3. Transient >60 ms scene-load hitch must not destabilize or trigger spurious retargets.
-    uint64_t down_before = c.retarget_down_count;
-    assert(mali_adpf_ctrl_update(&c, true, 95.0, 80.0, 0, base_40) == 25625000ull);
-    assert(c.retarget_down_count == down_before);
+    // 2b. Once tightened to 16.67 ms, staying at S17.2 Korok 18.9 ms @ 1196 MHz MUST hold 16.67 ms with ZERO relax!
+    for (int i = 0; i < 300; i++) {
+        mali_adpf_ctrl_update(&c, true, 18.9, 16.5, 1, base_40);
+    }
+    assert(fabs(c.eff_target_ms - MALI_ADPF_FLOOR_MS) < 1e-6);
+    assert(c.retarget_up_count == 0u);
 
-    // 4. Thermal back-off: when thermal_status == 1 (LIGHT), even with heavy 25.5 ms GPU, controller MUST NOT
-    //    tighten and instead backs off gently (+0.5 ms steps) up to 22.5 ms to arrest thermal runaway.
-    uint64_t up_before = c.retarget_up_count;
+    // 3. Transient >60 ms scene-load hitch & gpu_ms == 0 must not advance streaks on stale ring data.
+    mali_adpf_ctrl_reset(&c);
+    for (int i = 0; i < 10; i++) mali_adpf_ctrl_update(&c, true, 21.5, 17.0, 0, base_40);
+    assert(c.tight_streak == 3u && fabs(c.eff_target_ms - 22.0) < 1e-6);
+    mali_adpf_ctrl_update(&c, true, 95.0, 80.0, 0, base_40);
+    assert(c.tight_streak == 0u && fabs(c.eff_target_ms - 22.0) < 1e-6);
+    for (int i = 0; i < 40; i++) mali_adpf_ctrl_update(&c, true, 0.0, 17.0, 0, base_40);
+    assert(c.retarget_down_count == 0u && fabs(c.eff_target_ms - 22.0) < 1e-6);
+
+    // 3b. CPU-driven tightening (rt_cpu_ms > 19.0 even when GPU is cool).
+    mali_adpf_ctrl_reset(&c);
+    for (int i = 0; i < 80; i++) mali_adpf_ctrl_update(&c, true, 16.0, 19.6, 0, base_40);
+    assert(fabs(c.eff_target_ms - MALI_ADPF_FLOOR_MS) < 1e-6);
+
+    // 4. Thermal back-off: ts == 2 (Moderate, 40 C SKIN) backs off gently to 20.0 ms ceiling (snapping >=0.5ms steps);
+    //    ts >= 3 (Severe, 42 C SKIN) backs off fully to 22.5 ms ceiling.
+    double prev_th = c.eff_target_ms;
     for (int i = 0; i < 320; i++) {
-        mali_adpf_ctrl_update(&c, true, 25.5, 19.0, 1, base_40);
+        mali_adpf_ctrl_update(&c, true, 22.5, 18.0, 2, base_40);
+        if (c.eff_target_ms != prev_th) {
+            assert(c.eff_target_ms - prev_th >= 0.5 - 1e-6);  // never dropped by android.c 500 us filter
+            prev_th = c.eff_target_ms;
+        }
     }
-    assert(c.retarget_down_count == down_before);
+    assert(fabs(c.eff_target_ms - 20.0) < 1e-6);
+    for (int i = 0; i < 240; i++) {
+        mali_adpf_ctrl_update(&c, true, 22.5, 18.0, 3, base_40);
+    }
     assert(fabs(c.eff_target_ms - 22.5) < 1e-6);
-    assert(c.retarget_up_count == up_before + 4u);  // 20.5 -> 22.5 in 0.5 ms steps
 
-    // 5. Light plains (< 16.0 ms GPU, < 14.0 ms CPU, TS=0) relax smoothly in +0.5 ms steps up to 23.5 ms ceiling.
-    for (int i = 0; i < 400; i++) {
-        mali_adpf_ctrl_update(&c, true, 15.2, 13.0, 0, base_40);
+    // 5. Light shrines/plains (< 14.5 ms GPU, < 14.5 ms CPU, TS=0) hold for 140 frames (3.5 s) before relaxing
+    //    smoothly up to MALI_ADPF_COOL_CEIL_MS (20.0 ms < 20.8 ms hot threshold -> zero setpoint inversion).
+    mali_adpf_ctrl_reset(&c);
+    for (int i = 0; i < 80; i++) mali_adpf_ctrl_update(&c, true, 22.0, 17.5, 0, base_40);
+    assert(fabs(c.eff_target_ms - MALI_ADPF_FLOOR_MS) < 1e-6);
+    for (int i = 0; i < 100; i++) mali_adpf_ctrl_update(&c, true, 13.5, 11.0, 0, base_40);
+    assert(fabs(c.eff_target_ms - MALI_ADPF_FLOOR_MS) < 1e-6);  // < 140 frames -> no premature relax
+    for (int i = 0; i < 1200; i++) mali_adpf_ctrl_update(&c, true, 13.5, 11.0, 0, base_40);
+    assert(fabs(c.eff_target_ms - MALI_ADPF_COOL_CEIL_MS) < 1e-6);
+
+    // 5b. Closed-loop MediaTek GED OPP-drop simulation (1196 -> 884 MHz = 1.353x) across 13.5..19.5 ms scenes:
+    //     MUST converge with zero limit-cycle oscillation!
+    for (double base_gpu = 13.5; base_gpu <= 19.6; base_gpu += 0.5) {
+        mali_adpf_ctrl_reset(&c);
+        c.eff_target_ms = MALI_ADPF_FLOOR_MS;
+        uint64_t down0 = 0, up0 = 0;
+        for (int f = 0; f < 1600; f++) {
+            double g = (c.eff_target_ms <= 19.5) ? base_gpu : (base_gpu * 1.353);
+            mali_adpf_ctrl_update(&c, true, g, 12.0, 0, base_40);
+            if (f == 800) { down0 = c.retarget_down_count; up0 = c.retarget_up_count; }
+        }
+        assert(c.retarget_down_count == down0 && c.retarget_up_count == up0);  // steady state: 0 oscillation!
     }
-    assert(fabs(c.eff_target_ms - 23.5) < 1e-6);
 
     // 6. Leaving 40 FPS (menu/30 FPS) resets cleanly to base_raw_ns.
     assert(mali_adpf_ctrl_update(&c, false, 15.0, 12.0, 0, 25000000ull) == 25000000ull);

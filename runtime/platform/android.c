@@ -2250,7 +2250,8 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                 last_retarget_ns[0] = now_rt;
             }
         }
-        if (gpu_ns && wd) {
+        static int wd_fail_streak;
+        if (gpu_ns && wd && wd_fail_streak < 3) {
             int64_t now = (int64_t)plat_now_ns(), cpu = (int64_t)(work_ns ? work_ns : 1), gpu = (int64_t)gpu_ns;
             wd_start(wd, now - (cpu > gpu ? cpu : gpu));
             wd_total(wd, cpu > gpu ? cpu : gpu);
@@ -2258,16 +2259,20 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             wd_gpu(wd, gpu);
             int r = report2(session[0], wd);
             if (r != 0) {
+                wd_fail_streak++;
                 s_errors++;
                 s_last_error = r;
                 static bool told;
                 if (!told) { told = true; LOG("[android] performance hint with GPU: error %d\n", r); }
             } else {
+                wd_fail_streak = 0;
                 return;
             }
         }
-        if (work_ns) {
-            int r = report(session[0], (int64_t)work_ns);
+        if (work_ns || gpu_ns) {
+            uint64_t eff_work = gpu_ns > work_ns ? gpu_ns : work_ns;
+            s_work_ms = (float)eff_work / 1e6f;
+            int r = report(session[0], (int64_t)eff_work);
             if (r != 0) {
                 s_errors++;
                 s_last_error = r;
@@ -2295,18 +2300,21 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
             if (r != 0) { s_errors++; s_last_error = r; }
             target[slot] = target_ns;
         }
-        if (slot == 0 && gpu_ns && wd) {
+        static int wd_split_fail_streak;
+        if (slot == 0 && gpu_ns && wd && wd_split_fail_streak < 3) {
             int64_t now = (int64_t)plat_now_ns(), cpu = (int64_t)(work_ns ? work_ns : 1), gpu = (int64_t)gpu_ns;
             wd_start(wd, now - (cpu > gpu ? cpu : gpu));
             wd_total(wd, cpu > gpu ? cpu : gpu);
             wd_cpu(wd, cpu);
             wd_gpu(wd, gpu);
             int r = report2(session[slot], wd);
-            if (r != 0) { s_errors++; s_last_error = r; }
-            else return;
+            if (r != 0) { wd_split_fail_streak++; s_errors++; s_last_error = r; }
+            else { wd_split_fail_streak = 0; return; }
         }
-        if (work_ns) {
-            int r = report(session[slot], (int64_t)work_ns);
+        if (work_ns || (slot == 0 && gpu_ns)) {
+            uint64_t eff_work = (slot == 0 && gpu_ns > work_ns) ? gpu_ns : work_ns;
+            if (slot == 0) s_work_ms = (float)eff_work / 1e6f;
+            int r = report(session[slot], (int64_t)eff_work);
             if (r != 0) { s_errors++; s_last_error = r; }
         }
     }

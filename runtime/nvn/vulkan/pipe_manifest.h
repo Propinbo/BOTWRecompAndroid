@@ -64,7 +64,7 @@ typedef struct {
 
 typedef struct {
     PipeManifestEnv env;
-    uint32_t cur_epoch;
+    _Atomic uint32_t cur_epoch;
     char path[256];
     pthread_mutex_t lock;
     pthread_mutex_t save_lock;

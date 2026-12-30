@@ -373,18 +373,40 @@ static inline uint8_t vk_select_hdr_surface_format(const VkSurfaceFormatKHR *fmt
     return vk_select_display_surface_format(fmts, nf, want_mode, 0, has_colorspace_ext, panel_hdr, out_sf);
 }
 
+enum {
+    VK_RT_PROMOTE_NONE    = 0, /* Keep guest format (8-bit SDR Rec.709, or non-display offscreen UI) */
+    VK_RT_PROMOTE_FP16    = 1, /* 64-bit RGBA16F (HDR10 linear carrier, or legacy WCG SDR rollback) */
+    VK_RT_PROMOTE_RGB10A2 = 2, /* 32-bit A2B10G10R10_UNORM (S17.2 10-bit SDR Display P3 fast carrier) */
+};
+
+static inline int vk_hdr_rt_target_mode(bool hdr_active, bool wcg_sdr_active, bool wcg_sdr_10bit_rt,
+                                        bool fp16_ok, bool rgb10_ok, bool depthfmt, uint8_t target,
+                                        uint32_t depth, uint32_t layers, uint32_t samples,
+                                        uint32_t flags, uint32_t nvn_fmt, uint8_t rs_group,
+                                        bool *is_display_0x25_out) {
+    if (is_display_0x25_out) *is_display_0x25_out = false;
+    if ((!hdr_active && !wcg_sdr_active) || depthfmt || target != 1 || depth != 1 || layers != 1 || samples > 1)
+        return VK_RT_PROMOTE_NONE;
+    bool is_disp = ((flags & 1u) != 0u) && nvn_fmt == 0x25u;
+    bool is_rgb10 = (rs_group != 0u) && ((flags & 9u) != 0u) && nvn_fmt == 0x3Du;
+    if (!is_disp && !is_rgb10) return VK_RT_PROMOTE_NONE;
+    if (!hdr_active && wcg_sdr_active && wcg_sdr_10bit_rt && rgb10_ok) {
+        /* 10-bit SDR Display P3 ([0..1]): keep 0x3D native RGB10A2 and promote ONLY final display 0x25
+         * (flags & 1) to 32-bit RGB10A2 (non-display offscreen UI buffers stay RGBA8_UNORM w/ 8-bit alpha). */
+        if (is_display_0x25_out) *is_display_0x25_out = is_disp;
+        return VK_RT_PROMOTE_RGB10A2;
+    }
+    if (!fp16_ok) return VK_RT_PROMOTE_NONE;
+    if (is_display_0x25_out) *is_display_0x25_out = is_disp;
+    return VK_RT_PROMOTE_FP16;
+}
+
 static inline bool vk_hdr_promote_rt_target(bool hdr_active, bool fp16_ok, bool depthfmt, uint8_t target,
                                             uint32_t depth, uint32_t layers, uint32_t samples,
                                             uint32_t flags, uint32_t nvn_fmt, uint8_t rs_group,
                                             bool *is_display_0x25_out) {
-    if (is_display_0x25_out) *is_display_0x25_out = false;
-    if (!hdr_active || !fp16_ok || depthfmt || target != 1 || depth != 1 || layers != 1 || samples > 1) return false;
-    if ((flags & 1u) && nvn_fmt == 0x25u) {
-        if (is_display_0x25_out) *is_display_0x25_out = true;
-        return true;
-    }
-    if (rs_group != 0 && (flags & 9u) && nvn_fmt == 0x3Du) return true;
-    return false;
+    return vk_hdr_rt_target_mode(hdr_active, false, false, fp16_ok, false, depthfmt, target, depth, layers,
+                                 samples, flags, nvn_fmt, rs_group, is_display_0x25_out) == VK_RT_PROMOTE_FP16;
 }
 
 // Identify BOTW sun shadow cascade array (896x896 D16 x 3 layers) and its gather downsample (448x448 R16 x 3 layers).

@@ -161,7 +161,9 @@ bool pipe_manifest_open(PipeManifest *m, const char *path, const PipeManifestEnv
                                     hdr.reserved_flags == env->reserved_flags &&
                                     hdr.trsw_perf == env->trsw_perf &&
                                     memcmp(hdr.cache_uuid, env->cache_uuid, 16) == 0);
-            bool want_fp16 = (env->reserved_flags & 4u) != 0;
+            PsoTargetProfile want_tp = (env->reserved_flags & 4u) ? PSO_TARGET_HDR_FP16
+                                     : (env->reserved_flags & 8u) ? PSO_TARGET_WCG_RGB10A2
+                                                                  : PSO_TARGET_SDR_RGBA8;
             bool want_roaa = (env->vk_flags & 32u) != 0;
             bool want_eds3_dc = (env->vk_flags & 128u) != 0;
             /* Compatible across HDR/ROAA/EDS3-depth-clamp toggles as long as dyn_vi/eds/eds2/eds3_blend/eds3_poly_a2c match. */
@@ -178,7 +180,7 @@ bool pipe_manifest_open(PipeManifest *m, const char *path, const PipeManifestEnv
                     memcpy(&r, buf + (size_t)i * rec_disk_sz, rec_disk_sz);
                     if (!r.vs_spv_hash || !r.fs_spv_hash) continue;
                     if (!same_driver_cfg) {
-                        pso_synth_rehydrate_record(&r, want_fp16, want_roaa, want_eds3_dc, env->baked_size);
+                        pso_synth_rehydrate_record_ex(&r, want_tp, want_roaa, want_eds3_dc, env->baked_size);
                         r.compiled_epoch = 0; /* force re-prewarm after driver/config change */
                     }
                     pm_append_locked(m, &r);
@@ -476,7 +478,9 @@ void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env) {
         pthread_mutex_unlock(&m->lock);
         return;
     }
-    bool want_fp16 = (env->reserved_flags & 4u) != 0;
+    PsoTargetProfile want_tp = (env->reserved_flags & 4u) ? PSO_TARGET_HDR_FP16
+                             : (env->reserved_flags & 8u) ? PSO_TARGET_WCG_RGB10A2
+                                                          : PSO_TARGET_SDR_RGBA8;
     bool want_roaa = (env->vk_flags & 32u) != 0;
     bool want_eds3_dc = (env->vk_flags & 128u) != 0;
     m->env = *env;
@@ -490,7 +494,7 @@ void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env) {
     size_t mask = m->idx_cap ? (m->idx_cap - 1u) : 0u;
     for (uint32_t i = 0; i < m->count; i++) {
         PipeManifestRec r = m->recs[i];
-        pso_synth_rehydrate_record(&r, want_fp16, want_roaa, want_eds3_dc, env->baked_size);
+        pso_synth_rehydrate_record_ex(&r, want_tp, want_roaa, want_eds3_dc, env->baked_size);
         r.compiled_epoch = 0;
         uint64_t h = pm_rec_hash(r.vs_spv_hash, r.fs_spv_hash, r.baked, env->baked_size);
         bool dup = false;
@@ -501,6 +505,9 @@ void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env) {
                 if (m->idx_hash[pos] == h && m->recs[si].vs_spv_hash == r.vs_spv_hash &&
                     m->recs[si].fs_spv_hash == r.fs_spv_hash &&
                     memcmp(m->recs[si].baked, r.baked, env->baked_size) == 0) {
+                    if ((r.flags & PM_FLAG_TIER_MASK) == PM_FLAG_TIER_LIVE)
+                        m->recs[si].flags = (m->recs[si].flags & ~PM_FLAG_TIER_MASK) | PM_FLAG_TIER_LIVE;
+                    m->recs[si].flags |= (r.flags & (PM_FLAG_HDR_OUT_BIT | PM_FLAG_HDR_RGB10_BIT | PM_FLAG_HDR_RT_MASK));
                     dup = true;
                     break;
                 }
@@ -554,7 +561,8 @@ void vk_pipe_manifest_record_live_ex(uint64_t vs_spv_hash, uint64_t fs_spv_hash,
     if (!atomic_load_explicit(&g_pipe_manifest.open_ok, memory_order_acquire)) return;
     /* Guardrail #2: live-built pipelines are already in active g_vk.pcache -> stamp cur_epoch! */
     pipe_manifest_record_ex(&g_pipe_manifest, vs_spv_hash, fs_spv_hash, vs_nwords, fs_nwords,
-                            baked, baked_size, g_pipe_manifest.cur_epoch, flags | PM_FLAG_TIER_LIVE);
+                            baked, baked_size, atomic_load_explicit(&g_pipe_manifest.cur_epoch, memory_order_acquire),
+                            flags | PM_FLAG_TIER_LIVE);
 }
 
 void vk_pipe_manifest_record_live(uint64_t vs_spv_hash, uint64_t fs_spv_hash, uint32_t vs_nwords,

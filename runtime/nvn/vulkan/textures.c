@@ -605,30 +605,41 @@ void renderer_set_ssao_scale(float half_sx, float half_sy, float q_sx, float q_s
 }
 uint64_t renderer_present_count(void);
 static bool format_supports(VkFormat f, VkFormatFeatureFlags want);
-static bool tex_want_hdr_fp16(const NvnTexture *t, uint8_t rs_group, bool *is_display_0x25_out) {
-    if ((!g_vk.hdr_active && !g_vk.wcg_sdr_active) || !t) return false;
+static int tex_rt_promote_mode(const NvnTexture *t, uint8_t rs_group, bool *is_display_0x25_out) {
+    if (is_display_0x25_out) *is_display_0x25_out = false;
+    if ((!g_vk.hdr_active && !g_vk.wcg_sdr_active) || !t) return VK_RT_PROMOTE_NONE;
     bool depthfmt = renderer_format_is_depth(t->format);
-    if (depthfmt || (t->format != 0x3Du && t->format != 0x25u)) return false;
-    static VkPhysicalDevice fp16_phys;
-    static bool fp16_ok;
-    if (fp16_phys != g_vk.phys) {
-        fp16_phys = g_vk.phys;
+    if (depthfmt || (t->format != 0x3Du && t->format != 0x25u)) return VK_RT_PROMOTE_NONE;
+    static VkPhysicalDevice cap_phys;
+    static bool fp16_ok, rgb10_ok;
+    if (cap_phys != g_vk.phys) {
+        cap_phys = g_vk.phys;
         fp16_ok = format_supports(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
                   format_supports(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+        rgb10_ok = format_supports(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+                   format_supports(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) &&
+                   format_supports(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+                   format_supports(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                   format_supports(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_FEATURE_BLIT_DST_BIT);
     }
     uint32_t layers = (t->target == 4 || t->target == 6 || t->target == 8 || t->target == 9) ? (t->depth ? t->depth : 1) : 1;
     uint32_t depth = t->target == 2 ? (t->depth ? t->depth : 1) : 1;
     uint32_t samples = t->samples > 1 ? t->samples : 1;
-    return vk_hdr_promote_rt_target(true, fp16_ok, false, (uint8_t)t->target, depth, layers, samples,
-                                    t->flags, t->format, rs_group, is_display_0x25_out);
+    return vk_hdr_rt_target_mode(g_vk.hdr_active, g_vk.wcg_sdr_active, g_vk.wcg_sdr_10bit_rt, fp16_ok, rgb10_ok,
+                                 false, (uint8_t)t->target, depth, layers, samples, t->flags, t->format, rs_group,
+                                 is_display_0x25_out);
 }
 static bool rs_stale(const NvnTexture *t, const TexBackend *b) {
     if (b->rs_group && (b->sx != g_rs[b->rs_group][0] || b->sy != g_rs[b->rs_group][1]))
         return true;
-    bool fp16_scene = g_vk.hdr_active || g_vk.wcg_sdr_active;
-    if (!fp16_scene && !b->hdr_fp16_rt) return false;
-    if (b->hdr_fp16_failed && fp16_scene) return false;
-    return b->hdr_fp16_rt != tex_want_hdr_fp16(t, b->rs_group, NULL);
+    bool wcg_any = g_vk.hdr_active || g_vk.wcg_sdr_active;
+    if (!wcg_any && !b->hdr_fp16_rt && !b->wcg_sdr_rgb10_rt) return false;
+    int want = tex_rt_promote_mode(t, b->rs_group, NULL);
+    if (want && b->rt_promo_failed == (uint8_t)want) return false;
+    int have = b->hdr_fp16_rt ? VK_RT_PROMOTE_FP16
+             : b->wcg_sdr_rgb10_rt ? VK_RT_PROMOTE_RGB10A2
+             : VK_RT_PROMOTE_NONE;
+    return have != want;
 }
 
 // Which scale a texture takes (RS_*): the game's screen-sized targets are 16:9 2D images or 2D arrays (BOTW renders
@@ -889,10 +900,13 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     (void)bc_am;
 #endif
     bool is_disp_0x25 = false;
-    b->hdr_fp16_rt = tex_want_hdr_fp16(t, b->rs_group, &is_disp_0x25);
-    b->promoted_linear_rt = is_disp_0x25;
+    int rt_promo = tex_rt_promote_mode(t, b->rs_group, &is_disp_0x25);
+    b->hdr_fp16_rt = (rt_promo == VK_RT_PROMOTE_FP16);
+    b->wcg_sdr_rgb10_rt = (rt_promo == VK_RT_PROMOTE_RGB10A2);
+    b->promoted_linear_rt = (b->hdr_fp16_rt || b->wcg_sdr_rgb10_rt) && is_disp_0x25;
     b->linear_srgb = false;
     if (b->hdr_fp16_rt) vf = VK_FORMAT_R16G16B16A16_SFLOAT;
+    else if (b->wcg_sdr_rgb10_rt) vf = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     if (astc_used) {
         const FormatInfo *fi = t->layout.fmt;
         b->astc_bw = fi->bw;
@@ -978,8 +992,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, ci.pNext = NULL, b->fixed_fmt = false, b->view_alt = VK_FORMAT_UNDEFINED;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));
         depthfmt = false;
-        if (b->hdr_fp16_rt) b->hdr_fp16_failed = true;
+        if (rt_promo) b->rt_promo_failed = (uint8_t)rt_promo;
         b->hdr_fp16_rt = false;
+        b->wcg_sdr_rgb10_rt = false;
         b->promoted_linear_rt = false;
         b->linear_srgb = false;
         b->astc_bw = b->astc_bh = 0;
@@ -1175,9 +1190,10 @@ static void destroy_image(TexBackend *b) {
     b->wgen = 0;
     b->full_wgen = 0;
     b->hdr_fp16_rt = false;
+    b->wcg_sdr_rgb10_rt = false;
     b->promoted_linear_rt = false;
     b->linear_srgb = false;
-    b->hdr_fp16_failed = false;
+    b->rt_promo_failed = 0;
 }
 
 // Live game textures: an in-place reboot (vk_textures_reset) destroys them all.
@@ -1437,7 +1453,7 @@ static void upload_pending(TexBackend *b) {
         }
     }
 #endif
-    bool need_conv = b->hdr_fp16_rt && b->format != VK_FORMAT_R8G8B8A8_UNORM;
+    bool need_conv = (b->hdr_fp16_rt || b->wcg_sdr_rgb10_rt) && b->format != VK_FORMAT_R8G8B8A8_UNORM;
     if (scaled || need_conv) {
         upload_scaled(cb, b, s, rg, w, h, need_conv ? VK_FORMAT_R8G8B8A8_UNORM : b->format);
         if (b->promoted_linear_rt) b->linear_srgb = false;
@@ -1864,10 +1880,11 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     b->uploaded = true;
     if (tracked) b->full_wgen = now;
     undiscard(b);
+    bool rt_fmt_conv = b->hdr_fp16_rt || (b->wcg_sdr_rgb10_rt && b->format != mf.vf);
 #ifdef __ANDROID__
-    if (b->format != mf.vf && !b->astc_bw && !b->bc_vf && !b->hdr_fp16_rt) return false;  // unsupported format: nothing sensible to copy
+    if (b->format != mf.vf && !b->astc_bw && !b->bc_vf && !rt_fmt_conv) return false;  // unsupported format: nothing sensible to copy
 #else
-    if (b->format != mf.vf && !b->astc_bw && !b->hdr_fp16_rt) return false;  // unsupported format: nothing sensible to copy
+    if (b->format != mf.vf && !b->astc_bw && !rt_fmt_conv) return false;  // unsupported format: nothing sensible to copy
 #endif
     uint64_t bench_upload_start = bench_clock();
     VkCommandBuffer cb;
@@ -2001,9 +2018,9 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
                                     .imageExtent = {w, b->base_type == VK_IMAGE_VIEW_TYPE_1D || b->base_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? 1 : hh,
                                                     b->depth > 1 ? d : 1}};
             if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) continue;  // packed D/S: no CPU layout
-            if ((b->scalable || b->hdr_fp16_rt) && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && b->depth == 1 &&
-                (b->hdr_fp16_rt || l.w != level_w(b, il) || l.h != level_h(b, il))) {
-                upload_scaled(cb, b, s, rg, l.w, l.h, b->hdr_fp16_rt ? mf.vf : b->format);
+            if ((b->scalable || rt_fmt_conv) && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && b->depth == 1 &&
+                (rt_fmt_conv || l.w != level_w(b, il) || l.h != level_h(b, il))) {
+                upload_scaled(cb, b, s, rg, l.w, l.h, rt_fmt_conv ? mf.vf : b->format);
                 if (b->promoted_linear_rt) b->linear_srgb = false;
                 continue;
             }

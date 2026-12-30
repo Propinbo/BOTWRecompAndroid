@@ -211,8 +211,15 @@ bool pso_synth_validate_rec(const PipeManifestRec *rec, const PsoSynthProfile *p
     return true;
 }
 
-bool pso_synth_rehydrate_record(PipeManifestRec *rec, bool fp16_scene, bool classic_roaa,
-                                bool eds3_depth_clamp, uint32_t baked_size) {
+static PsoTargetProfile pso_resolve_target_profile(const PsoSynthProfile *prof) {
+    if (!prof) return PSO_TARGET_SDR_RGBA8;
+    if (prof->target_profile == PSO_TARGET_WCG_RGB10A2) return PSO_TARGET_WCG_RGB10A2;
+    if (prof->target_profile == PSO_TARGET_HDR_FP16 || prof->fp16_scene) return PSO_TARGET_HDR_FP16;
+    return PSO_TARGET_SDR_RGBA8;
+}
+
+bool pso_synth_rehydrate_record_ex(PipeManifestRec *rec, PsoTargetProfile target_profile, bool classic_roaa,
+                                   bool eds3_depth_clamp, uint32_t baked_size) {
     if (!rec || baked_size < sizeof(PsoBakedPipeKey) || baked_size > PIPE_MANIFEST_BAKED_MAX) return false;
     PsoBakedPipeKey bk;
     memset(&bk, 0, sizeof bk);
@@ -225,14 +232,27 @@ bool pso_synth_rehydrate_record(PipeManifestRec *rec, bool fp16_scene, bool clas
     if (is_hdr_out || is_hdr_rgb10) {
         for (uint32_t i = 0; i < bk.ncolor && i < 8u; i++) {
             if (!((hdr_mask >> i) & 1u)) continue;
-            /* Only RS_OUT (0x25 RGBA8_UNORM) and display/post RGB10A2 (0x3D) promote to RGBA16F under HDR10/SDR-P3;
+            /* RS_OUT (0x25): RGBA8 (SDR) <-> A2B10G10R10 (10-bit SDR P3) <-> RGBA16F (HDR10).
+             * Post RGB10A2 (0x3D): A2B10G10R10 (SDR & 10-bit SDR P3) <-> RGBA16F (HDR10).
              * B10G11R11_UFLOAT (0x3F RS_SCENE) and native RGBA16F lighting RTs are never mutated. */
-            VkFormat sdr_fmt = (i == 0 && is_hdr_rgb10) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
-                                                        : VK_FORMAT_R8G8B8A8_UNORM;
-            VkFormat want = fp16_scene ? VK_FORMAT_R16G16B16A16_SFLOAT : sdr_fmt;
-            if ((bk.color[i] == sdr_fmt || bk.color[i] == VK_FORMAT_R16G16B16A16_SFLOAT) && bk.color[i] != want) {
-                bk.color[i] = want;
-                changed = true;
+            if (i == 0 && is_hdr_rgb10) {
+                VkFormat want = (target_profile == PSO_TARGET_HDR_FP16) ? VK_FORMAT_R16G16B16A16_SFLOAT
+                                                                        : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+                if ((bk.color[i] == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                     bk.color[i] == VK_FORMAT_R16G16B16A16_SFLOAT) && bk.color[i] != want) {
+                    bk.color[i] = want;
+                    changed = true;
+                }
+            } else if (is_hdr_out) {
+                VkFormat want = (target_profile == PSO_TARGET_HDR_FP16)    ? VK_FORMAT_R16G16B16A16_SFLOAT
+                              : (target_profile == PSO_TARGET_WCG_RGB10A2) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                                                                           : VK_FORMAT_R8G8B8A8_UNORM;
+                if ((bk.color[i] == VK_FORMAT_R8G8B8A8_UNORM ||
+                     bk.color[i] == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                     bk.color[i] == VK_FORMAT_R16G16B16A16_SFLOAT) && bk.color[i] != want) {
+                    bk.color[i] = want;
+                    changed = true;
+                }
             }
         }
     }
@@ -251,6 +271,12 @@ bool pso_synth_rehydrate_record(PipeManifestRec *rec, bool fp16_scene, bool clas
         rec->compiled_epoch = 0; /* force delta re-bake for new profile */
     }
     return changed;
+}
+
+bool pso_synth_rehydrate_record(PipeManifestRec *rec, bool fp16_scene, bool classic_roaa,
+                                bool eds3_depth_clamp, uint32_t baked_size) {
+    return pso_synth_rehydrate_record_ex(rec, fp16_scene ? PSO_TARGET_HDR_FP16 : PSO_TARGET_SDR_RGBA8,
+                                         classic_roaa, eds3_depth_clamp, baked_size);
 }
 
 uint32_t pso_synth_budget_from_pcache_limit(size_t pcache_limit_bytes) {
@@ -362,11 +388,15 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
     if (!m || !prof || !out_recs || !max_out || !m->vs_spv_hash || !m->fs_spv_hash) return 0;
 
     uint32_t cnt = 0;
-    /* RS_SCENE (0x3F B10G11R11_UFLOAT) is NEVER promoted to RGBA16F by vk_hdr_promote_rt_target();
-     * only RS_OUT (0x25 RGBA8_UNORM) and post-tonemap RGB10A2 (0x3D) promote to RGBA16F under HDR10/SDR-P3. */
+    /* RS_SCENE (0x3F B10G11R11_UFLOAT) is NEVER promoted; RS_OUT (0x25) uses RGBA8 (SDR Rec.709),
+     * A2B10G10R10_UNORM (10-bit SDR Display P3 S17.2), or RGBA16F (HDR10); post 0x3D uses RGB10A2 or RGBA16F. */
+    PsoTargetProfile tp = pso_resolve_target_profile(prof);
     VkFormat scene_fmt = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-    VkFormat out_fmt   = prof->fp16_scene ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
-    VkFormat rgb10_fmt = prof->fp16_scene ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    VkFormat out_fmt   = (tp == PSO_TARGET_HDR_FP16)    ? VK_FORMAT_R16G16B16A16_SFLOAT
+                       : (tp == PSO_TARGET_WCG_RGB10A2) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                                                        : VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat rgb10_fmt = (tp == PSO_TARGET_HDR_FP16) ? VK_FORMAT_R16G16B16A16_SFLOAT
+                                                     : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     VkFormat d32       = VK_FORMAT_D32_SFLOAT;
     VkFormat d16       = VK_FORMAT_D16_UNORM;
     VkFormat undef     = VK_FORMAT_UNDEFINED;
@@ -415,8 +445,8 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
                           VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_OUT_BIT, out_recs, &cnt, max_out);
         emit_candidate_ex(m, prof, 1, c, undef, undef, PSO_BLEND_ADD, false,
                           VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_OUT_BIT, out_recs, &cnt, max_out);
-        if (prof->fp16_scene) {
-            /* Non-display UI/icon/minimap offscreen targets remain RGBA8_UNORM even under HDR10/SDR-P3. */
+        if (tp != PSO_TARGET_SDR_RGBA8) {
+            /* Non-display UI/icon/minimap offscreen targets remain RGBA8_UNORM (8-bit alpha) even under HDR10/SDR-P3. */
             c[0] = VK_FORMAT_R8G8B8A8_UNORM;
             emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
                            VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
@@ -425,6 +455,8 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
             emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_UI_MAX, false,
                            VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
             emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ALPHA_MAX, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+            emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_ADD, false,
                            VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
         }
         return cnt;
@@ -588,10 +620,16 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
         c[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
         emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[3]: RGBA8 depthless opaque (#4 AGL pass: post/HUD/shadow masks). */
-        c[0] = VK_FORMAT_R8G8B8A8_UNORM;
-        emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
-                       VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        /* batch[3]: Primary display/post output target (Wave B priority: RGB10A2 under WCG SDR, RGBA8 otherwise). */
+        if (tp == PSO_TARGET_WCG_RGB10A2) {
+            c[0] = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            emit_candidate_ex(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                              VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_OUT_BIT, out_recs, &cnt, max_out);
+        } else {
+            c[0] = VK_FORMAT_R8G8B8A8_UNORM;
+            emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        }
         /* batch[4]: R16_UNORM depthless opaque (#5 AGL pass: shadow gather / height / AO). */
         c[0] = VK_FORMAT_R16_UNORM;
         emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
@@ -606,8 +644,12 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
         emit_candidate(m, prof, 1, c, d32, undef, PSO_BLEND_ALPHA_Z, false,
                        VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
-        /* batch[8]: RGB10A2 depthless opaque (always emit non-display RGB10A2 even under HDR10/P3!). */
-        if (!prof->fp16_scene) {
+        /* batch[8]: Secondary post target (RGBA8 offscreen under WCG SDR; RGB10A2 0x3D under SDR/HDR10). */
+        if (tp == PSO_TARGET_WCG_RGB10A2) {
+            c[0] = VK_FORMAT_R8G8B8A8_UNORM;
+            emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
+                           VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        } else if (tp != PSO_TARGET_HDR_FP16) {
             c[0] = rgb10_fmt;
             emit_candidate_ex(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
                               VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_RGB10_BIT, out_recs, &cnt, max_out);
@@ -615,6 +657,14 @@ uint32_t pso_synth_emit_for_pair(const PsoShaderMeta *m, const PsoSynthProfile *
             c[0] = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
             emit_candidate(m, prof, 1, c, undef, undef, PSO_BLEND_OPAQUE, false,
                            VK_RP_ROAA_NONE, 0, 0, out_recs, &cnt, max_out);
+        }
+        /* Under WCG_RGB10A2, emit blended depthless RGB10A2 variants for fades/vignettes/composite passes on RS_OUT. */
+        if (tp == PSO_TARGET_WCG_RGB10A2) {
+            c[0] = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            emit_candidate_ex(m, prof, 1, c, undef, undef, PSO_BLEND_ALPHA, false,
+                              VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_OUT_BIT, out_recs, &cnt, max_out);
+            emit_candidate_ex(m, prof, 1, c, undef, undef, PSO_BLEND_ADD, false,
+                              VK_RP_ROAA_NONE, 0, 0x1u, PM_FLAG_HDR_OUT_BIT, out_recs, &cnt, max_out);
         }
         /* batch[9..11]: R16F depthless, R16F + D32F opaque/add, R32F + D32F. */
         c[0] = VK_FORMAT_R16_SFLOAT;

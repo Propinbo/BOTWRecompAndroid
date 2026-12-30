@@ -2027,13 +2027,38 @@ static void create_swapchain(void) {
     g_vk.hdr_swapchain_kind = hdr_kind;
     g_vk.hdr_active = (hdr_kind == VK_HDR_SC_HDR10_PQ || hdr_kind == VK_HDR_SC_SCRGB);
     g_vk.wcg_sdr_active = (hdr_kind == VK_HDR_SC_SDR_P3);
+    {
+        static int s_wcg10_env = -2;
+        if (s_wcg10_env == -2) {
+            const char *we = getenv("LARECOMP_WCG_SDR_10BIT_RT");
+            s_wcg10_env = (we && *we) ? (atoi(we) != 0 ? 1 : 0) : 1;
+        }
+        bool rgb10_ok = false;
+        if (g_vk.wcg_sdr_active && !g_vk.hdr_active && s_wcg10_env != 0 && g_vk.phys) {
+            VkFormatProperties fp10;
+            vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &fp10);
+            VkFormatFeatureFlags need10 = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                          VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                          VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                          VK_FORMAT_FEATURE_BLIT_DST_BIT;
+            rgb10_ok = (fp10.optimalTilingFeatures & need10) == need10;
+        }
+        g_vk.wcg_sdr_10bit_rt = rgb10_ok;
+    }
+#ifdef __ANDROID__
+    {
+        extern void vk_exec_sync_pipe_manifest(void);
+        vk_exec_sync_pipe_manifest();
+    }
+#endif
     g_vk.sc_extent = ext;
     float pw = vk_hdr_resolve_paper_white(true);
     float peak = vk_hdr_effective_peak(pw, want_hdr_mode);
     vk_apply_hdr_metadata(pw, peak);
     vk_imgui_backend_refresh();
-    LOG("[vk-hdr] mode=%d gamut=%d active=%d wcg_sdr=%d kind=%u fmt=%d cs=%d paper_white=%.0f peak=%.0f md_peak=%.0f sdr_ratio=%.2f metadata=%d ext_cs=%d fmts=%u\n",
-        want_hdr_mode, want_gamut, g_vk.hdr_active ? 1 : 0, g_vk.wcg_sdr_active ? 1 : 0, (unsigned)hdr_kind,
+    LOG("[vk-hdr] mode=%d gamut=%d active=%d wcg_sdr=%d wcg_10bit_rt=%d kind=%u fmt=%d cs=%d paper_white=%.0f peak=%.0f md_peak=%.0f sdr_ratio=%.2f metadata=%d ext_cs=%d fmts=%u\n",
+        want_hdr_mode, want_gamut, g_vk.hdr_active ? 1 : 0, g_vk.wcg_sdr_active ? 1 : 0, g_vk.wcg_sdr_10bit_rt ? 1 : 0, (unsigned)hdr_kind,
         (int)sf.format, (int)sf.colorSpace, pw, peak, s_hdr_applied_md_peak, sdr_ratio,
         (g_vk.ext_hdr_metadata && vk_hdr_metadata_env_enabled()) ? 1 : 0, g_vk.ext_swapchain_colorspace ? 1 : 0, nf);
 #ifdef __ANDROID__

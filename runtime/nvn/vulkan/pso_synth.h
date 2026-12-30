@@ -18,8 +18,15 @@
 extern "C" {
 #endif
 
-#define PSO_SYNTH_VERSION 3u
+#define PSO_SYNTH_VERSION 4u
 #define PSO_SYNTH_MAX_PER_PAIR 32u
+
+/* Video output target format profile (strictly distinguishes 8-bit Rec.709, 32-bit RGB10A2 P3, and 64-bit HDR10). */
+typedef enum {
+    PSO_TARGET_SDR_RGBA8   = 0, /* 8-bit SDR Rec.709: 0x25=RGBA8_UNORM, 0x3D=A2B10G10R10_UNORM */
+    PSO_TARGET_WCG_RGB10A2 = 1, /* 10-bit SDR Display P3 (S17.2): 0x25=A2B10G10R10_UNORM, 0x3D=A2B10G10R10_UNORM */
+    PSO_TARGET_HDR_FP16    = 2, /* HDR10 or legacy FP16 WCG: 0x25=RGBA16F, 0x3D=RGBA16F */
+} PsoTargetProfile;
 
 /* Archive-origin pass classification roles (strictly structural container categories, zero Nintendo IP). */
 typedef enum {
@@ -38,18 +45,19 @@ enum {
     PM_FLAG_TIER_MASK     = 0x3u,      /* 0/1 = live harvested, 2 = AOT Tier-2 synthesized */
     PM_FLAG_TIER_LIVE     = 1u,
     PM_FLAG_TIER_SYNTH    = 2u,
-    PM_FLAG_HDR_RT_SHIFT  = 2u,        /* bits[2..9]: bitmask of color slots promoted to RGBA16F in HDR10/SDR-P3 */
+    PM_FLAG_HDR_RT_SHIFT  = 2u,        /* bits[2..9]: bitmask of promoted color slots (RGBA16F in HDR10 / RGB10A2 in WCG SDR) */
     PM_FLAG_HDR_RT_MASK   = 0xFFu << 2,
     PM_FLAG_ROAA          = 1u << 10,  /* record targets a classic ROAA subpass */
-    PM_FLAG_HDR_OUT_BIT   = 1u << 11,  /* promoted RT slot 0 is RS_OUT (RGBA8 in SDR) */
-    PM_FLAG_HDR_RGB10_BIT = 1u << 12,  /* promoted RT slot 0 is RGB10A2 in SDR (promoted to RGBA16F in HDR10/P3) */
+    PM_FLAG_HDR_OUT_BIT   = 1u << 11,  /* promoted RT slot 0 is display 0x25 (RGBA8 in SDR, RGB10A2 in WCG SDR, RGBA16F in HDR10) */
+    PM_FLAG_HDR_RGB10_BIT = 1u << 12,  /* promoted RT slot 0 is 0x3D (RGB10A2 in SDR & WCG SDR, RGBA16F in HDR10) */
 };
 
 /* Callback checking whether the live GPU supports `fmt` as color/depth (and blendable if need_blend). */
 typedef bool (*PsoFormatCheckFn)(VkFormat fmt, bool is_depth, bool need_blend);
 
 typedef struct {
-    bool fp16_scene;         /* true under HDR10 or 10-bit SDR Display P3 (RS_OUT / RGB10A2 promoted to RGBA16F) */
+    bool fp16_scene;         /* legacy bool: true under HDR10 / FP16 WCG (overridden when target_profile != 0) */
+    uint8_t target_profile;  /* PsoTargetProfile: SDR_RGBA8 (0), WCG_RGB10A2 (1), HDR_FP16 (2) */
     bool classic_roaa;       /* true on Mali r49+ classic VkRenderPass + EXT_ROAA */
     bool dyn_vi;             /* true when VK_EXT_vertex_input_dynamic_state is enabled */
     bool eds;                /* true when VK_EXT_extended_dynamic_state is enabled */
@@ -126,6 +134,8 @@ void pso_synth_scan_fres_hints(const uint8_t *fres, size_t size, PsoMaterialHint
 bool pso_synth_validate_rec(const PipeManifestRec *rec, const PsoSynthProfile *prof);
 
 /* Re-hydrate a harvested or synthesized record's baked color formats when toggling SDR <-> HDR10/SDR-P3. */
+bool pso_synth_rehydrate_record_ex(PipeManifestRec *rec, PsoTargetProfile target_profile, bool classic_roaa,
+                                   bool eds3_depth_clamp, uint32_t baked_size);
 bool pso_synth_rehydrate_record(PipeManifestRec *rec, bool fp16_scene, bool classic_roaa,
                                 bool eds3_depth_clamp, uint32_t baked_size);
 

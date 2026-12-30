@@ -181,6 +181,18 @@ int main(void) {
     assert(!vk_hdr_promote_rt_target(true, true, true, 1, 1, 1, 1, 0x09u, 0x32u, 1, &is_disp));
     assert(!vk_hdr_promote_rt_target(true, true, false, 4, 1, 2, 1, 0x09u, 0x3Du, 1, &is_disp));  // excludes 2D array
 
+    // 6b. Stage S17.2 32-bit RGB10A2 carrier for 10-bit SDR Display P3 (non-display 0x25 offscreen UI stays RGBA8!).
+    assert(vk_hdr_rt_target_mode(false, true, true, true, true, false, 1, 1, 1, 1, 0x09u, 0x3Du, 1, &is_disp) == VK_RT_PROMOTE_RGB10A2 && !is_disp);
+    assert(vk_hdr_rt_target_mode(false, true, true, true, true, false, 1, 1, 1, 1, 0x01u, 0x25u, 2, &is_disp) == VK_RT_PROMOTE_RGB10A2 && is_disp);
+    assert(vk_hdr_rt_target_mode(false, true, true, true, true, false, 1, 1, 1, 1, 0x08u, 0x25u, 2, &is_disp) == VK_RT_PROMOTE_NONE);  // offscreen UI stays 8-bit alpha
+    assert(vk_hdr_rt_target_mode(true, false, true, true, true, false, 1, 1, 1, 1, 0x01u, 0x25u, 2, &is_disp) == VK_RT_PROMOTE_FP16 && is_disp);  // HDR10 stays FP16
+    assert(vk_hdr_rt_target_mode(false, true, false, true, true, false, 1, 1, 1, 1, 0x01u, 0x25u, 2, &is_disp) == VK_RT_PROMOTE_FP16 && is_disp);  // rollback =0 uses FP16
+    assert(vk_hdr_rt_target_mode(false, true, true, true, false, false, 1, 1, 1, 1, 0x01u, 0x25u, 2, &is_disp) == VK_RT_PROMOTE_FP16 && is_disp);  // no RGB10 cap -> FP16
+    assert(vk_hdr_rt_target_mode(false, true, true, true, true, false, 1, 1, 1, 1, 0x08u, 0x3Du, 0, &is_disp) == VK_RT_PROMOTE_NONE);  // RS_NONE 0x3D excluded
+    assert(vk_hdr_rt_target_mode(false, true, true, true, true, true, 1, 1, 1, 1, 0x09u, 0x3Du, 1, &is_disp) == VK_RT_PROMOTE_NONE);  // depth excluded
+    assert(vk_hdr_rt_target_mode(false, true, true, true, true, false, 4, 1, 2, 1, 0x09u, 0x3Du, 1, &is_disp) == VK_RT_PROMOTE_NONE);  // array excluded
+    assert(vk_hdr_rt_target_mode(false, true, true, true, true, false, 1, 1, 1, 4, 0x09u, 0x3Du, 1, &is_disp) == VK_RT_PROMOTE_NONE);  // MSAA excluded
+
     // 7. Zero-pow piecewise sdrToDisp22 polynomial accuracy vs exact sRGB->gamma2.2 curve (<= 0.35 / 1023 PQ code).
     const float pw_scale = 140.0f / 10000.0f;
     for (int i = 0; i <= 1000; i++) {
