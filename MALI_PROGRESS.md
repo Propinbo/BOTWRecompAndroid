@@ -1,9 +1,10 @@
 # MALI Contribution Execution Progress
 
-Active indexed English engineering ledger (2026-12-20 to 2026-12-30). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-12-14) are summarized in the bottom digest and archived under `.mali/archive/`.
+Active indexed English engineering ledger (2026-12-25 to 2026-12-30). Query selectively by heading or line range rather than loading the entire file. Historical entries (2026-10-30 to 2026-12-25) are summarized in the bottom digest and archived under `.mali/archive/`.
 
 ## Table of Contents
 
+- [2026-12-30] sm-x730-stage-s16-3-mali-rp-hotfix — Stage S16.3 Read-Only Triage & Surgical Mali-RP Hotfix (Bow+Arrow GPU Hang, Pause 3D-Link/Quest Flicker, `45c203c` Audit & `SM-X730` `0`-Warn `ARMv9.2-A IRPGO` Deploy) (DONE)
 - [2026-12-30] sm-x730-stage-s16-2-zero-blink-aot — Stage S16.2 Frame-Exact Residual First-Teleport Blink Elimination (`AOT v3` `256 MiB / 24k`, 4-Bone Skinned VS, `50 ms` Warm-Shader Burst, `300 ms` `Zero-Skip`) & `SM-X730` `ARMv9.2-A ThinLTO+IRPGO` Deploy (DONE)
 - [2026-12-29] sm-x730-stage-s16-1-zero-vanish-aot — Stage S16.1 `Demo005_0` Fast-Travel Forensics, Zero-Vanish AOT PSO Synthesizer v2, `24 ms` Warm-Burst, Format-Exact SASS, `Mali r49+ EDS3` & `SM-X730` `ARMv9.2-A ThinLTO+IRPGO` Daily-Driver Upgrade (DONE)
 
@@ -18,10 +19,25 @@ Active indexed English engineering ledger (2026-12-20 to 2026-12-30). Query sele
 - [2026-12-26] pr-bulk-092-upstream-wave — 5-PR Conflict-Free Upstream Bulk Wave (`#852`–`#856`) atop `285c09c` & `S13.1` Restore (DONE)
 - [2026-12-26] sm-x730-stage-s13-pack-precompile — SM-X730 Stage S13 & S13.1 Indexed Packs (`SHPKIDX1`/`APKIDX1`), Startup Precompiler & Loose `spirv` Cleanup (DONE)
 - [2026-12-25] sm-x730-stage-s12-texhash-smooth — SM-X730 Stage S11-B Async Chunked Texture Re-Hash, `O(1)` WT Skip & `VSTRIM` Inline `.smeta` (DONE)
-- [2026-12-25] sm-x730-stage-s11-tabs11-pacing-vrs — SM-X730 Stage S11-A Unrooted Pacing, Thermal-Aware `ADPF`, Affinity Ablation & Opt-In Static `VRS` (DONE)
-- [2026-12-25] sm-x730-stage-s10-rebase-092 — SM-X730 Stage S10 Unified `v0.9.2-beta` Rebase, Fresh 7-Scene `IRPGO` & Unrooted Deploy (DONE)
-- [2026-12-20] oppo-plg110-stage-s9-d9500-baseline — OPPO Find X9 Pro (`PLG110`, Dimensity 9500 / `Mali-G1-Ultra MC12` `r54p1`) Bring-Up & 24-Scene Matrix (COMPLETE)
-- Historical Archive Digest (2026-10-30 to 2026-12-14)
+- Historical Archive Digest (2026-10-30 to 2026-12-25)
+
+---
+
+## [2026-12-30] sm-x730-stage-s16-3-mali-rp-hotfix — Stage S16.3 Read-Only Triage & Surgical Mali-RP Hotfix (Bow+Arrow GPU Hang, Pause 3D-Link/Quest Flicker, `45c203c` Audit & `SM-X730` `0`-Warn `ARMv9.2-A IRPGO` Deploy) (DONE)
+
+- **Cross-Device Read-Only Triage Proof ([REPORT.md](.mali/bug-triage/REPORT.md)):**
+  - Isolated both severe regressions affecting both `PLG110` (`S16.0`) and `SM-X730` (`S16.2`) in `_bench_bug_triage/` (clean-room JIT, env-toggle matrix, consecutive `+1` frames, `0` live save diffs) and proved Stage S16 AOT PSO / `shader_cache.pack` v2 were 100% innocent — both regressions traced to Stage S14 (`ed9bb31`) stripping `dfb395c` (`S13.1`) Mali-RP hooks:
+    1. **Bug #1 (Bow + Arrow Quick-Select Hard Freeze):** Dangling unbraced `if (replace_fxaa && rt_b)` before `#endif` and `vk_end_pass()` at `exec.c:15878` (plus matching `if (b->image)` at `textures.c:1880`) caused `SGSR1` to skip `vk_end_pass()` when Arrow Quick-Select opened, nesting `vkCmdBeginRenderPass` inside an open render pass and hanging the Mali GPU at frame `884`.
+    2. **Bug #2 (Pause Inventory 3D Link & Adventure Log / Quest-List BG Strobing):** Deleted `mali_active_pass_note_read()` in `exec.c:texture_info` blinded `mali_active_pass_conflicts()` under `MALI_RP_MERGE_OPT=1`, causing deferred clears to black out Inventory 3D Link (`luma 102.5 -> 2.4`, `max_diff=100.11`) and Quest-List background (`34.7 -> 11.2`, `max_diff=25.37`).
+- **Read-Only Audit of `upstream/main` (`45c203c`, Post-`#852`):**
+  - Confirmed `45c203c` IS affected by missing Mali-RP hooks vs `dfb395c`: missing `mali_active_pass_note_read()` in `exec.c:texture_info` (`0` vs `1`), `6` missing `vk_mali_bar_on_nonfrag_prod()` markers (`9` vs `15`), and missing `vk_mali_rp_flush_clears_for()` in `device.c:backend_present`, `exec.c:scene_upscale`, `textures.c:upload_texture_impl` (`25` vs `32`). `45c203c` is CLEAN on dangling `if`s. Queued as a priority Wave-2 bugfix PR after Wave 2A (`#866`–`#868`) without opening a PR in this step.
+- **Stage S16.3 Surgical Hotfix, 2-Lens Review & Bionic Verification (`f3385ff`, [CODE_REVIEW_S16_3.md](.mali/bug-triage/CODE_REVIEW_S16_3.md), [REPORT.md](.mali/tab-s11/s16_3_hotfix/REPORT.md)):**
+  - Restored 100% `dfb395c` parity across `device.c`, `exec.c`, `textures.c`, `rpcompat.c`, `vk.h` (`+103/-38`, `0` edits to `translate.c`, `romfs_precompile.c`, `pso_synth.c`, `PipeKey`, `ShaderKey`, or `[translator-id]`): braced both dangling `if`s, restored `mali_active_pass_note_read()`, all missing `vk_mali_rp_flush_clears_for()` sites (plus defensive `bc4_gpu_resolve`), and all `6` missing `vk_mali_bar_on_nonfrag_prod()` markers; hardened `hdr_tonemap_intercept` (`vk_full_barrier` + `rt_wmask != 0xFu`), `post_pass_ex_smp_bar` (`in_pass` guard), `bc4_gpu_resolve` (complete `c2t`/`post` `VkMemoryBarrier2`), and added a defensive nested-`vkCmdBeginRenderPass` guard in `rpcompat.c` (`begun_cb` + `vk_rp_set_end_pass_cb` callback).
+  - 2 parallel `independent-verifier` subagents caught & resolved `0` CRITICAL + `3` MAJOR + valid MINOR findings. Host checks (`12/12` locales, `test_s13_pack_format.py`, `test_pipeline_cache_save.py`) and **`57/57` ARM64 Bionic tests** (`tools/test_android_runtime.ps1`) PASSED.
+- **Fresh `0`-Warning `ARMv9.2-A ThinLTO+IRPGO` Deploy & Physical `SM-X730` Proof (`f3385ff`):**
+  - Collected `4` fresh `.profraw` captures in isolated `_bench_s16_3_verify/` (`kakariko-day`, `korok-plaza`, `reload_korok-plaza`, `zora-plaza`, `pipe_prewarm=0`) -> `tabs11_s16_3.profdata` (`6,026` functions, `84,208` blocks, `14.96B` counts, NDK `30.0.16248370`); built `.mali/apk/s16-findx9pro-aot-pso/BOTWRecompAndroid-s16_3-093-tabs11.apk` (`SHA-256 58d5924b4f6404fe2092ef6e211c466158b2b9d157474c91bcc7678560193036`, `LARECOMP_TABS11_SILICON=ON`, `LARECOMP_DIMENSITY9500_SILICON=OFF`, **`0` PGO warnings**).
+  - Verified on `SM-X730` with all user features enabled (`SGSR1`, `Edge AA`, `No Game FXAA`, `P3 Natural`, `MALI_RP_MERGE_OPT=1`, `MALI_RP_STORE_OPT=1`, `MALI_NARROW_BARRIERS=1`): **Bug #1** Bow+Arrow sailed past `f=884` through `f=2,068` at locked `40.0 FPS` (`max 27 ms`, `GPU 19.8 ms`, `0` hangs/`INVARIANT`/`VK_ERROR`, open arrow strip confirmed in `frame_00915.png`); **Bug #2** 12 consecutive frames confirmed `0/12` dark frames on Pause Inventory 3D Link (`luma 87.24..87.57`, `max_diff=1.76 <= 2.5`) and `0/12` dark frames on Adventure Log / Quest List (`settled luma 30.87`, `max_diff=0.01 <= 2.5`); **S16.2 Non-Regression** `Demo005_0` fast-travel (Korok Forest -> Keo Ruug Shrine) confirmed Link 100% intact on departure & arrival at `40.0 FPS`.
+  - Cleaned `_bench_*` (`--ez bench_clean true`) & `/data/local/tmp/` (`LEFTOVERS=0`, `PID=''`), confirmed plain icon boot instant green `Ready · 23,992 pipelines · 195.4 MB` (`0` re-bake, `s16_3_live_ready.png`), **`6/6` live `v190/cache/` = `0` SHA-256 diffs**, and **`108/108` live saves+INI = `0` SHA-256 diffs** vs `.mali/user-backup/2026-12-30-pre-triage/`. Ready for 1-step `PLG110` (`ARMv9.3-A`) rebuild from `f3385ff`.
 
 ---
 
@@ -234,50 +250,15 @@ Active indexed English engineering ledger (2026-12-20 to 2026-12-30). Query sele
 
 ---
 
-## [2026-12-25] sm-x730-stage-s11-tabs11-pacing-vrs — SM-X730 Stage S11-A Unrooted Pacing, Thermal-Aware `ADPF`, Affinity Ablation & Opt-In Static `VRS` (DONE)
+## Historical Archive Digest (2026-10-30 to 2026-12-25)
 
-- **Step 0 & Gate 1 (`44d2ae0`, `ec643a5` atop `archive/20261225/s10-rebase-092-tabs11` `e0af83e`, `.mali/worktrees/s11-tabs11-pacing-vrs`, `0` `su`, `0` `run-as`):**
-  - Tagged `feat/mali-s10-rebase-092` (`e0af83e`) as `archive/20261225/s10-rebase-092-tabs11` and captured a cooled (`TS=0`, `HAL SKIN <= 33.5 °C`) 3-scene `s10` baseline (`kakariko-day` `39.30 FPS` / `1% 35.40` / `<=3V 93.62%`; `zora-plaza` `40.00 FPS` / `1% 39.14` / `<=3V 90.08%`; `korok-plaza` `40.00 FPS` / `1% 39.07` / `<=3V 86.47%`).
-  - **Affinity Ablation (`cpu_topo.h`, `android.c`, `kernel.c`, `bc_parallel.h`):** Implemented asymmetric `4+3+1` split modes `5` (`vk-render` `cpu6-7`, `hos-present` + hot guests `cpu4-5`, aux `cpu0-5`, workers `cpu0-3`) and `6` (`vk-render + hos-present` `cpu6-7`). Empirical cooled A/B on `SM-X730` showed `mode 5` beat `mode 6`, while **`mode 1` (`cpu4-7` shared big cluster, `cpu0-3` workers)** beat all split modes on both Kakariko (`96.55%` vs `94.15% <=3V`, `1% 35.60` vs `32.59`) and Zora (`91.66%` vs `78.98% <=3V`, `AP 45.6` vs `47.7 °C`) due to Dimensity 9400+'s shared L3 and 4–5 concurrent hot guest threads. Locked `mode 1` as default; kept `modes 5/6` opt-in (`LARECOMP_CPU_AFFINITY=5|6`).
-  - **Thermal-Aware `ADPF` & Blocking-Wait Stripping (`async.c`, `device.c`, `exec.c`, `mali_frame_pacer.h`):** Stripped `vk_wait_seq`, `vkAcquireNextImageKHR`, and `vkQueuePresentKHR` waits from `ActualCpuDurationNanos` (`vk_async_note_block_wait_ns`); enabled API 35+ GPU `WorkDuration` by default on Mali (`LARECOMP_ADPF_GPU=1`); added lock-free `plat_thermal_status()` thermal backoff (`TS >= 1 -> 22.5/23.0 ms`), `[18.5..24.8 ms]` deadband, `20.5 ms` cool floor, and `>= 500 ms` / `>= 0.5 ms` Binder retarget rate-limiting. Zora ablation proved `ADPF_GPU=1 + ADAPT=1` gained `+1.71 FPS` `1% low`, `+4.10 FPS` `0.1% low` vs `ADPF_GPU=0` and saved `-1.6 °C` AP vs `ADPF_ADAPT=0`.
-  - **Signed `120 Hz` 1:3 Pacer (`mali_frame_pacer.h`, `objects.c`, `device.c`):** Replaced monotonic shift count with signed `net_phase_steps`, 120-clean-frame decay, `[synclag] on` `vk_mali_pacer_recenter()` re-anchoring into `[2.0*P, 3.0*P)` queue-to-display corridor, `V_k - P/2` latch margin, `4.5*P` escape cap, and `4.75*P` (`6f`) `-1 VSync` pullback.
-- **Gate 2 Static Pipeline `VRS` (`mali_vrs.h`, `device.c`, `exec.c`):**
-  - Replaced dynamic `vkCmdSetFragmentShadingRateKHR` transitions with zero-transition static pipeline VRS (`>= 640x360`, 11 high-area shaders, 64-bit bloom filter, 2-bit `PipeKey.vrs_rate` with `_Static_assert(sizeof(PipeKey) == 712)`). Verified clean upright `2560x1600` HDR->sRGB PNGs across Kakariko/Zora/Korok, `EXT ROAA MERGED`, `AFBC` intact, `11` VRS draws/f (`vrs 880..891`). Isolated A/B showed `+0.13 ms / +0.8 °C` on Korok and `+0.63 ms / +1.0 °C` on Zora (mixed on Kakariko), so kept `vk_mali_vrs_default_enabled() = false` (opt-in `LARECOMP_MALI_VRS=1`).
-- **Gate 3 Unit Verification, Fresh `7`-Scene `IRPGO` & Cooled Paired Deploy (`8c28cbb`, [REPORT.md](.mali/silicon-9400p/s11_tabs11_pacing_vrs/REPORT.md)):**
-  - Verified `workspace_check.py pr --base feat/mali-s10-rebase-092 --allow-protected PASS` (`3` commits, `15` files), **`11/11` host Python PASS**, and **`52/52` unrooted Bionic PASS** on `SM-X730`.
-  - Built instrumented APK (`1b76271f9910...`), collected `8` non-empty `.profraw` traces across `7` scenes in `3` `< 165s` unrooted batches (`LLVM_PROFILE_FILE=.../fallback_%p.profraw`), merged `tabs11_s11.profdata` (`1,550,000` B, `5,754` funcs, `80,202` blocks, `25.85B` counts), and built strict Release APK `.mali/apk/s11-tabs11-pacing-vrs/BOTWRecompAndroid-s11-092-tabs11.apk` (`99,463,667` B, `SHA-256: eda31314b556...`, cert `60fa2a5f...`, **`0` PGO warnings**).
-  - Cooled 3-scene paired A/B (`0` env overrides): `kakariko-day` **`39.51 FPS` (`+0.21`), `1% 36.20` (`+0.80`), `0.1% 35.22` (`+0.88`), `<=3V 94.84%` (`+1.22 pp`), `GPU 24.85/26.04 ms`, `CPU 23.7%` (`-2.3 pp`)**; `korok-plaza` **`40.00 FPS`, `<=3V 90.56%` (`+4.09 pp`), `RT 16.52/18.82 ms`, `CPU 22.2%` (`-0.3 pp`), `0` skip/comp, `TS 0->0`**; `zora-plaza` **`40.00 FPS`, `1% 39.14`, `0.1% 39.05` (`+0.17`), `RT 17.13 ms`** (`<=3V 83.57%` final / `91.66%` `cand7 m1`, reflecting stock DVFS variance). Clean cold icon-tap launch (`0` errors, `Auto PW 149 nits`, `60.1 MB` `vk_pipelines`), janitor `0` `_bench_*`, `0` SHA-256 diffs vs `2026-12-25/tabs11` preflight backup, `37,805` SPIR-V/smeta intact.
-
----
-
-## [2026-12-25] sm-x730-stage-s10-rebase-092 — SM-X730 Stage S10 Unified `v0.9.2-beta` Rebase, Fresh 7-Scene `IRPGO` & Unrooted Deploy (DONE)
-
-- **Gate A Rebase & 5 Safeguards (`.mali/worktrees/s10-rebase-092`, `feat/mali-s10-rebase-092`, `4` commits `c1f6a37..e0af83e` atop `v0.9.2-beta` `39d3132`, rollbacks `s7`/`s8`/`s9`/`pr-*` untouched):**
-  - Rebased unified Mali (`EXT ROAA`, deferred clears, `STORE_OP_NONE`, narrow barriers, `AFBC`, `O(1)` WT), `HDR10` + `Auto Paper White` (`One UI` + `ProXDR`), pre-upscale AFBC Silhouette `Edge AA`, `2x` shadows `40 FPS` `120->60 Hz` pacer, Stage B1 benchmark lockdown, and portable `s9` additions (`-DLARECOMP_DIMENSITY9500_SILICON`, `4+3+1` 40/60 affinity, `mV` battery guard, phone Stereo/tablet 5.1) onto `v0.9.2-beta` (`Savage Wind` high-FPS sites deduplicated vs 9 non-overlapping `phys190_*` sites, `0.8.2` milky-water fix, `ubo_marks`, `#607`/`#731`/`#831` pre-pass slot merges, `bc_eac`, toggleable effects).
-  - Kept `MW_PERF_IPA + MW_PERF_VSTRIM` enabled by default on Mali (`MW_META_VERSION = 6u`, 112 B `ShaderKey`, v5 rejected); added `gres_wt_policy.h` slot-merge dirty invalidation (`test_gres_wt_policy.c`), unified 64 B `vk_present_rotate` passthrough PC (`hdr_tonemap.h`, `test_hdr_tonemap.c` §11), and cold-only unrooted `_bench_*` scratch janitor (`BOTWRecompAndroidActivity.java` `--ez bench_clean true`).
-  - Verified `workspace_check.py pr --base v0.9.2-beta --allow-protected PASS` (`4` commits, `130` files), **`11/11` host Python PASS**, and **`52/52` unrooted Bionic PASS** on `SM-X730` (`51/51` `test_android_runtime.ps1` + `test_pipeline_prewarm.c`, `0` `su`, `0` `run-as`).
-- **Gate B `7`-Scene `IRPGO` & Strict `ThinLTO + PGO` Build:**
-  - Pre-flight unrooted backup `.mali/user-backup/2026-12-25/tabs11/` (`base.apk` `40c5a2e85a3a...`, cert `60fa2a5f...`). Built instrumented APK (`ef175e168097...`, `1m 18s`), verified `native_code = 1` boot (`55` fixes, `IPA+VSTRIM`), collected `8` `.profraw` traces across `7` scenes (`7m 26s`) -> `tabs11_s10.profdata` (`1,528,216` B, `5,747` funcs, `80,044` blocks, `24.67B` counts).
-  - Built strict `ThinLTO + IRPGO` APK `.mali/apk/s10-rebase-092/BOTWRecompAndroid-s10-092-tabs11.apk` (`35s`, `99,465,627` B, `SHA-256: 38e5ec76f926...`, **`0` `profile-instr` warnings**, same cert `60fa2a5f...`).
-- **Gate C Unrooted A/B Verification, Water Parity & Daily-Driver Deploy ([REPORT.md](.mali/silicon-9400p/s10_rebase_092/REPORT.md)):**
-  - Unrooted `cap40` A/B (`75%` `1920x1200->2560x1600`, `SGSR1+EdgeAA+HDR10+2x shadows`, warm caches `7,660` `.spv` + `30,123` `.smeta`, `60.39 MB` `vk_pipelines`): `kakariko-day` (`TS=1`, `batt 27.7 °C`) `39.19 FPS`, **`1% low 35.73 (+2.46 vs s8-b1)`**, **`0.1% low 35.03 (+4.84)`**, `GPU 25.10/26.23 ms`, `RT 23.77/25.39 ms`, `CPU 26.2% (-2.4 pp)`, `100%` coverage, `0` skipped/compiles; `zora-plaza` (`TS=1->2`, `HAL SKIN 41.3 °C`) **`40.00 FPS`**, **`1% low 38.49`**, `0.1% 38.14`, `0` game over-budget, `GPU 23.95/25.41 ms`, `RT 17.16/19.57 ms`, `0` skipped/compiles, `[gres-wt] page_skips=6184185 races=0 stale=0`.
-  - Visual inspection of upright `2560x1600` `sRGB` PNGs confirmed zero pre-rotation/double-tonemap bugs and crystal-clear Zora water (`0.8.2` parity). Safeguard 3 janitor wiped `4` `_bench_*` roots (`107` entries, `43.05 MB`); clean daily-driver launch (`0` errors, `Auto PW 157 nits`, `59.1 MB` `vk_pipelines`) + `0` SHA-256 diffs on root `INI`/`game_version.txt`, user `v190` settings intact, `pidof` empty.
-
----
-
-## [2026-12-20] oppo-plg110-stage-s9-d9500-baseline — OPPO Find X9 Pro (`PLG110`, Dimensity 9500 / `Mali-G1-Ultra MC12` `r54p1`) Bring-Up & 24-Scene Matrix (COMPLETE)
-
-- **Scope & Portability (`ebbd7d7`, tag `archive/20261227/s9-oppo-x9pro`, ported 100% into `s10..s13.1` `dfb395c` and `#854`–`#856`):** Added `-DLARECOMP_DIMENSITY9500_SILICON=ON` (`ARMv9.3-A +nomops +nomemtag +rcpc3`, 16 KB ELF), `VK_HDR_PW_PROFILE_PROXDR` (`[135, 230]` nits over `[0.06, 0.85]`) + 12-bit `0..4095` brightness normalization, `BatteryPowerEstimator.normalizeBatteryVoltageMv()` (OPPO integer-Volt `EXTRA_VOLTAGE=4 -> 4000 mV` fix), phone Stereo / tablet `5.1` audio default, `4+3+1` `mode 1` affinity for both `40` and `60 FPS`, and `120 Hz` `FIXED_SOURCE` LTPO lock (`preferredRefreshRate` + `Surface.setFrameRate` + `ANativeWindow_setFrameRate`).
-- **Hardware Passport & Gate C 24-Scene Matrix (`.mali/silicon-9500/s9_oppo_x9pro/gate_c/matrix/matrix_summary.md`):** Unrooted `OPPO PLG110` (`MT6993` `4x C1-Pro 2.7 GHz + 3x C1-Premium 3.5 GHz + 1x C1-Ultra 4.21 GHz`, `1 GHz` timer, `15.3 GB` RAM, `Mali-G1-Ultra MC12` `0xe8800010` `v1.r54p1-11eac0`, Android 17 / ColorOS 17, `2772x1272` `transform 0x2`). Variant A (`ColorOS Games Balanced` + per-app `120 Hz`) held `120.0–121.0 Hz` (`0` drops, vs `60.0 Hz` drop without it). `40 FPS` (`75%/85%/100%`, `HDR10+EdgeAA+2x shadows`, pre-S11..S13): `39.90/39.93/39.90 FPS`, `1% low 29.74/29.72/30.40`, `VSync ok 83.6/80.6/80.8%`, flat `GPU p50 21.98/22.02/22.08 ms`, `SKIN peak 33.6/37.5/39.7 C`. `60 FPS` (`75%/85%/100%`): `48.94/48.04/47.38 FPS`, `GPU p50 15.89/17.12/18.73 ms`, `SKIN 43.7/45.4/46.2 C` (`SoC 87.5–103.0 C`).
-
----
-
-## Historical Archive Digest (2026-10-30 to 2026-12-14)
-
-Complete execution details for `2026-12-10..2026-12-14` (`S5`–`S8`) live in `.mali/archive/MALI_PROGRESS_2026_12_10_to_12_14.md`; `2026-12-03..2026-12-08` live in `.mali/archive/MALI_PROGRESS_2026_11_25_to_2026_12_08.md`; earlier epochs live in `.mali/archive/MALI_PROGRESS_*.md`.
+Complete execution details for `2026-12-20..2026-12-25` (`S9`–`S11`) live in `.mali/archive/MALI_PROGRESS_2026_12_20_to_12_25.md`; `2026-12-10..2026-12-14` (`S5`–`S8`) live in `.mali/archive/MALI_PROGRESS_2026_12_10_to_12_14.md`; earlier epochs live in `.mali/archive/MALI_PROGRESS_*.md`.
 
 | Date | Slug / Milestone | Pinned SHA | Outcome & Upstream Artifacts |
 |---|---|---|---|
+| `2026-12-25` | `sm-x730-stage-s11-tabs11-pacing-vrs` | `8c28cbb` (`e0af83e`) | Archived in `MALI_PROGRESS_2026_12_20_to_12_25.md` (signed `120 Hz` pacer, thermal ADPF, opt-in VRS, `52/52` Bionic, `0`-warn IRPGO) |
+| `2026-12-25` | `sm-x730-stage-s10-rebase-092` | `e0af83e` (`39d3132`) | Archived in `MALI_PROGRESS_2026_12_20_to_12_25.md` (`v0.9.2-beta` rebase, `52/52` Bionic, `0`-warn IRPGO, unrooted deploy) |
+| `2026-12-20` | `oppo-plg110-stage-s9-d9500-baseline` | `ebbd7d7` | Archived in `MALI_PROGRESS_2026_12_20_to_12_25.md` (`PLG110` `MT6993`/`Mali-G1-Ultra` bring-up & 24-scene matrix) |
 | `2026-12-14` | `sm-x730-stage-s8-benchmark-v3` | `d123299` | Archived in `MALI_PROGRESS_2026_12_10_to_12_14.md` (B1 validity lockdown, live `120->60 Hz` guard, `43/43` Bionic) |
 | `2026-12-14` | `sm-x730-stage-s7-ultra-eco` | `4ae58b6` | Archived in `MALI_PROGRESS_2026_12_10_to_12_14.md` (AFBC Edge AA, Auto PW, `180s 40.00 FPS`, pure unrooted retire) |
 | `2026-12-13` | `sm-x730-stage-s6-v071-lecture-visuals` | `0affee2` | Archived in `MALI_PROGRESS_2026_12_10_to_12_14.md` (`v0.7.1-beta` Visual Pack, `AF 4x`/`LOD`, `42/42` Bionic) |
