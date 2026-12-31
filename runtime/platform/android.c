@@ -1688,6 +1688,56 @@ bool plat_thread_pin_role(int32_t tid, int role) {
     return apply_cpu_mask((pid_t)tid, mask);
 }
 
+static _Atomic bool g_worker_burst_active;
+
+void plat_worker_set_burst(bool active) {
+    atomic_store_explicit(&g_worker_burst_active, active, memory_order_release);
+}
+
+bool plat_worker_burst_active(void) {
+    return atomic_load_explicit(&g_worker_burst_active, memory_order_acquire);
+}
+
+bool plat_worker_thread_pin_burst(bool burst, int nice_val) {
+    pthread_once(&g_topo_once, plat_cpu_topo_init);
+    if (!burst) {
+        setpriority(PRIO_PROCESS, (id_t)gettid(), nice_val);
+        return plat_worker_thread_pin();
+    }
+    setpriority(PRIO_PROCESS, (id_t)gettid(), nice_val);
+    uint64_t mask = 0;
+    const char *env_m = getenv("LARECOMP_PREWARM_BURST_MASK");
+    if (env_m && *env_m) {
+        unsigned long long v = strtoull(env_m, NULL, 0);
+        if (v && g_cpu_topo.allowed_mask) {
+            mask = (uint64_t)v & g_cpu_topo.allowed_mask;
+            if (!mask) {
+                static atomic_bool warn_disjoint;
+                if (!atomic_exchange(&warn_disjoint, true)) {
+                    LOG("[android] LARECOMP_PREWARM_BURST_MASK=0x%llx disjoint with allowed=0x%llx; falling back\n",
+                        v, (unsigned long long)g_cpu_topo.allowed_mask);
+                }
+            }
+        } else if (v) {
+            mask = (uint64_t)v;
+        }
+    }
+    if (!mask && g_cpu_topo.valid) {
+        int mode = plat_cpu_affinity_mode();
+        int eff_mode = mode > 0 ? mode : 1;
+        mask = plat_cpu_topo_mask_for_role(&g_cpu_topo, eff_mode, PLAT_CPU_ROLE_WORKER_BURST);
+    }
+    if (!mask && g_cpu_topo.allowed_mask) mask = g_cpu_topo.allowed_mask;
+    if (!mask) return false;
+    bool ok = apply_cpu_mask(0, mask);
+    static atomic_bool logged;
+    if (!atomic_exchange(&logged, true)) {
+        LOG("[android] prewarm burst worker pinned to 0x%llx (%d cores, nice=%d): %s\n",
+            (unsigned long long)mask, plat_cpu_popcnt64(mask), nice_val, ok ? "ok" : strerror(errno));
+    }
+    return ok;
+}
+
 bool plat_worker_thread_pin(void) {
     int mode = plat_cpu_affinity_mode();
     if (mode != 0 && g_cpu_topo.valid) {

@@ -82,6 +82,43 @@ void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env) { (void
 void vk_pipe_manifest_flush(void) {}
 uint32_t pipe_manifest_count(PipeManifest *m) { (void)m; return 0; }
 uint32_t pipe_manifest_count_uncompiled(PipeManifest *m, bool pcache_empty) { (void)m; (void)pcache_empty; return 0; }
+uint64_t pipe_manifest_rec_hash(uint64_t vs_h, uint64_t fs_h, const void *baked, uint32_t baked_size) { (void)vs_h; (void)fs_h; (void)baked; (void)baked_size; return 0; }
+uint32_t pipe_manifest_resolve_hashes(PipeManifest *m, const uint64_t *hashes, uint32_t n_hashes, uint32_t want_epoch, PipeManifestRec *out_recs, uint32_t max_out) { (void)m; (void)hashes; (void)n_hashes; (void)want_epoch; (void)out_recs; (void)max_out; return 0; }
+uint32_t pipe_manifest_fallback_snapshot(PipeManifest *m, uint32_t want_epoch, uint8_t map_type, const uint64_t *exclude_hashes, uint32_t n_exclude, PipeManifestRec *out_recs, uint32_t max_out) { (void)m; (void)want_epoch; (void)map_type; (void)exclude_hashes; (void)n_exclude; (void)out_recs; (void)max_out; return 0; }
+void pipe_manifest_mark_hash_compiled(PipeManifest *m, uint64_t rec_hash, uint32_t want_epoch) { (void)m; (void)rec_hash; (void)want_epoch; }
+bool save_ctx_buffer_is_complete(const uint8_t *buf, size_t size) { (void)buf; (void)size; return false; }
+bool save_ctx_parse_game_buffer(const uint8_t *buf, size_t size, const SavePrewarmCtx *opt_caption, SavePrewarmCtx *out) { (void)buf; (void)size; (void)opt_caption; (void)out; return false; }
+bool save_ctx_parse_file_ro(const char *p, const char *c, SavePrewarmCtx *out) { (void)p; (void)c; (void)out; return false; }
+bool save_ctx_scan_dir_ro(const char *r, SavePrewarmCtx *out) { (void)r; (void)out; return false; }
+bool save_ctx_same_target(const SavePrewarmCtx *a, const SavePrewarmCtx *b) { (void)a; (void)b; return false; }
+void save_prewarm_idx_init_static(SavePrewarmIdx *i) { (void)i; }
+bool save_prewarm_idx_open(SavePrewarmIdx *i, const char *p, int32_t gv, uint32_t bs, uint32_t ep) { (void)i; (void)p; (void)gv; (void)bs; (void)ep; return false; }
+bool save_prewarm_idx_open_static(SavePrewarmIdx *i, const char *p, int32_t gv, uint32_t bs, uint32_t ep) { (void)i; (void)p; (void)gv; (void)bs; (void)ep; return false; }
+void save_prewarm_idx_reset(SavePrewarmIdx *i) { (void)i; }
+void save_prewarm_idx_close(SavePrewarmIdx *i) { (void)i; }
+bool save_prewarm_idx_save(SavePrewarmIdx *i) { (void)i; return false; }
+bool save_prewarm_idx_is_dirty(const SavePrewarmIdx *i) { (void)i; return false; }
+bool save_prewarm_idx_record(SavePrewarmIdx *i, const SavePrewarmCtx *c, uint64_t h, bool r) { (void)i; (void)c; (void)h; (void)r; return false; }
+uint32_t save_prewarm_idx_query(SavePrewarmIdx *i, const SavePrewarmCtx *c, uint64_t *o, uint32_t m) { (void)i; (void)c; (void)o; (void)m; return 0; }
+uint32_t save_prewarm_idx_total_entries(SavePrewarmIdx *i) { (void)i; return 0; }
+uint32_t save_prewarm_idx_bucket_count(SavePrewarmIdx *i) { (void)i; return 0; }
+SpvPrewarmPool *spv_prewarm_pool_create(const SpvPoolVkOps *o, uint32_t e, uint32_t bs, uint32_t pl, uint32_t gl, bool cc) { (void)o; (void)e; (void)bs; (void)pl; (void)gl; (void)cc; return NULL; }
+void spv_prewarm_pool_retain(SpvPrewarmPool *p) { (void)p; }
+void spv_prewarm_pool_release(SpvPrewarmPool *p) { (void)p; }
+bool spv_prewarm_pool_init(SpvPrewarmPool *p, const SpvPoolVkOps *o, uint32_t e, uint32_t bs, uint32_t pl, uint32_t gl, bool cc) { (void)p; (void)o; (void)e; (void)bs; (void)pl; (void)gl; (void)cc; return false; }
+void spv_prewarm_pool_destroy(SpvPrewarmPool *p) { (void)p; }
+void spv_prewarm_pool_set_abort(SpvPrewarmPool *p, bool a) { (void)p; (void)a; }
+uint32_t spv_prewarm_pool_build_pass1_slice(SpvPrewarmPool *p, const PipeManifestRec *r, const uint8_t *f, uint32_t n, PipeManifestRec *c, uint32_t *cn, uint32_t mc) { (void)p; (void)r; (void)f; (void)n; (void)c; (void)cn; (void)mc; return 0; }
+uint32_t spv_prewarm_pool_build_pass2_one(SpvPrewarmPool *p, const PipeManifestRec *r) { (void)p; (void)r; return 0; }
+bool spv_prewarm_pool_adopt_prog(SpvPrewarmPool *p, uint32_t e, uint64_t v, uint64_t f, SpvProgData *o) { (void)p; (void)e; (void)v; (void)f; (void)o; return false; }
+bool spv_prewarm_pool_has_prog(SpvPrewarmPool *p, uint32_t e, uint64_t v, uint64_t f) { (void)p; (void)e; (void)v; (void)f; return false; }
+bool spv_prewarm_pool_adopt_pipe(SpvPrewarmPool *p, uint32_t e, uint64_t v, uint64_t f, const void *b, uint32_t bs, VkPipeline *o) { (void)p; (void)e; (void)v; (void)f; (void)b; (void)bs; (void)o; return false; }
+uint32_t spv_prewarm_pool_sweep_unadopted(SpvPrewarmPool *p) { (void)p; return 0; }
+void spv_prewarm_pool_get_stats(const SpvPrewarmPool *p, SpvPoolStats *o) { (void)p; if (o) memset(o, 0, sizeof *o); }
+bool fs_save_pending(void) { return false; }
+bool fs_save_lock(void) { return true; }
+void fs_save_unlock(void) {}
+void vk_bc4_gpu_prewarm(void) {}
 void vk_precompile_stop_and_drain(void) {}
 bool vk_precompile_is_ready(void) { return false; }
 void vk_precompile_clear_ready(void) {}
@@ -264,6 +301,9 @@ int plat_cpu_affinity_mode(void) { return 0; }
 uint32_t plat_cpu_affinity_epoch(void) { return 0; }
 uint64_t plat_cpu_all_cores_mask(void) { return 0xffull; }
 bool plat_worker_thread_pin(void) { return false; }
+void plat_worker_set_burst(bool active) { (void)active; }
+bool plat_worker_burst_active(void) { return false; }
+bool plat_worker_thread_pin_burst(bool burst, int nice_val) { (void)burst; (void)nice_val; return false; }
 void plat_thread_unpin(void) {}
 void kernel_affinity_tick(void) {}
 

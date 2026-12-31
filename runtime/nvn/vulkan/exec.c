@@ -46,6 +46,9 @@
 #include "pso_synth.h"
 #include "no_vanish_budget.h"
 #include "romfs_precompile.h"
+#include "save_context.h"
+#include "save_prewarm_idx.h"
+#include "spv_prewarm_pool.h"
 #endif
 #include "vk.h"
 #include "s2nfg.h"
@@ -167,6 +170,7 @@ static _Atomic unsigned cw_stat_cold;  // made at the first dispatch (not ahead)
 static void warm_report(const char *where);
 static void cw_reset(void);
 static void prewarm_report(const char *where);
+static void save_prewarm_report(const char *where);
 #endif
 static void pipe_evict(void);  // (graphics pipelines: below)
 static void prog_evict(void);  // (their programs: below)
@@ -2628,6 +2632,7 @@ void vk_shader_build_report(const char *where) {
         LOG("[aot-verify] (%s): inline_warm_hits=%llu no_vanish_rescues=%llu zero_skip_rescues=%llu async_skips=%llu\n",
             where ? where : "?", (unsigned long long)aot_wh, (unsigned long long)aot_nv,
             (unsigned long long)aot_zs, (unsigned long long)aot_sk);
+    save_prewarm_report(where);
 #endif
 }
 
@@ -3583,6 +3588,29 @@ static int rt_kind(uint32_t f);
 // keeps the title screen and loading screens - no scene - at 16:9
 static volatile uint64_t g_scene_frame;
 uint64_t vk_scene_frame(void) { return g_scene_frame; }
+#ifdef __ANDROID__
+#define SPW_HAVE_SAVE_PREWARM 1
+typedef struct Prog Prog;
+typedef struct Pipe Pipe;
+typedef struct PipeKey PipeKey;
+static uint32_t vk_proc_vma_count(void);
+static bool save_prewarm_enabled(void);
+static bool save_prewarm_has_prog(uint64_t vs_spv_h, uint64_t fs_spv_h);
+static bool save_prewarm_try_adopt_prog(Prog *p, ShaderInfo *vi, ShaderInfo *fi, uint64_t fs_h1, uint64_t fs_h2,
+                                        uint64_t vs_spv_h, uint64_t fs_spv_h, bool vs_uses_vid, uint8_t fs_gather);
+static bool save_prewarm_try_adopt_pipe(Pipe *pp);
+static void save_prewarm_record_live(const PipeKey *key);
+static void vk_save_prewarm_on_scene_start(void);
+static void save_prewarm_tick(void);
+static void save_prewarm_flush_now(void);
+static void save_prewarm_report(const char *where);
+static void save_prewarm_reset(void);
+static void save_prewarm_sweep_now_async(void);
+extern bool fs_save_pending(void);
+extern bool fs_save_lock(void);
+extern void fs_save_unlock(void);
+extern void vk_bc4_gpu_prewarm(void);
+#endif
 bool vk_gcopy_mode(void) {
 #ifdef __ANDROID__
     return atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
@@ -4355,6 +4383,9 @@ static void begin_pass_ex(bool cur_draw_has_lr) {
     vk_end_pass();
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
+#ifdef __ANDROID__
+        vk_save_prewarm_on_scene_start();
+#endif
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
         static int log_scene = -1;
         if (log_scene < 0) log_scene = getenv("LARECOMP_LOG_SCENE") != NULL;
@@ -5867,7 +5898,7 @@ static void translate_program(void *arg) {
 // [translator-id end]
 
 static bool prog_load_from_meta_cache(Prog *p, bool have_fs_key, uint32_t expected_vs_out_mask, uint64_t opt_fs_h1,
-                                      uint64_t opt_fs_h2) {
+                                      uint64_t opt_fs_h2, bool adopt_only) {
     ShaderInfo *vi = NULL, *fi = NULL;
     uint32_t *sv = NULL, *sf = NULL;
     size_t nv = 0, nf = 0;
@@ -5899,6 +5930,17 @@ static bool prog_load_from_meta_cache(Prog *p, bool have_fs_key, uint32_t expect
         if (fs_key_ok) {
             fi = prog_meta_load(fs_h1, fs_h2, STAGE_FRAGMENT, &fs_spv_h, NULL, &fs_gather);
             if (fi) {
+#ifdef __ANDROID__
+                if (!atomic_load_explicit(&jobs_abort, memory_order_acquire) &&
+                    save_prewarm_try_adopt_prog(p, vi, fi, fs_h1, fs_h2, vs_spv_h, fs_spv_h, vs_uses_vid, fs_gather)) {
+                    return true;
+                }
+#endif
+                if (adopt_only) {
+                    maxwell_free(vi);
+                    maxwell_free(fi);
+                    return false;
+                }
                 sv = vk_spirv_load_cached(vs_spv_h, &nv);
                 sf = sv ? vk_spirv_load_cached(fs_spv_h, &nf) : NULL;
                             if (sv && sf) {
@@ -5944,7 +5986,7 @@ static void prog_fast_or_translate(void *arg) {
         return;
     }
     BENCH_BUILD();
-    if (prog_load_from_meta_cache(p, false, 0, 0, 0)) return;
+    if (prog_load_from_meta_cache(p, false, 0, 0, 0, false)) return;
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
         signal_build_done(&p->state, 2);
         return;
@@ -6017,14 +6059,46 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
             if (g_vk.pipe_cache_ctrl && g_vk.pcache && !sync_shaders() && !g_inline_steal) {
                 uint64_t frame = renderer_present_count();
                 if (!urgent) warm_inline_budget_refresh(frame);
+                uint32_t vs_out_mask = 0;
+                uint64_t fs_h1 = 0, fs_h2 = 0;
+                bool have_peek_fs = false;
+                uint64_t peek_vs_spv = 0, peek_fs_spv = 0;
+                bool spw_fast = false;
+                if (save_prewarm_enabled()) {
+                    if (prog_meta_peek_stage(p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_out_mask, &peek_vs_spv)) {
+                        ShaderKey fkey = p->fkey;
+                        fkey.vs_out_mask = vs_out_mask;
+                        if (mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1],
+                                         STAGE_FRAGMENT, &fkey, fs_tf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID,
+                                         &fs_h1, &fs_h2) &&
+                            prog_meta_peek_stage(fs_h1, fs_h2, STAGE_FRAGMENT, NULL, &peek_fs_spv)) {
+                            have_peek_fs = true;
+                            if (save_prewarm_has_prog(peek_vs_spv, peek_fs_spv)) spw_fast = true;
+                        }
+                    }
+                }
+                if (spw_fast) {
+                    WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, p->code[1]);
+                    uint64_t t0 = plat_now_ns();
+                    bool adopted = prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2, true);
+                    uint64_t dt = plat_now_ns() - t0;
+                    account_build_wait(dt);
+                    vk_async_note_block_wait_ns(dt);
+                    vk_wd_leave(wm);
+                    if (adopted) {
+                        if (atomic_load_explicit(&p->state, memory_order_acquire) == 1)
+                            atomic_fetch_add_explicit(&stat_warm_prog_hits, 1, memory_order_relaxed);
+                        return p;
+                    }
+                }
                 if (urgent || vk_warm_shader_burst_allow(&warm_shader_burst, frame)) {
                     WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, p->code[1]);
                     uint64_t bench_t0 = bench_clock();
                     uint64_t t0 = plat_now_ns();
-                    uint32_t vs_out_mask = 0;
-                    uint64_t fs_h1 = 0, fs_h2 = 0;
-                    bool hit = prog_inline_warm_ready(p, fs_tf, &vs_out_mask, &fs_h1, &fs_h2) &&
-                               prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2);
+                    bool warm_ok = have_peek_fs
+                                       ? (vk_spirv_has_cached(peek_vs_spv) && vk_spirv_has_cached(peek_fs_spv))
+                                       : prog_inline_warm_ready(p, fs_tf, &vs_out_mask, &fs_h1, &fs_h2);
+                    bool hit = warm_ok && prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2, false);
                     uint64_t dt = plat_now_ns() - t0;
                     if (!urgent) vk_warm_shader_burst_account_ex(&warm_shader_burst, frame, dt, hit);
                     account_build_wait(dt);
@@ -6344,7 +6418,7 @@ typedef struct {
 
 // Everything a pipeline bakes in, captured by value so it can be built on a worker thread.
 #define ZERO_BINDING 16
-typedef struct {
+typedef struct PipeKey {
     Prog *prog;
     VkFormat color[8], depth, stencil;
     uint32_t ncolor, samples;
@@ -6359,7 +6433,7 @@ typedef struct {
     uint8_t rp_roaa_mode, rp_subpass;
 } PipeKey;
 
-typedef struct {
+typedef struct Pipe {
     PipeKey k;
     uint64_t hash;
     VkPipeline pipe;
@@ -6399,11 +6473,21 @@ static Pipe *last_pipeline;  // (draw_'s: the previous draw's, reused when nothi
 static int pipe_keep(void) {
     static int keep = -1;
     if (keep < 0) {
-        extern bool vk_low_ram(void);
+        extern bool vk_low_ram(void), vk_low_ram_auto(long *total_mb);
         const char *e = getenv("LARECOMP_PIPE_KEEP");
         // (every GPU but Adreno's: an Xclipse 530 reached 8165 pipelines and 1.6 GB of malloc in an hour, an Xclipse 540
         // 4375 in 10 minutes, killed for low memory - #327 #345; Turnip's cost little each)
-        keep = e ? atoi(e) : (g_vk.props.vendorID != 0x5143 || vk_low_ram()) ? 1500 : 0;
+        // Decision #3 (Stage S19): raise to 3000 strictly on >= 10 GiB non-Qualcomm devices (guarded dynamically by
+        // MemAvailable >= 1600 MiB and VMA < 32000 inside pipe_evict), keeping <= 8 GiB devices unchanged at 1500.
+        if (e) {
+            keep = atoi(e);
+        } else if (g_vk.props.vendorID != 0x5143 || vk_low_ram()) {
+            long total_mb = 0;
+            (void)vk_low_ram_auto(&total_mb);
+            keep = (!vk_low_ram() && total_mb >= 10240) ? 3000 : 1500;
+        } else {
+            keep = 0;
+        }
         if (keep > 0) LOG("[vk] pipelines kept: at most %d (the least recently used ones destroyed)\n", keep);
     }
     return keep;
@@ -6421,6 +6505,12 @@ static void pipe_evict(void) {
         Pipe *p = pipe_cache.entries[i].object;
         if (p && !p->evicted && atomic_load(&p->state) == 1) live++;
     }
+#ifdef __ANDROID__
+    if (keep > 1500 && live > 1500 && (warm_mem_avail_mb() < 1600u || vk_proc_vma_count() >= 32000u)) {
+        keep = 1500;
+        save_prewarm_sweep_now_async();
+    }
+#endif
     if (!oom && live <= keep) { bench_elapsed(BP_EVICT_NS, evict_start); return; }
     uint64_t done = vk_completed_seq();
     int target = oom ? live * 3 / 4 : keep * 4 / 5, gone = 0;
@@ -6509,7 +6599,8 @@ static int prog_keep(void) {
     static int keep = -1;
     if (keep < 0) {
         const char *e = getenv("LARECOMP_PROG_KEEP");
-        keep = e ? atoi(e) : pipe_keep() > 0 ? 1000 : 0;
+        int pk = pipe_keep();
+        keep = e ? atoi(e) : (pk >= 3000 ? 1800 : (pk > 0 ? 1000 : 0));
         if (keep > 0) LOG("[vk] programs kept: at most %d (the ones unused for minutes freed)\n", keep);
     }
     return keep;
@@ -6518,8 +6609,16 @@ static int prog_keep(void) {
 static void prog_evict(void) {
     static uint32_t next;
     int keep = prog_keep(), live = atomic_load(&live_programs);
-    if (keep <= 0 || g_exec_s < next || live <= keep) return;
+    int floor_keep = keep > 1000 ? 1000 : keep;
+    if (keep <= 0 || g_exec_s < next || live <= floor_keep) return;
     next = g_exec_s + 10;  // (every 10 s)
+#ifdef __ANDROID__
+    if (keep > 1000 && (warm_mem_avail_mb() < 1600u || vk_proc_vma_count() >= 32000u)) {
+        keep = 1000;
+        save_prewarm_sweep_now_async();
+    }
+#endif
+    if (live <= keep) return;
     uint64_t done = vk_completed_seq();
     int target = keep * 4 / 5, freed = 0, fpipes = 0;
     static uint32_t ages[2];  // (s: oldest first, the unused for 10 minutes, then for 3 - LARECOMP_PROG_AGE=<s>: the
@@ -6890,6 +6989,7 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
                                             k->prog->vs_nwords, k->prog->fs_nwords,
                                             &k->color, (uint32_t)(sizeof(PipeKey) - offsetof(PipeKey, color)),
                                             pm_flags);
+            if (save_prewarm_enabled()) save_prewarm_record_live(k);
         }
 #endif
     }
@@ -7554,6 +7654,8 @@ uint32_t vk_exec_precompile_pipe_batch(const PipeManifestRec *recs, uint32_t n,
                                        uint32_t *out_ok_mask, uint32_t *out_failed) {
     return vk_exec_precompile_pipe_batch_cache(g_vk.pcache, recs, n, out_ok_mask, out_failed);
 }
+
+#include "save_prewarm.inc"
 #endif
 
 // ================================================================== feedback snapshots (renderer.m resolve_feedback)
@@ -11330,6 +11432,8 @@ void vk_exec_reset(void) {
 #ifdef __ANDROID__
     vk_precompile_stop_and_drain();
     vk_precompile_clear_ready();
+    save_prewarm_report("reboot");
+    save_prewarm_reset();
     prewarm_reset();
     cw_reset();
     vk_warm_budget_reset(&warm_budget);
@@ -14295,21 +14399,32 @@ static void draw_(CmdRec *r, bool indexed) {
                 if (rt0->format == 0x25u && (rt0->flags & 1u) != 0u) pp->rt0_promo_role = 1u;
                 else if (rt0->format == 0x3Du && vk_texture_scale_group(rt0) != RS_NONE) pp->rt0_promo_role = 2u;
             }
-            if (prewarm_enabled() && !pr->fetch_n) prewarm_record(&k);
-            bool zs_pipe = zero_skip_draw ||
-                           (vk_precompile_is_ready() && !keep && !g_inline_steal && !sync_shaders() &&
-                            st.rt.depth != NULL && pr && pr->fi && (pr->fi->uses_discard || pr->fi->writes_depth));
-            schedule_pipeline_build_ex(pp, keep, zs_pipe);
+            if (!pr->fetch_n) {
+                if (save_prewarm_enabled()) save_prewarm_record_live(&k);
+                else if (prewarm_enabled()) prewarm_record(&k);
+            }
+            if (!pr->fetch_n && save_prewarm_try_adopt_pipe(pp)) {
+                /* Adopted live VkPipeline from Stage S19 SpvPipePool in ~1 us! */
+            } else {
+                bool zs_pipe = zero_skip_draw ||
+                               (vk_precompile_is_ready() && !keep && !g_inline_steal && !sync_shaders() &&
+                                st.rt.depth != NULL && pr && pr->fi && (pr->fi->uses_discard || pr->fi->writes_depth));
+                schedule_pipeline_build_ex(pp, keep, zs_pipe);
+            }
 #else
             schedule_pipeline_build_ex(pp, keep, false);
 #endif
         } else if (pp->evicted) {  // (destroyed by pipe_evict: built again)
             pp->evicted = false;
 #ifdef __ANDROID__
-            bool zs_pipe = zero_skip_draw ||
-                           (vk_precompile_is_ready() && !keep && !g_inline_steal && !sync_shaders() &&
-                            st.rt.depth != NULL && pr && pr->fi && (pr->fi->uses_discard || pr->fi->writes_depth));
-            schedule_pipeline_build_ex(pp, keep, zs_pipe);
+            if (!pr->fetch_n && save_prewarm_try_adopt_pipe(pp)) {
+                /* Re-adopted live VkPipeline from Stage S19 SpvPipePool! */
+            } else {
+                bool zs_pipe = zero_skip_draw ||
+                               (vk_precompile_is_ready() && !keep && !g_inline_steal && !sync_shaders() &&
+                                st.rt.depth != NULL && pr && pr->fi && (pr->fi->uses_discard || pr->fi->writes_depth));
+                schedule_pipeline_build_ex(pp, keep, zs_pipe);
+            }
 #else
             schedule_pipeline_build_ex(pp, keep, false);
 #endif
@@ -16818,7 +16933,8 @@ void vk_execute_now(uint64_t handle) {
 void backend_execute(uint64_t handle) {
 #endif
 #ifdef __ANDROID__
-    if (prewarm_enabled()) prewarm_tick();
+    if (save_prewarm_enabled()) save_prewarm_tick();
+    else if (prewarm_enabled()) prewarm_tick();
     compute_warm_tick();
 #endif
     PROF_T0();
@@ -16841,7 +16957,8 @@ void backend_execute(uint64_t handle) {
     else renderer_submit();
 #ifdef __ANDROID__
     game_pending = false;
-    if (prewarm_enabled()) prewarm_tick();
+    if (save_prewarm_enabled()) save_prewarm_tick();
+    else if (prewarm_enabled()) prewarm_tick();
     compute_warm_tick();
 #endif
 }

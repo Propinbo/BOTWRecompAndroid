@@ -14,6 +14,7 @@ enum {
     PLAT_CPU_ROLE_GUEST_HOT = 3,
     PLAT_CPU_ROLE_WORKER = 4,
     PLAT_CPU_ROLE_AUX = 5,
+    PLAT_CPU_ROLE_WORKER_BURST = 6,
 };
 #endif
 
@@ -214,6 +215,9 @@ static inline uint64_t plat_cpu_topo_mask_for_role(const PlatCpuTopo *t, int mod
             return mode == 3 ? 0 : t->guest_hot_mask;
         case PLAT_CPU_ROLE_WORKER:
             return t->worker_mask;
+        case PLAT_CPU_ROLE_WORKER_BURST:
+            // Dual-L2 6+2 (e.g. Oryon SM8750): widen across L2 #0 little cores (0-5), keeping prime pair (6-7) clear.
+            return t->little_mask;
         default:
             return 0;
         }
@@ -232,6 +236,11 @@ static inline uint64_t plat_cpu_topo_mask_for_role(const PlatCpuTopo *t, int mod
         case PLAT_CPU_ROLE_WORKER:
         case PLAT_CPU_ROLE_AUX:
             return t->little_mask;
+        case PLAT_CPU_ROLE_WORKER_BURST:
+            // Stage S19 Loading-Screen Burst: 4x A720 + 2x X4 (0x3F = cpu0..5 on MT6991/MT6993),
+            // leaving cpu6 (X4) and cpu7 (X925) completely free for guest Yaz0/FRES loading & vk-render.
+            return t->guest_pair_mask ? (t->little_mask | t->guest_pair_mask)
+                                      : ((t->little_mask | t->mid_big_mask) & ~t->prime_mask);
         default:
             return 0;
         }
@@ -248,6 +257,9 @@ static inline uint64_t plat_cpu_topo_mask_for_role(const PlatCpuTopo *t, int mod
         case PLAT_CPU_ROLE_WORKER:
         case PLAT_CPU_ROLE_AUX:
             return t->little_mask;
+        case PLAT_CPU_ROLE_WORKER_BURST:
+            return t->guest_pair_mask ? (t->little_mask | t->guest_pair_mask)
+                                      : ((t->little_mask | t->mid_big_mask) & ~t->prime_mask);
         default:
             return 0;
         }
@@ -266,6 +278,11 @@ static inline uint64_t plat_cpu_topo_mask_for_role(const PlatCpuTopo *t, int mod
         return t->big_mask;
     case PLAT_CPU_ROLE_WORKER:
         return t->little_mask;
+    case PLAT_CPU_ROLE_WORKER_BURST: {
+        uint64_t bm = t->guest_pair_mask ? (t->little_mask | t->guest_pair_mask)
+                                         : ((t->little_mask | t->mid_big_mask) & ~t->prime_mask);
+        return bm ? bm : t->allowed_mask;
+    }
     default:
         return 0;
     }

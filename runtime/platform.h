@@ -138,6 +138,7 @@ enum {
     PLAT_CPU_ROLE_GUEST_HOT = 3,
     PLAT_CPU_ROLE_WORKER = 4,
     PLAT_CPU_ROLE_AUX = 5,
+    PLAT_CPU_ROLE_WORKER_BURST = 6,
 };
 #endif
 #ifndef PLAT_CPU_AFFINITY_X925_SOLO
@@ -156,6 +157,9 @@ bool plat_cpu_is_dual_6plus2(void);
 bool plat_cpu_supports_prime_pair(void);
 bool plat_adpf_guests_enabled(void);
 bool plat_worker_thread_pin(void);
+void plat_worker_set_burst(bool active);
+bool plat_worker_burst_active(void);
+bool plat_worker_thread_pin_burst(bool burst, int nice_val);
 void plat_render_thread_pin(void);
 bool plat_render_verify_solo_affinity(void);
 bool plat_render_verify_prime_pair_affinity(void);

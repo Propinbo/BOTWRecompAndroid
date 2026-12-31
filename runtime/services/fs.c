@@ -1210,9 +1210,19 @@ uint32_t fs_save_commits(uint64_t *ns) {
     pthread_mutex_unlock(&save_mutex);
     return n;
 }
-static void save_read(const HostFile *f, int64_t off, int64_t size) {
+#ifdef __ANDROID__
+extern void vk_save_prewarm_on_mount(const char *save_root);
+extern void vk_save_prewarm_on_save_read(const char *path, const uint8_t *buf, size_t n, bool save_pending);
+#endif
+static void save_read(const HostFile *f, int64_t off, int64_t size, const uint8_t *buf, ssize_t nread) {
     if (!f->save || off || !save_game_path(f->path)) return;
     LOG("[save] the game reads %s, %lld bytes (load %u)\n", f->path, (long long)size, __atomic_add_fetch(&save_loads, 1, __ATOMIC_RELAXED));
+#ifdef __ANDROID__
+    if (nread > 0) vk_save_prewarm_on_save_read(f->path, buf, (size_t)nread, fs_save_pending());
+#else
+    (void)buf;
+    (void)nread;
+#endif
 }
 static void save_dirty(bool save) { if (save) __atomic_store_n(&save_dirty_ns, plat_now_ns() | 1, __ATOMIC_RELAXED); }
 bool fs_save_pending(void) {
@@ -1249,7 +1259,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         uint64_t bench_read_t = bench_clock();
         ssize_t n = pread_guest(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, (uint64_t)off);
         bench_io_done(BP_FILE_NS, BP_FILE_BYTES, bench_read_t, n > 0 ? (uint64_t)n : 0);
-        save_read(f, off, size);
+        save_read(f, off, size, (const uint8_t *)(uintptr_t)b->addr, n);
         if (strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);
         }
@@ -1556,6 +1566,9 @@ static Service *open_host_fs(const char *sub) {
     mkdir(cmd, 0755);
     own_save(fs->root);
     LOG("[fs] mounted host directory %s\n", fs->root);
+#ifdef __ANDROID__
+    if (fs->save && strcmp(sub, "save_0") == 0) vk_save_prewarm_on_mount(fs->root);
+#endif
     return service_new("IFileSystem", filesystem, fs);
 }
 

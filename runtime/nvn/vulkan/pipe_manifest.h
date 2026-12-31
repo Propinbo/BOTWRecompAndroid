@@ -121,6 +121,23 @@ uint32_t pipe_manifest_prune_uncompiled_tier2(PipeManifest *m);
 /* Drops ALL uncompiled records (including legacy Tier-1 records whose SPIR-V is gone) after a complete Stage-2 pass. */
 uint32_t pipe_manifest_prune_uncompiled_all(PipeManifest *m);
 
+/* Deterministic 64-bit record hash matching internal index key (for save_prewarm_idx.bin). */
+uint64_t pipe_manifest_rec_hash(uint64_t vs_h, uint64_t fs_h, const void *baked, uint32_t baked_size);
+
+/* Batch-resolves an array of 64-bit rec_hashes into PipeManifestRec snapshots filtered strictly
+ * to active video_profile_epoch (Safeguard 3). Returns number of resolved records written. */
+uint32_t pipe_manifest_resolve_hashes(PipeManifest *m, const uint64_t *hashes, uint32_t n_hashes,
+                                      uint32_t want_epoch, PipeManifestRec *out_recs, uint32_t max_out);
+
+/* Tier-3 unvisited-biome fallback snapshot filtered to want_epoch, excluding any hashes in exclude_hashes.
+ * Prioritizes Tier-1 live-harvested records ahead of Tier-2 synthesized records. */
+uint32_t pipe_manifest_fallback_snapshot(PipeManifest *m, uint32_t want_epoch, uint8_t map_type,
+                                         const uint64_t *exclude_hashes, uint32_t n_exclude,
+                                         PipeManifestRec *out_recs, uint32_t max_out);
+
+/* Marks a single record identified by rec_hash as compiled for want_epoch (Pass-2 cold pre-build). */
+void pipe_manifest_mark_hash_compiled(PipeManifest *m, uint64_t rec_hash, uint32_t want_epoch);
+
 /* Synchronize manifest epoch & re-hydrate records in-place after a live Settings toggle (SDR <-> P3/HDR10). */
 void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env);
 

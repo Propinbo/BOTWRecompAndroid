@@ -79,6 +79,9 @@ static void test_dimensity_9400_plus_capacity(void) {
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_WORKER) == 0x0Full);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_AUX) == 0x0Full);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_ALL) == 0xFFull);
+    // Stage S19 Loading-Screen Burst: 0x3F (cpu0..5 = 4x A720 + 2x X4), leaving cpu6 (X4) and cpu7 (X925) free!
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_WORKER_BURST) == 0x3Full);
+    assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_WORKER_BURST) == 0x3Full);
 }
 
 static void test_dimensity_9500_mt6993_capacity(void) {
@@ -137,6 +140,7 @@ static void test_sd8_gen3_and_invalid_topologies(void) {
     assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_PRESENT) == 0x3Cull);
     assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_GUEST_HOT) == 0x3Cull);
     assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_WORKER) == 0x03ull);
+    assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_WORKER_BURST) == 0x3Full);
     assert(plat_cpu_topo_mask_for_role(&t, 2, PLAT_CPU_ROLE_PRESENT) == 0x3Cull);
     assert(plat_cpu_topo_mask_for_role(&t, 2, PLAT_CPU_ROLE_GUEST_HOT) == 0x3Cull);
     assert(plat_cpu_topo_mask_for_role(&t, 3, PLAT_CPU_ROLE_RENDER) == 0xC0ull);
@@ -413,6 +417,20 @@ static void test_cpulist_and_coloros_subset_probe(void) {
     assert(t.valid && t.allowed_mask == 0xFFull && t.little_mask == 0x0Full && t.big_mask == 0xF0ull);
     assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_RENDER) == 0xF0ull);
     assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_WORKER) == 0x0Full);
+    /* Stage S19 burst role on MT6993 (4+3+1) must match 0x3F across modes 1..5 (keeping cpu6..7 free). */
+    assert(plat_cpu_topo_mask_for_role(&t, 1, PLAT_CPU_ROLE_WORKER_BURST) == 0x3Full);
+    assert(plat_cpu_topo_mask_for_role(&t, 2, PLAT_CPU_ROLE_WORKER_BURST) == 0x3Full);
+    assert(plat_cpu_topo_mask_for_role(&t, 3, PLAT_CPU_ROLE_WORKER_BURST) == 0x3Full);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_WORKER_BURST) == 0x3Full);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_WORKER_BURST) == 0x3Full);
+    assert(plat_cpu_topo_mask_for_role(&t, 0, PLAT_CPU_ROLE_WORKER_BURST) == 0ull);
+
+    /* Stage S19 burst role on generic 4+4 (no prime tier): stays strictly on little_mask (0x0F). */
+    const uint32_t cap_4p4[8] = {450, 450, 450, 450, 950, 950, 950, 950};
+    const long khz_4p4[8] = {2000000, 2000000, 2000000, 2000000, 3000000, 3000000, 3000000, 3000000};
+    PlatCpuTopo t44;
+    plat_cpu_topo_classify_cache(cap_4p4, khz_4p4, 1, 8, 0xFFull, &t44);
+    assert(t44.valid && plat_cpu_topo_mask_for_role(&t44, 1, PLAT_CPU_ROLE_WORKER_BURST) == 0x0Full);
 
     // Case 2 (Genuine cgroup cpuset restriction): cgroup itself allows only 0xF0 -> must remain 0xF0 and fail closed.
     MockSoloMaskCtx cgroup_restricted = {.allowed_mask = 0xF0ull, .cur_mask = 0xF0ull};

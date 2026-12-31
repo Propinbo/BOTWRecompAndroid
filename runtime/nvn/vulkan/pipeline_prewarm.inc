@@ -345,6 +345,9 @@ static void pw_save_job(void *arg) {
 
 // Any thread (the event thread when the app goes to the background): what is recorded and not in the file yet, now.
 void vk_prewarm_flush_now(void) {
+#ifdef SPW_HAVE_SAVE_PREWARM
+    save_prewarm_flush_now();
+#endif
     unsigned n = atomic_load_explicit(&pw_published, memory_order_acquire);
     if (!pw_records || !n || n <= atomic_load_explicit(&pw_saved_count, memory_order_relaxed)) return;
     pthread_mutex_lock(&pw_save_lock);

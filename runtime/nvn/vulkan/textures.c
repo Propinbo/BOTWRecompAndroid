@@ -2728,6 +2728,12 @@ fail:
     return false;
 }
 
+/* Stage S19: Pre-instantiate the BC4 GPU compute shadow decoder pipeline on vk-render during
+ * Loading Screen so the first in-game BC4 nameplate decode does not stall a gameplay frame (~50 ms). */
+void vk_bc4_gpu_prewarm(void) {
+    (void)bc4_gpu_init();
+}
+
 static bool bc4_ensure_buf(uint64_t need) {
     uint64_t alloc = (need + 65535ull) & ~65535ull;
     if (!alloc) alloc = 65536ull;

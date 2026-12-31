@@ -26,7 +26,7 @@ uint32_t pipe_manifest_compute_epoch(const PipeManifestEnv *env) {
     return c ? c : 1u;
 }
 
-static uint64_t pm_rec_hash(uint64_t vs_h, uint64_t fs_h, const void *baked, uint32_t baked_size) {
+uint64_t pipe_manifest_rec_hash(uint64_t vs_h, uint64_t fs_h, const void *baked, uint32_t baked_size) {
     uint32_t c1 = vk_pack_crc32c(baked, baked_size);
     uint64_t h = vs_h ^ (fs_h * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)c1 << 32) ^ baked_size;
     h ^= h >> 30;
@@ -35,6 +35,10 @@ static uint64_t pm_rec_hash(uint64_t vs_h, uint64_t fs_h, const void *baked, uin
     h *= 0x94D049BB133111EBull;
     h ^= h >> 31;
     return h ? h : 1ull;
+}
+
+static uint64_t pm_rec_hash(uint64_t vs_h, uint64_t fs_h, const void *baked, uint32_t baked_size) {
+    return pipe_manifest_rec_hash(vs_h, fs_h, baked, baked_size);
 }
 
 static bool pm_index_grow_locked(PipeManifest *m, size_t min_cap) {
@@ -467,6 +471,118 @@ uint32_t pipe_manifest_prune_uncompiled_all(PipeManifest *m) {
     uint32_t dropped = pm_compact_locked(m, true, true);
     pthread_mutex_unlock(&m->lock);
     return dropped;
+}
+
+uint32_t pipe_manifest_resolve_hashes(PipeManifest *m, const uint64_t *hashes, uint32_t n_hashes,
+                                      uint32_t want_epoch, PipeManifestRec *out_recs, uint32_t max_out) {
+    if (!m || !hashes || !n_hashes || !out_recs || !max_out ||
+        !atomic_load_explicit(&m->open_ok, memory_order_acquire))
+        return 0;
+    uint32_t got = 0;
+    pthread_mutex_lock(&m->lock);
+    /* Safeguard 3: strictly verify manifest is hydrated for the active video_profile_epoch. */
+    if (m->cur_epoch == want_epoch && m->idx_cap && m->idx_slot) {
+        size_t mask = m->idx_cap - 1u;
+        for (uint32_t i = 0; i < n_hashes && got < max_out; i++) {
+            uint64_t h = hashes[i];
+            if (!h) continue;
+            size_t pos = (size_t)(h & mask);
+            for (size_t probe = 0; probe < m->idx_cap; probe++) {
+                uint32_t sl = m->idx_slot[pos];
+                if (!sl) break;
+                if (m->idx_hash[pos] == h) {
+                    const PipeManifestRec *r = &m->recs[sl - 1u];
+                    if (r->vs_spv_hash && r->fs_spv_hash) {
+                        out_recs[got++] = *r;
+                    }
+                    break;
+                }
+                pos = (pos + 1u) & mask;
+            }
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return got;
+}
+
+uint32_t pipe_manifest_fallback_snapshot(PipeManifest *m, uint32_t want_epoch, uint8_t map_type,
+                                         const uint64_t *exclude_hashes, uint32_t n_exclude,
+                                         PipeManifestRec *out_recs, uint32_t max_out) {
+    (void)map_type;
+    if (!m || !out_recs || !max_out || !atomic_load_explicit(&m->open_ok, memory_order_acquire)) return 0;
+
+    /* Build temporary open-addressed exclusion set when exclude_hashes provided. */
+    uint64_t *ex_set = NULL;
+    size_t ex_cap = 0;
+    if (exclude_hashes && n_exclude > 0) {
+        ex_cap = 1024u;
+        while (ex_cap < (size_t)n_exclude * 2u) ex_cap *= 2u;
+        ex_set = (uint64_t *)calloc(ex_cap, sizeof *ex_set);
+        if (ex_set) {
+            size_t emask = ex_cap - 1u;
+            for (uint32_t i = 0; i < n_exclude; i++) {
+                uint64_t h = exclude_hashes[i];
+                if (!h) continue;
+                size_t p = (size_t)(h & emask);
+                while (ex_set[p] && ex_set[p] != h) p = (p + 1u) & emask;
+                ex_set[p] = h;
+            }
+        }
+    }
+
+    uint32_t got = 0;
+    pthread_mutex_lock(&m->lock);
+    if (m->cur_epoch == want_epoch && m->count > 0) {
+        size_t emask = ex_cap ? (ex_cap - 1u) : 0u;
+        /* Pass 0: Tier-1 live-harvested compiled records; Pass 1: Tier-2 AOT v4 compiled records. */
+        for (int pass = 0; pass < 2 && got < max_out; pass++) {
+            for (uint32_t i = 0; i < m->count && got < max_out; i++) {
+                const PipeManifestRec *r = &m->recs[i];
+                if (!r->vs_spv_hash || !r->fs_spv_hash) continue;
+                if (r->compiled_epoch != want_epoch) continue;
+                bool is_live = (r->flags & PM_FLAG_TIER_MASK) != PM_FLAG_TIER_SYNTH;
+                if ((pass == 0 && !is_live) || (pass == 1 && is_live)) continue;
+                if (ex_set) {
+                    uint64_t h = pm_rec_hash(r->vs_spv_hash, r->fs_spv_hash, r->baked, m->env.baked_size);
+                    size_t p = (size_t)(h & emask);
+                    bool skip = false;
+                    while (ex_set[p]) {
+                        if (ex_set[p] == h) { skip = true; break; }
+                        p = (p + 1u) & emask;
+                    }
+                    if (skip) continue;
+                }
+                out_recs[got++] = *r;
+            }
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    free(ex_set);
+    return got;
+}
+
+void pipe_manifest_mark_hash_compiled(PipeManifest *m, uint64_t rec_hash, uint32_t want_epoch) {
+    if (!m || !rec_hash || !atomic_load_explicit(&m->open_ok, memory_order_acquire)) return;
+    pthread_mutex_lock(&m->lock);
+    if (m->cur_epoch == want_epoch && m->idx_cap && m->idx_slot) {
+        size_t mask = m->idx_cap - 1u;
+        size_t pos = (size_t)(rec_hash & mask);
+        for (size_t probe = 0; probe < m->idx_cap; probe++) {
+            uint32_t sl = m->idx_slot[pos];
+            if (!sl) break;
+            if (m->idx_hash[pos] == rec_hash) {
+                PipeManifestRec *r = &m->recs[sl - 1u];
+                if (r->compiled_epoch != want_epoch) {
+                    r->compiled_epoch = want_epoch;
+                    m->dirty = true;
+                    m->dirty_gen++;
+                }
+                break;
+            }
+            pos = (pos + 1u) & mask;
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
 }
 
 void pipe_manifest_sync_env(PipeManifest *m, const PipeManifestEnv *env) {
