@@ -20,8 +20,11 @@ enum {
 #ifndef PLAT_CPU_AFFINITY_X925_SOLO
 #define PLAT_CPU_AFFINITY_X925_SOLO 4
 #endif
+#ifndef PLAT_CPU_AFFINITY_PRIME_PAIR
+#define PLAT_CPU_AFFINITY_PRIME_PAIR 5
+#endif
 #ifndef PLAT_CPU_AFFINITY_MAX
-#define PLAT_CPU_AFFINITY_MAX PLAT_CPU_AFFINITY_X925_SOLO
+#define PLAT_CPU_AFFINITY_MAX PLAT_CPU_AFFINITY_PRIME_PAIR
 #endif
 
 typedef struct {
@@ -193,6 +196,10 @@ static inline bool plat_cpu_topo_supports_x925_solo(const PlatCpuTopo *t) {
     return t && t->valid && !t->dual_6plus2 && t->n_prime == 1 && t->n_mid_big >= 3 && t->n_little >= 2;
 }
 
+static inline bool plat_cpu_topo_supports_prime_pair(const PlatCpuTopo *t) {
+    return plat_cpu_topo_supports_x925_solo(t) && t->n_render_pair >= 2;
+}
+
 static inline uint64_t plat_cpu_topo_mask_for_role(const PlatCpuTopo *t, int mode, int role) {
     if (!t || mode <= 0 || !t->valid) return 0;
     if (t->dual_6plus2) {
@@ -207,6 +214,24 @@ static inline uint64_t plat_cpu_topo_mask_for_role(const PlatCpuTopo *t, int mod
             return mode == 3 ? 0 : t->guest_hot_mask;
         case PLAT_CPU_ROLE_WORKER:
             return t->worker_mask;
+        default:
+            return 0;
+        }
+    }
+    if (mode == PLAT_CPU_AFFINITY_PRIME_PAIR && plat_cpu_topo_supports_prime_pair(t)) {
+        switch (role) {
+        case PLAT_CPU_ROLE_ALL:
+            return t->allowed_mask;
+        case PLAT_CPU_ROLE_RENDER:
+            // Multi-core prime pair (cpus 6-7 on 4+3+1 MT6991): avoids single-core kernel affinity reset to 0-7
+            // while keeping vk-render strictly off little A720 cores and leaving cpu7 free of guest threads.
+            return t->render_pair_mask;
+        case PLAT_CPU_ROLE_PRESENT:
+        case PLAT_CPU_ROLE_GUEST_HOT:
+            return t->mid_big_mask;
+        case PLAT_CPU_ROLE_WORKER:
+        case PLAT_CPU_ROLE_AUX:
+            return t->little_mask;
         default:
             return 0;
         }
@@ -255,6 +280,10 @@ static inline int plat_cpu_affinity_mode_resolve(const PlatCpuTopo *t, int confi
     if (!t || !t->valid) return 0;
     if (configured_mode == PLAT_CPU_AFFINITY_X925_SOLO &&
         (fallen_back || !plat_cpu_topo_supports_x925_solo(t))) {
+        return 1;
+    }
+    if (configured_mode == PLAT_CPU_AFFINITY_PRIME_PAIR &&
+        !plat_cpu_topo_supports_prime_pair(t)) {
         return 1;
     }
     return configured_mode;
@@ -342,6 +371,31 @@ static inline bool plat_x925_solo_verify_mask(const PlatCpuTopo *t, PlatCpuMaskR
     write_fn(ctx, t->prime_mask);
     uint64_t retry_got = 0;
     if (read_fn(ctx, &retry_got) && retry_got == t->prime_mask) {
+        if (out_got) *out_got = got;
+        if (out_retried_ok) *out_retried_ok = true;
+        return true;
+    }
+    if (out_got) *out_got = retry_got ? retry_got : got;
+    return false;
+}
+
+// Verify render-thread PRIME_PAIR mask (e.g. 0xc0 = cpu6..7), retrying once before falling back to big_mask (0xf0)
+// while keeping PRESENT/GUEST_HOT on mid_big_mask (0x70) so prime cpu7 stays uncontested and A720 is never entered.
+static inline bool plat_prime_pair_verify_mask(const PlatCpuTopo *t, bool already_big_fallback,
+                                               PlatCpuMaskReadFn read_fn, PlatCpuMaskWriteFn write_fn, void *ctx,
+                                               uint64_t *out_got, bool *out_retried_ok) {
+    if (out_got) *out_got = 0;
+    if (out_retried_ok) *out_retried_ok = false;
+    if (!t || !t->valid || !plat_cpu_topo_supports_prime_pair(t) || !read_fn || !write_fn) return true;
+    uint64_t want = already_big_fallback ? t->big_mask : t->render_pair_mask;
+    uint64_t got = 0;
+    if (read_fn(ctx, &got) && got == want) {
+        if (out_got) *out_got = got;
+        return true;
+    }
+    write_fn(ctx, want);
+    uint64_t retry_got = 0;
+    if (read_fn(ctx, &retry_got) && retry_got == want) {
         if (out_got) *out_got = got;
         if (out_retried_ok) *out_retried_ok = true;
         return true;

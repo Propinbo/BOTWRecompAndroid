@@ -158,6 +158,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         if (mode == RES_DYNAMIC) { dyn_update(now, gpu_ms); share = g_dyn; }
 #ifdef RES_HAS_EXTENDED_SCALES
         else if (mode == RES_Q85) { share = 0.85; snap16 = true; }
+        else if (mode == RES_Q80) { share = 0.80; snap16 = true; }
 #endif
         else if (mode == RES_Q75) share = 0.75;
 #ifdef RES_HAS_EXTENDED_SCALES

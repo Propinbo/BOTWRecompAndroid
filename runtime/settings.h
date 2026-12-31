@@ -13,7 +13,7 @@ static inline bool out_lines_ok(int n) {
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12,
-       RES_Q65 = 13, RES_Q68 = 14, RES_Q70 = 15, RES_Q85 = 16 };
+       RES_Q65 = 13, RES_Q68 = 14, RES_Q70 = 15, RES_Q85 = 16, RES_Q80 = 17 };
 #define RES_HAS_EXTENDED_SCALES 1
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { OUT_AUTO = -1 };  // (Settings.out_lines)
@@ -52,7 +52,7 @@ typedef struct {
     bool center_world_map;  // use the original map proportions on narrow landscape screens in Unlocked mode
     bool fullscreen;
     int dyn_min;         // Internal resolution Dynamic: never below this share of the display, % (50..100; nvn/output_scale.c)
-    int res_mode;        // RES_MATCH, 1..4 (N x the Switch's docked 900p scene), RES_DYNAMIC, RES_Q85/75/70/68/65/50/25 (share of the display)
+    int res_mode;        // RES_MATCH, 1..4 (N x the Switch's docked 900p scene), RES_DYNAMIC, RES_Q85/80/75/70/68/65/50/25 (share of the display)
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
                          // screen at the end (0: the screen's own; 1440 ... 540, settings.c out_lines_ok; OUT_AUTO: 1080 on taller

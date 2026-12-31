@@ -143,17 +143,22 @@ enum {
 #ifndef PLAT_CPU_AFFINITY_X925_SOLO
 #define PLAT_CPU_AFFINITY_X925_SOLO 4
 #endif
-int plat_cpu_affinity_mode(void);  // 0=off, 1=cluster, 2=split, 3=render+workers, 4=X925 solo
+#ifndef PLAT_CPU_AFFINITY_PRIME_PAIR
+#define PLAT_CPU_AFFINITY_PRIME_PAIR 5
+#endif
+int plat_cpu_affinity_mode(void);  // 0=off, 1=cluster, 2=split, 3=render+workers, 4=X925 solo, 5=prime pair
 void plat_cpu_set_auto_affinity(int mode);
 uint32_t plat_cpu_affinity_epoch(void);
 void plat_cpu_reapply_affinity(void);
 void plat_adpf_on_resume(void);
 void vk_android_on_resume(void);
 bool plat_cpu_is_dual_6plus2(void);
+bool plat_cpu_supports_prime_pair(void);
 bool plat_adpf_guests_enabled(void);
 bool plat_worker_thread_pin(void);
 void plat_render_thread_pin(void);
 bool plat_render_verify_solo_affinity(void);
+bool plat_render_verify_prime_pair_affinity(void);
 uint64_t plat_cpu_role_mask(int role);
 uint64_t plat_cpu_all_cores_mask(void);
 bool plat_thread_pin_role(int32_t tid, int role);

@@ -67,10 +67,18 @@ static void test_dimensity_9400_plus_capacity(void) {
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_AUX) == 0x0Full);
     assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_ALL) == 0xFFull);
 
-    // Asymmetric big-cluster split (modes 5 & 6): render pair {6,7} (survives cpu7 park on cpu6),
-    // guest pair {4,5}, workers {0..3}, aux/demoted capped to {0..5} (0x3F, zero overlap with render pair).
+    // Asymmetric big-cluster split (mode 5 PRIME_PAIR): render pair {6,7} (avoids single-core kernel reset),
+    // present & hot guests {4..6} (0x70, leaving cpu7 uncontested), workers & aux {0..3} (0x0F).
     assert(t.render_pair_mask == 0xC0ull && t.n_render_pair == 2);
     assert(t.guest_pair_mask == 0x30ull && t.n_guest_pair == 2);
+    assert(plat_cpu_topo_supports_prime_pair(&t));
+    assert(plat_cpu_affinity_mode_resolve(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, false) == PLAT_CPU_AFFINITY_PRIME_PAIR);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_RENDER) == 0xC0ull);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_PRESENT) == 0x70ull);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_GUEST_HOT) == 0x70ull);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_WORKER) == 0x0Full);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_AUX) == 0x0Full);
+    assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_PRIME_PAIR, PLAT_CPU_ROLE_ALL) == 0xFFull);
 }
 
 static void test_dimensity_9500_mt6993_capacity(void) {
@@ -364,6 +372,23 @@ static void test_x925_solo_fallback_and_resume_recovery(void) {
                PLAT_CPU_AFFINITY_X925_SOLO);
         assert(plat_cpu_topo_mask_for_role(&t, PLAT_CPU_AFFINITY_X925_SOLO, PLAT_CPU_ROLE_RENDER) == 0x80ull);
     }
+
+    // Case 3 (Stage S18 Safeguard 4): PRIME_PAIR verify -> sticky match, 1-shot retry recovery, and fallback to big_mask (0xF0).
+    MockSoloMaskCtx pp_sticky = {.allowed_mask = 0xFFull, .cur_mask = 0xC0ull};
+    assert(plat_prime_pair_verify_mask(&t, false, mock_read_mask, mock_write_mask, &pp_sticky, &got, &retried_ok));
+    assert(!retried_ok && got == 0xC0ull && pp_sticky.write_calls == 0);
+
+    MockSoloMaskCtx pp_transient = {.allowed_mask = 0xFFull, .cur_mask = 0xFFull};
+    assert(plat_prime_pair_verify_mask(&t, false, mock_read_mask, mock_write_mask, &pp_transient, &got, &retried_ok));
+    assert(retried_ok && got == 0xFFull && pp_transient.cur_mask == 0xC0ull && pp_transient.write_calls == 1);
+
+    MockSoloMaskCtx pp_rejected = {.allowed_mask = 0x7Full, .cur_mask = 0x7Full};
+    assert(!plat_prime_pair_verify_mask(&t, false, mock_read_mask, mock_write_mask, &pp_rejected, &got, &retried_ok));
+    assert(!retried_ok && got == 0x40ull);
+
+    MockSoloMaskCtx pp_big_fb = {.allowed_mask = 0xFFull, .cur_mask = 0xF0ull};
+    assert(plat_prime_pair_verify_mask(&t, true, mock_read_mask, mock_write_mask, &pp_big_fb, &got, &retried_ok));
+    assert(!retried_ok && got == 0xF0ull);
 }
 
 static void test_cpulist_and_coloros_subset_probe(void) {

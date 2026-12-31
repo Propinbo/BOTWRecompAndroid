@@ -269,6 +269,7 @@ VkSampler vk_sampler_plain(NvnSamplerDesc *d);  // (the same without depth compa
 VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare);
 VkSampler vk_default_sampler(bool linear);
 VkSampler vk_sampler_for_tex(NvnSamplerDesc *d, bool compare, bool force_nearest, bool world3d_ok);
+VkSampler vk_sampler_for_tex_ex(NvnSamplerDesc *d, bool compare, bool force_nearest, bool world3d_ok, bool discard_fs);
 void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode);
 #ifdef __ANDROID__
 void audio_on_background(bool on);

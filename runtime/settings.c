@@ -485,7 +485,7 @@ void settings_load(void) {
         else if (!strcmp(key, "resolution")) {
             int n = atoi(val);
             g_settings.res_mode = !strcmp(val, "dynamic") ? RES_DYNAMIC : !strcmp(val, "100%") ? RES_MATCH :  // (typed by hand: it ran as 4x)
-                                  !strcmp(val, "85%") ? RES_Q85 :
+                                  !strcmp(val, "85%") ? RES_Q85 : !strcmp(val, "80%") ? RES_Q80 :
                                   (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
                                   !strcmp(val, "70%") ? RES_Q70 : !strcmp(val, "68%") ? RES_Q68 : !strcmp(val, "65%") ? RES_Q65 :
                                   !strcmp(val, "50%") ? RES_Q50 : !strcmp(val, "25%") ? RES_Q25 :
@@ -707,6 +707,7 @@ static void settings_save_locked(void) {
     fprintf(f, "grass = %d\ndynamic_min = %d\n", g_settings.grass ? 1 : 0, g_settings.dyn_min);
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
     else if (g_settings.res_mode == RES_Q85) fprintf(f, "resolution = 85%%\n");
+    else if (g_settings.res_mode == RES_Q80) fprintf(f, "resolution = 80%%\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
     else if (g_settings.res_mode == RES_Q70) fprintf(f, "resolution = 70%%\n");
     else if (g_settings.res_mode == RES_Q68) fprintf(f, "resolution = 68%%\n");

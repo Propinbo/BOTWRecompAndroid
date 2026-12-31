@@ -113,6 +113,7 @@ static inline void k1_slab_reset(void) {}
 #include "edge_aa.h"
 #include "prerot_math.h"
 #include "sampler_cache.h"
+#include "ds_set_cache.h"
 #include "../../settings.h"
 #include "../../paths.h"
 
@@ -2749,6 +2750,7 @@ typedef struct { uint64_t addr, size; } Range;
 static struct {
     RtState rt;
     bool rt_dirty;
+    bool rt_is_rs_out;
     NvnProgram *program;
     uint8_t blend[8][8];
     uint32_t channel_mask;
@@ -3851,6 +3853,8 @@ static void mali_prepare_rt_scales(void) {
                 vk_make_scalable_like(all[k], all[i]);
         break;
     }
+    st.rt_is_rs_out = (st.rt.ncolor > 0 && st.rt.color[0] != NULL &&
+                       vk_texture_scale_group(st.rt.color[0]) == RS_OUT);
 }
 
 static bool mali_rt_check_dims(uint32_t *w_out, uint32_t *minw_out, uint32_t *minh_out, float *sx_out, float *sy_out) {
@@ -4434,6 +4438,8 @@ static void begin_pass_ex(bool cur_draw_has_lr) {
                 if (all[k]->width == all[i]->width && all[k]->height == all[i]->height) vk_make_scalable_like(all[k], all[i]);
             break;
         }
+        st.rt_is_rs_out = (st.rt.ncolor > 0 && st.rt.color[0] != NULL &&
+                           vk_texture_scale_group(st.rt.color[0]) == RS_OUT);
     }
     VkRenderingAttachmentInfo ca[8], da = {0}, sa = {0};
     uint32_t w = 0, minw = UINT32_MAX, minh = UINT32_MAX;  // w: first attachment seen
@@ -7621,20 +7627,45 @@ static int vk_format_int_kind(VkFormat f) {
     }
 }
 
+static bool tex_entry_fast_flags_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_VK_NO_TEX_FASTFLAGS") == NULL ? 1 : 0;
+    return on != 0;
+}
+
 static void tex_int_kinds(int stage, ShaderInfo *si, uint32_t *u, uint32_t *s) {
+    extern uint32_t vk_view_gen;
     *u = *s = 0;
+    const bool ff_ok = !naliases && tex_entry_fast_flags_on();
+    const uint32_t vgen = vk_view_gen;
     for (int i = 0; si && i < si->ntex && i < 32; i++) {
         ShaderTexture *t = &si->tex[i];
         if (t->shadow || t->is_image) continue;
         NvnTexEntry *e = shader_texture_entry(stage, t);
         if (!e || !e->tex) continue;
+        uint8_t ff = 0;
+        if (ff_ok && nvn_tex_ff_read(&e->fmt_flags, &e->flags_gen, vgen, &ff)) {
+            if (!(ff & NVN_TEX_FF_INT_FMT)) continue;
+        }
         TexBackend *b = e->tex->backend;
         uint32_t raw_fmt = (e->has_view && (e->view.setmask & 4)) ? e->view.format : e->tex->format;
         bool may_int = rt_kind(raw_fmt) != 0 || raw_fmt == 0x31 || (b && vk_format_int_kind(b->format) != 0);
-        if (!may_int) continue;
+        if (!may_int) {
+            if (ff_ok && b) {
+                VkFormat tfmt = vk_sampled_format(e->tex, &e->view, e->has_view);
+                bool lin_ok = tfmt == VK_FORMAT_UNDEFINED || vk_format_is_int(tfmt) || vk_format_filters_linear(tfmt);
+                nvn_tex_ff_write(&e->fmt_flags, &e->flags_gen, vgen, lin_ok, false);
+            }
+            continue;
+        }
         if (!b) b = vk_tex(e->tex, false);
-        int k = b ? vk_format_int_kind(vk_view_format(e->tex, b, e->has_view ? &e->view : NULL))
-                  : (raw_fmt == 0x31 ? 2 : rt_kind(raw_fmt));
+        uint32_t vgen_now = vk_view_gen;
+        VkFormat vf = b ? vk_view_format(e->tex, b, e->has_view ? &e->view : NULL) : VK_FORMAT_UNDEFINED;
+        int k = b ? vk_format_int_kind(vf) : (raw_fmt == 0x31 ? 2 : rt_kind(raw_fmt));
+        if (ff_ok && b) {
+            bool lin_ok = vf == VK_FORMAT_UNDEFINED || vk_format_is_int(vf) || vk_format_filters_linear(vf);
+            nvn_tex_ff_write(&e->fmt_flags, &e->flags_gen, vgen_now, lin_ok, k != 0);
+        }
         if (k == 2) *u |= 1u << i;
         else if (k == 1) *s |= 1u << i;
     }
@@ -8541,6 +8572,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     if ((si->cbuf_dynamic & (1u << k)) && r.size) size = r.size > 0x10000 ? 0x10000 : r.size;
     if (size > r.size && r.size) size = r.size;
     if (size < 16) size = 16;
+    static int cbuf_any_dbg = -1;
+    if (cbuf_any_dbg < 0)
+        cbuf_any_dbg = (getenv("LARECOMP_DUMP_CBUF_FS") != NULL || getenv("LARECOMP_LOG_FS_CB") != NULL ||
+                        getenv("LARECOMP_DEBUG_ON_FS_CB") != NULL || getenv("LARECOMP_LOG_CBUF") != NULL ||
+                        getenv("LARECOMP_LOG_PANES") != NULL) ? 1 : 0;
+    if (__builtin_expect(cbuf_any_dbg, 0)) {
     if (g_debug_frame && getenv("LARECOMP_DUMP_CBUF_FS")) {
         // (diagnosis) LARECOMP_DUMP_CBUF_FS=<fs hash>+<fs hash>...: in debug frames, every constant buffer of those
         // fragment shaders' draws, as floats (the first 0x400 bytes)
@@ -8630,16 +8667,17 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             LOG("[cbuf] vs %llx size %llx:%s\n", (unsigned long long)r.addr, (unsigned long long)size, line);
         }
     }
-    if (up_fix.sx > 0 && (stage == 0 || stage == 1)) {  // (a scaled scene's half-size upsample: up_fix - before the
+    }
+    if (__builtin_expect(up_fix.sx > 0, 0) && (stage == 0 || stage == 1)) {  // (a scaled scene's half-size upsample: up_fix - before the
         VkDescriptorBufferInfo d;                       //  in-place reads, which would bind the game's own values)
         if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(r.addr, size, &d)) return d;
     }
-    if (ssao_blur_fix.tw > 0 && stage == 0 && idx == 0) {
+    if (__builtin_expect(ssao_blur_fix.tw > 0, 0) && stage == 0 && idx == 0) {
         VkDescriptorBufferInfo d;
         if (ssao_blur_patch(r.addr, size, &d)) return d;
     }
 #ifdef __ANDROID__
-    {
+    if (__builtin_expect(gmem_placed_(), 0)) {
         VkDescriptorBufferInfo d;
         if (ubo_direct(r.addr, size, &d)) return d;
     }
@@ -8647,7 +8685,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     // snapshot: later CPU writes must not leak in. Shared by the draws of one submission binding the same range:
     // within a command list nothing writes guest memory (no inline UpdateUniformBuffer: that writes through below
     // and drops the shared copies).
-    if (stage == 0 && idx == 0 && size >= 64) {
+    if (stage == 0 && idx == 0 && size >= 64 && (__builtin_expect(st.rt_is_rs_out, 0) || __builtin_expect(cbuf_any_dbg, 0))) {
         // Widescreen: what the HUD's layouts draw through the widened camera moves out towards the screen's edge
         // (widescreen.c widescreen_hud_shift), in its own copy. nn::ui2d's panes: the layout camera's projection in
         // cb3[0..3], the pane's matrix in cb3[4..6] (its x at [4][3]); its text: one matrix, projection times the pane's,
@@ -8657,7 +8695,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         extern bool widescreen_ui_centred(void);
         const float *f = (const float *)(uintptr_t)r.addr;
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
-        {   // LARECOMP_LOG_PANES=n (finding the HUD's pieces: widescreen.c widescreen_hud_top): every nth frame (1: 600th), the
+        if (__builtin_expect(cbuf_any_dbg, 0)) {   // LARECOMP_LOG_PANES=n (finding the HUD's pieces: widescreen.c widescreen_hud_top): every nth frame (1: 600th), the
             // layouts' panes (x, y in layout units) and texts (their matrix)
             static int lp = -1;
             if (lp < 0) {
@@ -8671,7 +8709,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     size >= 0x230 ? f[19] : 0, size >= 0x230 ? f[23] : 0, size >= 0x230 ? f[16] : 0, size >= 0x230 ? f[21] : 0, f[0], f[5],
                     f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], widescreen_ui_centred(), f[0] != 0.0f ? fabsf(f[5] / f[0]) : 0.0f, f[15]);
         }
-        if (t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[1] == 0 && f[2] == 0 &&
+        if (st.rt_is_rs_out && t0 && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[1] == 0 && f[2] == 0 &&
             f[0] > 0) {
             // The minimap group up top with the on-screen controls (widescreen.c widescreen_hud_top): a pane's y (f[23],
             // layout units) and a text's origin (its rows 1 plus a share of row 3: 360 layout units an NDC unit) - and
@@ -11405,8 +11443,11 @@ _Static_assert(offsetof(ShaderKey, soft_linear_rep_v) - offsetof(ShaderKey, soft
                "ShaderKey soft_linear fields must remain contiguous");
 
 static void stage_fill_soft_linear(int stage, const ShaderInfo *si, ShaderKey *k) {
+    extern uint32_t vk_view_gen;
     k->soft_linear = k->soft_linear_mip = k->soft_linear_rep_u = k->soft_linear_rep_v = 0;
     if (!vk_any_format_no_linear() || !si || !si->ntex || !st.tpool || !st.spool) return;
+    const bool ff_ok = !naliases && tex_entry_fast_flags_on();
+    const uint32_t vgen = vk_view_gen;
     for (int i = 0; i < si->ntex && i < 64; i++) {
         const ShaderTexture *t_ = &si->tex[i];
         if (!t_->sampled || t_->shadow || t_->is_image ||
@@ -11416,16 +11457,25 @@ static void stage_fill_soft_linear(int stage, const ShaderInfo *si, ShaderKey *k
         if (!h) continue;
         uint32_t tic = h & 0xFFFFF, tsc = (uint32_t)(h >> 20) & 0xFFF;
         if (tic >= (uint32_t)st.tpool->count || tsc >= (uint32_t)st.spool->count) continue;
+        NvnTexEntry *te = &((NvnTexEntry *)st.tpool->entries)[tic];
+        if (!te->tex) continue;
+        uint8_t ff = 0;
+        if (ff_ok && nvn_tex_ff_read(&te->fmt_flags, &te->flags_gen, vgen, &ff)) {
+            if (ff & NVN_TEX_FF_LINEAR_OK) continue;
+        }
         const NvnSamplerDesc *sd = &((const NvnSamplerDesc *)st.spool->entries)[tsc];
         if (!(sd->mag_filter == 1 || sd->min_filter == 1 || sd->min_filter == 3 || sd->min_filter == 5)) continue;
         uint32_t wu = sd->wrap[0], wv = sd->wrap[1];
         // Emulate CLAMP/CLAMP_TO_EDGE (0, 7) and REPEAT (1); skip MIRROR* and CLAMP_TO_BORDER.
         if ((wu != 0 && wu != 1 && wu != 7) || (wv != 0 && wv != 1 && wv != 7)) continue;
-        const NvnTexEntry *te = &((const NvnTexEntry *)st.tpool->entries)[tic];
-        if (!te->tex) continue;
         NvnTexture *rt = naliases ? alias_read(te->tex) : te->tex;
         VkFormat tfmt = vk_sampled_format(rt, &te->view, te->has_view);
-        if (tfmt == VK_FORMAT_UNDEFINED || vk_format_is_int(tfmt) || vk_format_filters_linear(tfmt)) continue;
+        bool lin_ok = (tfmt == VK_FORMAT_UNDEFINED || vk_format_is_int(tfmt) || vk_format_filters_linear(tfmt));
+        if (ff_ok && rt->backend) {
+            nvn_tex_ff_write(&te->fmt_flags, &te->flags_gen, vgen, lin_ok,
+                             tfmt != VK_FORMAT_UNDEFINED && vk_format_int_kind(tfmt) != 0);
+        }
+        if (lin_ok) continue;
         uint64_t bit = 1ULL << i;
         k->soft_linear |= bit;
         if (sd->min_filter > 1) k->soft_linear_mip |= bit;
@@ -11532,7 +11582,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                     tfmt != VK_FORMAT_UNDEFINED && vk_format_is_int(tfmt));
             }
         }
-        smp = vk_sampler_for_tex(sd, st_->shadow, false, use_world3d);
+        smp = vk_sampler_for_tex_ex(sd, st_->shadow, false, use_world3d, stage == 1 && si && si->uses_discard);
     }
     {   // (diagnosis) LARECOMP_VS_NEAREST=1: the vertex stage's textures through a nearest, clamped sampler - the terrain
         // reads its heights there, and a seam between two tiles that closes with it comes from the filtering
@@ -11570,7 +11620,8 @@ static bool is_ubo(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_
 
 #ifdef __ANDROID__
 typedef union { VkDescriptorBufferInfo b; VkDescriptorImageInfo i; } StageVal;
-static struct { uint64_t seq, h1, h2; VkDescriptorSet ds; } ds_set_cache[4096];
+static DsSetCache ds_set_cache;
+RT_ON_RESET(ds_set_cache_on_reset) { ds_set_cache_reset(&ds_set_cache); }
 
 static inline bool ds_is_img(VkDescriptorType t) {
     return t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
@@ -11578,7 +11629,8 @@ static inline bool ds_is_img(VkDescriptorType t) {
 
 __attribute__((noinline)) static VkDescriptorSet stage_set_miss(VkDescriptorSetLayout layout, const Prog *p,
                                                                 const DescriptorPlan *plan, const StageVal *val, int n,
-                                                                uint64_t seq, uint64_t h1, uint64_t h2, uint32_t slot) {
+                                                                uint64_t seq, uint64_t h1, uint64_t h2, uint32_t slot,
+                                                                bool insert_cache) {
     prof_set_miss++;
     uint64_t tw_ = prof > 0 ? plat_now_ns() : 0;
     VkDescriptorSet ds = vk_alloc_set(layout);
@@ -11598,13 +11650,12 @@ __attribute__((noinline)) static VkDescriptorSet stage_set_miss(VkDescriptorSetL
     }
     if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
     if (prof > 0) prof_dsw += plat_now_ns() - tw_;
-    ds_set_cache[slot].seq = seq, ds_set_cache[slot].h1 = h1, ds_set_cache[slot].h2 = h2, ds_set_cache[slot].ds = ds;
+    if (insert_cache) ds_set_cache_insert(&ds_set_cache, slot, seq, h1, h2, (uint64_t)(uintptr_t)ds);
     return ds;
 }
 
 // Fast stage_set (default on Android; LARECOMP_VK_FAST_SET=0 disables, LARECOMP_AB=<frames>:fastset alternates): uses
-// DescriptorPlan, hashes descriptors inline without filling the 6 KB VkWriteDescriptorSet[MAX_BIND] array on the ~88%
-// cache-hit path, and builds VkWriteDescriptorSet only in the noinline stage_set_miss helper.
+// DescriptorPlan, 128-bit non-linear MUL+UMULH descriptor hashing, and 2-way 4096x2 set-associative ds_set_cache.
 static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si,
                                       const float *rscale_row0, const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz,
                                       const VkDescriptorImageInfo *pre_ii, uint32_t *dyn, uint32_t *ndyn) {
@@ -11614,13 +11665,11 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
     StageVal val[MAX_BIND];
     uint32_t dyn_bind[MAX_BIND], nd = 0;
     int n = 0, sg = stage == 1 ? 1 : 0;
-    uint64_t h1 = (uint64_t)(uintptr_t)layout * 0x9E3779B97F4A7C15ull;
-    uint64_t h2 = (uint64_t)(uintptr_t)layout ^ 0xC2B2AE3D27D4EB4Full;
-#define DS_MIX(v) do { uint64_t v_ = (uint64_t)(v); h1 = (h1 ^ v_) * 0x100000001B3ull; h1 ^= h1 >> 29; \
-                       h2 = (h2 + v_) * 0xFF51AFD7ED558CCDull; h2 ^= h2 >> 33; } while (0)
+    uint64_t h1, h2;
+    ds_hash_init((uint64_t)(uintptr_t)layout, &h1, &h2);
     for (int i = 0; i < plan->nregular; i++) {
         const VkBindingInfo *b = &p->binds[plan->regular[i]];
-        DS_MIX(b->binding | (uint64_t)b->type << 32);
+        uint64_t bt = b->binding | ((uint64_t)b->type << 32);
         if (ds_is_img(b->type)) {
             int ti = (int)b->binding - 32;
             float sc[2]; uint32_t wh[2];
@@ -11641,7 +11690,8 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
                 }
                 val[n].i = (VkDescriptorImageInfo){VK_NULL_HANDLE, iv ? iv : vk_dummy_view(TEXTYPE_2D), VK_IMAGE_LAYOUT_GENERAL};
             }
-            DS_MIX((uintptr_t)val[n].i.sampler); DS_MIX((uintptr_t)val[n].i.imageView); DS_MIX(val[n].i.imageLayout);
+            ds_hash_mix128(&h1, &h2, bt, (uint64_t)(uintptr_t)val[n].i.sampler);
+            ds_hash_mix128(&h1, &h2, (uint64_t)(uintptr_t)val[n].i.imageView, (uint64_t)val[n].i.imageLayout);
         } else if (is_ubo(b->type)) {
             uint64_t tc_ = prof > 0 ? plat_now_ns() : 0;
             val[n].b = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
@@ -11653,17 +11703,19 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
                 if (dyn) dyn[k] = (uint32_t)val[n].b.offset;
                 val[n].b.offset = 0;
             }
-            DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
+            ds_hash_mix128(&h1, &h2, bt, (uint64_t)(uintptr_t)val[n].b.buffer);
+            ds_hash_mix128(&h1, &h2, val[n].b.offset, val[n].b.range);
         } else {
             if (b->binding == GMISS_BUFFER_INDEX) val[n].b = gmiss_info();
             else val[n].b = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info();
-            DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
+            ds_hash_mix128(&h1, &h2, bt, (uint64_t)(uintptr_t)val[n].b.buffer);
+            ds_hash_mix128(&h1, &h2, val[n].b.offset, val[n].b.range);
         }
         n++;
     }
     for (int i = 0; i < plan->ndeferred; i++) {
         const VkBindingInfo *b = &p->binds[plan->deferred[i]];
-        DS_MIX(b->binding | (uint64_t)b->type << 32);
+        uint64_t bt = b->binding | ((uint64_t)b->type << 32);
         if (b->binding == CBPATCH_BUFFER_INDEX) {
             uint64_t cbp_seq = vk_pending_seq();
             uint32_t cbp_active = 0;
@@ -11708,18 +11760,21 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
             if (dyn) dyn[k] = (uint32_t)val[n].b.offset;
             val[n].b.offset = 0;
         }
-        DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
+        ds_hash_mix128(&h1, &h2, bt, (uint64_t)(uintptr_t)val[n].b.buffer);
+        ds_hash_mix128(&h1, &h2, val[n].b.offset, val[n].b.range);
         n++;
     }
-#undef DS_MIX
+    ds_hash_mix128(&h1, &h2, (uint64_t)(uint32_t)n, (uint64_t)nd);
     if (ndyn) *ndyn = nd;
     uint64_t seq = vk_pending_seq();
-    uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 4095;
-    if (!cache_off && ds_set_cache[slot].seq == seq && ds_set_cache[slot].h1 == h1 && ds_set_cache[slot].h2 == h2) {
+    uint32_t slot = 0;
+    uint64_t hit_ds = 0;
+    if (!cache_off && ds_set_cache_lookup(&ds_set_cache, seq, h1, h2, &slot, &hit_ds)) {
         prof_set_hits++;
-        return ds_set_cache[slot].ds;
+        return (VkDescriptorSet)(uintptr_t)hit_ds;
     }
-    return stage_set_miss(layout, p, plan, val, n, seq, h1, h2, slot);
+    if (cache_off) slot = ds_set_cache_index(h1, h2);
+    return stage_set_miss(layout, p, plan, val, n, seq, h1, h2, slot, !cache_off);
 }
 #endif
 
@@ -11866,8 +11921,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         w[n].pBufferInfo = &bi[n];
         n++;
     }
+    uint32_t nd = 0;
     {   // dynamic uniform buffers: their offsets out of the set (in binding order), the descriptors at offset 0
-        uint32_t nd = 0, bind[MAX_BIND];
+        uint32_t bind[MAX_BIND];
         for (int i = 0; i < n; i++) {
             if (w[i].descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) continue;
             uint32_t k = nd++;
@@ -11886,28 +11942,34 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     {
         static int off = -1;
         if (off < 0) off = getenv("LARECOMP_NO_SET_CACHE") != NULL;
-        uint64_t h1 = (uint64_t)(uintptr_t)layout * 0x9E3779B97F4A7C15ull, h2 = (uint64_t)(uintptr_t)layout ^ 0xC2B2AE3D27D4EB4Full;
-#define DS_MIX(v) do { uint64_t v_ = (uint64_t)(v); h1 = (h1 ^ v_) * 0x100000001B3ull; h1 ^= h1 >> 29; \
-                       h2 = (h2 + v_) * 0xFF51AFD7ED558CCDull; h2 ^= h2 >> 33; } while (0)
+        uint64_t h1, h2;
+        ds_hash_init((uint64_t)(uintptr_t)layout, &h1, &h2);
         for (int i = 0; i < n; i++) {
-            DS_MIX(w[i].dstBinding | (uint64_t)w[i].descriptorType << 32);
-            if (w[i].pImageInfo) { DS_MIX((uintptr_t)w[i].pImageInfo->sampler); DS_MIX((uintptr_t)w[i].pImageInfo->imageView); DS_MIX(w[i].pImageInfo->imageLayout); }
-            else { DS_MIX((uintptr_t)w[i].pBufferInfo->buffer); DS_MIX(w[i].pBufferInfo->offset); DS_MIX(w[i].pBufferInfo->range); }
+            uint64_t bt = w[i].dstBinding | ((uint64_t)w[i].descriptorType << 32);
+            if (w[i].pImageInfo) {
+                ds_hash_mix128(&h1, &h2, bt, (uint64_t)(uintptr_t)w[i].pImageInfo->sampler);
+                ds_hash_mix128(&h1, &h2, (uint64_t)(uintptr_t)w[i].pImageInfo->imageView, (uint64_t)w[i].pImageInfo->imageLayout);
+            } else {
+                ds_hash_mix128(&h1, &h2, bt, (uint64_t)(uintptr_t)w[i].pBufferInfo->buffer);
+                ds_hash_mix128(&h1, &h2, w[i].pBufferInfo->offset, w[i].pBufferInfo->range);
+            }
         }
-#undef DS_MIX
+        ds_hash_mix128(&h1, &h2, (uint64_t)(uint32_t)n, (uint64_t)nd);
         uint64_t seq = vk_pending_seq();
-        uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 4095;
-        if (!off && ds_set_cache[slot].seq == seq && ds_set_cache[slot].h1 == h1 && ds_set_cache[slot].h2 == h2) {
+        uint32_t slot = 0;
+        uint64_t hit_ds = 0;
+        if (!off && ds_set_cache_lookup(&ds_set_cache, seq, h1, h2, &slot, &hit_ds)) {
             prof_set_hits++;
-            return ds_set_cache[slot].ds;
+            return (VkDescriptorSet)(uintptr_t)hit_ds;
         }
+        if (off) slot = ds_set_cache_index(h1, h2);
         prof_set_miss++;
         uint64_t tw_ = prof > 0 ? plat_now_ns() : 0;
         ds = vk_alloc_set(layout);
         for (int i = 0; i < n; i++) w[i].dstSet = ds;
         if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
         if (prof > 0) prof_dsw += plat_now_ns() - tw_;
-        ds_set_cache[slot].seq = seq, ds_set_cache[slot].h1 = h1, ds_set_cache[slot].h2 = h2, ds_set_cache[slot].ds = ds;
+        if (!off) ds_set_cache_insert(&ds_set_cache, slot, seq, h1, h2, (uint64_t)(uintptr_t)ds);
         return ds;
     }
 #else
@@ -16448,6 +16510,9 @@ static void exec_list(uint64_t handle, int depth) {
             st.rt.depth = (NvnTexture *)(uintptr_t)rt->depth;
             st.rt.dview = rt->dview;
             st.rt.has_dview = rt->has_dview;
+            st.rt_is_rs_out = (st.rt.ncolor > 0 && st.rt.color[0] != NULL &&
+                               st.rt.color[0]->backend != NULL &&
+                               ((const TexBackend *)st.rt.color[0]->backend)->rs_group == RS_OUT);
             static int always = -1;
             if (always < 0) always = getenv("LARECOMP_VK_PASS_RESTART") != NULL;
             if (always || memcmp(&prev, &st.rt, sizeof prev)) {

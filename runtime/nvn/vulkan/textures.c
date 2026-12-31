@@ -3126,11 +3126,29 @@ VkSampler vk_sampler_plain(NvnSamplerDesc *d) {
         &g_sampler_cache, d, false, false, 0u, 0u, sampler_cache_make_cb, NULL);
 }
 
-VkSampler vk_sampler_for_tex(NvnSamplerDesc *d, bool compare, bool force_nearest, bool world3d_ok) {
+static bool vk_discard_no_lod_bias_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_DISCARD_NO_LOD_BIAS");
+        v = (!e || atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+VkSampler vk_sampler_for_tex_ex(NvnSamplerDesc *d, bool compare, bool force_nearest, bool world3d_ok, bool discard_fs) {
     uint8_t ov = (!force_nearest && world3d_ok && g_vk.aniso) ? (uint8_t)settings_eff_aniso_override() : 0u;
-    uint8_t lb = (!force_nearest && world3d_ok && settings_eff_lod_bias_ultra()) ? 1u : 0u;
+    uint8_t lb = 0u;
+    if (!force_nearest && world3d_ok && settings_eff_lod_bias_ultra()) {
+        lb = (discard_fs && vk_discard_no_lod_bias_on()) ? 2u : 1u;
+    }
     return (VkSampler)(uintptr_t)sampler_cache_get_or_create_ex2(
         &g_sampler_cache, d, compare, force_nearest, ov, lb, sampler_cache_make_cb, NULL);
+}
+
+VkSampler vk_sampler_for_tex(NvnSamplerDesc *d, bool compare, bool force_nearest, bool world3d_ok) {
+    return vk_sampler_for_tex_ex(d, compare, force_nearest, world3d_ok, false);
 }
 
 bool vk_format_is_int(VkFormat f) {
@@ -3266,11 +3284,17 @@ static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare, bool force_
         si.maxAnisotropy = fminf(fmaxf(d->max_aniso, (float)aniso_override), cap);
     }
     if ((aniso_override > 1 && g_vk.aniso) || lod_bias_mode) {
-        static int logged_ea = -1, logged_el = -1;
+        static int logged_ea = -1;
+        static uint32_t logged_el_mask;
         int ea = (aniso_override > 1 && g_vk.aniso) ? (int)aniso_override : 0;
         int el = (int)lod_bias_mode;
-        if (logged_ea != ea || logged_el != el) {
-            logged_ea = ea; logged_el = el;
+        uint32_t bit = 1u << ((unsigned)el & 7u);
+        if (logged_ea != ea) {
+            logged_ea = ea;
+            logged_el_mask = 0u;
+        }
+        if (!(logged_el_mask & bit)) {
+            logged_el_mask |= bit;
             LOG("[vk] world-3d sampler enhance: aniso=%dx (hw max %.1f) lod_bias_mode=%d (mipLodBias=%.3f)\n",
                 ea, g_vk.props.limits.maxSamplerAnisotropy, el, si.mipLodBias);
         }

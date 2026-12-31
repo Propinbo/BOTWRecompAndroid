@@ -101,8 +101,10 @@ static void *render_main(void *arg) {
     extern int plat_cpu_affinity_mode(void);
     extern uint32_t plat_cpu_affinity_epoch(void);
     extern void plat_render_thread_pin(void);
+    extern bool plat_render_verify_prime_pair_affinity(void);
     int aff_mode = plat_cpu_affinity_mode();
     uint32_t aff_epoch = plat_cpu_affinity_epoch();
+    uint32_t aff_verify_cnt = 0;
     plat_render_thread_pin();
 #endif
     // Keep the established ADPF signal by default on non-Mali GPUs. On Mali, strip blocking swapchain/fence
@@ -160,6 +162,9 @@ static void *render_main(void *arg) {
                     aff_mode = cur_mode;
                     aff_epoch = cur_epoch;
                     plat_render_thread_pin();
+                    aff_verify_cnt = 0;
+                } else if (cur_mode == PLAT_CPU_AFFINITY_PRIME_PAIR && (++aff_verify_cnt & 63u) == 0u) {
+                    plat_render_verify_prime_pair_affinity();
                 }
             }
 #endif

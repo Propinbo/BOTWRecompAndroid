@@ -205,20 +205,33 @@ int main(void) {
         assert(lb > -0.586f && lb < -0.584f);
         assert(vk_sampler_apply_lod_bias(-15.0f, 1u, 15.0f) == -15.0f);
         assert(vk_sampler_apply_lod_bias(20.0f, 1u, 15.0f) == 15.0f);
+        // Stage S18 Safeguard 2: lod_bias_mode == 2 (uses_discard anti-shimmer floor) suppresses synthetic -0.585
+        // and clamps negative bias floor to 0.0f while preserving positive guest-authored bias.
+        assert(vk_sampler_apply_lod_bias(0.0f, 2u, 15.0f) == 0.0f);
+        assert(vk_sampler_apply_lod_bias(-0.0f, 2u, 15.0f) == 0.0f);
+        assert(vk_sampler_apply_lod_bias(-0.5f, 2u, 15.0f) == 0.0f);
+        assert(vk_sampler_apply_lod_bias(0.75f, 2u, 15.0f) == 0.75f);
+        assert(vk_sampler_apply_lod_bias(20.0f, 2u, 15.0f) == 15.0f);
+        assert(vk_sampler_apply_lod_bias(NAN, 2u, 15.0f) == 0.0f);
 
-        uint64_t l0 = sampler_cache_get_or_create_ex2(&c, &world, false, false, 4, 0, fake_make_ex2, &fc);
-        uint64_t l1 = sampler_cache_get_or_create_ex2(&c, &world, false, false, 4, 1, fake_make_ex2, &fc);
-        uint64_t l0_hit = sampler_cache_get_or_create_ex2(&c, &world, false, false, 4, 0, fake_make_ex2, &fc);
-        uint64_t l1_hit = sampler_cache_get_or_create_ex2(&c, &world, false, false, 4, 1, fake_make_ex2, &fc);
-        assert(l0 != 0 && l1 != 0 && l0 != l1 && l0 == l0_hit && l1 == l1_hit);
-        uint64_t sm0 = sampler_cache_get_or_create_ex2(&c, &single_mip, false, false, 4, 0, fake_make_ex2, &fc);
-        uint64_t sm1 = sampler_cache_get_or_create_ex2(&c, &single_mip, false, false, 4, 1, fake_make_ex2, &fc);
-        assert(sm0 != 0 && sm0 == sm1);
-        SamplerCacheKey kb0 = sampler_cache_make_key_ex2(&world, false, false, 4, 0);
-        SamplerCacheKey kb1 = sampler_cache_make_key_ex2(&world, false, false, 4, 1);
-        assert(kb0.lod_bias_mode == 0 && kb1.lod_bias_mode == 1);
-        assert(sampler_key_hash(&kb0) != sampler_key_hash(&kb1));
-        assert(fc.live == 3);
+        uint64_t l0 = sampler_cache_get_or_create_ex2(&c, &world, false, false, 8, 0, fake_make_ex2, &fc);
+        uint64_t l1 = sampler_cache_get_or_create_ex2(&c, &world, false, false, 8, 1, fake_make_ex2, &fc);
+        uint64_t l2 = sampler_cache_get_or_create_ex2(&c, &world, false, false, 8, 2, fake_make_ex2, &fc);
+        uint64_t l0_hit = sampler_cache_get_or_create_ex2(&c, &world, false, false, 8, 0, fake_make_ex2, &fc);
+        uint64_t l1_hit = sampler_cache_get_or_create_ex2(&c, &world, false, false, 8, 1, fake_make_ex2, &fc);
+        uint64_t l2_hit = sampler_cache_get_or_create_ex2(&c, &world, false, false, 8, 2, fake_make_ex2, &fc);
+        assert(l0 != 0 && l1 != 0 && l2 != 0 && l0 != l1 && l1 != l2 && l0 != l2);
+        assert(l0 == l0_hit && l1 == l1_hit && l2 == l2_hit);
+        uint64_t sm0 = sampler_cache_get_or_create_ex2(&c, &single_mip, false, false, 8, 0, fake_make_ex2, &fc);
+        uint64_t sm1 = sampler_cache_get_or_create_ex2(&c, &single_mip, false, false, 8, 1, fake_make_ex2, &fc);
+        uint64_t sm2 = sampler_cache_get_or_create_ex2(&c, &single_mip, false, false, 8, 2, fake_make_ex2, &fc);
+        assert(sm0 != 0 && sm0 == sm1 && sm0 == sm2);
+        SamplerCacheKey kb0 = sampler_cache_make_key_ex2(&world, false, false, 8, 0);
+        SamplerCacheKey kb1 = sampler_cache_make_key_ex2(&world, false, false, 8, 1);
+        SamplerCacheKey kb2 = sampler_cache_make_key_ex2(&world, false, false, 8, 2);
+        assert(kb0.lod_bias_mode == 0 && kb1.lod_bias_mode == 1 && kb2.lod_bias_mode == 2 && kb2.aniso_override == 8);
+        assert(sampler_key_hash(&kb0) != sampler_key_hash(&kb1) && sampler_key_hash(&kb1) != sampler_key_hash(&kb2));
+        assert(fc.live == 4);
         sampler_cache_reset(&c, fake_destroy, &fc);
         assert(fc.live == 0);
     }

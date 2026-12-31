@@ -2226,10 +2226,15 @@ static void android_update_auto_affinity(void) {
     extern bool vk_adreno_8xx(const char *name);
     int fm = fps_mode_now(), env_fps = framepace_env_target_fps();
     bool mali_high_fps = vk_driver_is_mali() && (fm == 4 || fm == 2 || env_fps == 40 || env_fps == 60);
+    bool mali_g925_prime_pair = mali_high_fps && plat_cpu_supports_prime_pair() &&
+                                strstr(g_vk.props.deviceName, "Mali-G925") != NULL;
     bool oryon_turnip = vk_driver_is_turnip() && plat_cpu_is_dual_6plus2() && vk_adreno_8xx(g_vk.props.deviceName);
-    // Empirical SM-X730 (Dimensity 9400+ 4+3+1 shared-L3) A/B showed mode 1 (shared big cluster cpu4-7,
-    // workers isolated on cpu0-3) beats mode 2 on both Kakariko (96.55% <=3V) and Zora (91.66% <=3V).
-    plat_cpu_set_auto_affinity(mali_high_fps ? 1 : oryon_turnip ? 3 : 0);
+    // Stage S18 (SM-X730 Dimensity 9400+ MT6991 Mali-G925): PRIME_PAIR (mode 5) keeps vk-render on multi-core
+    // 0xc0 (cpu6-7, avoiding single-core kernel reset) while isolating hos-main/guest-hot on 0x70 (cpu4-6)
+    // and workers/aux on 0x0f (cpu0-3), eliminating Cortex-X925 eviction spikes without affecting PLG110/Turnip.
+    plat_cpu_set_auto_affinity(mali_g925_prime_pair ? PLAT_CPU_AFFINITY_PRIME_PAIR
+                               : mali_high_fps ? 1
+                               : oryon_turnip ? 3 : 0);
 }
 
 static void android_frame_rate(struct ANativeWindow *aw) {

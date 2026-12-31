@@ -705,7 +705,13 @@ static void *thread_main(void *arg) {
     if (t == main_t) plat_set_thread_name("hos-main");
     else plat_set_thread_name_fmt("hos-c%d-t%llu", t->core, (unsigned long long)t->id);
 #ifdef __ANDROID__
-    plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
+    {
+        int aff_m = plat_cpu_affinity_mode();
+        if (t == main_t && (aff_m == PLAT_CPU_AFFINITY_X925_SOLO || aff_m == PLAT_CPU_AFFINITY_PRIME_PAIR))
+            plat_thread_pin_role(0, PLAT_CPU_ROLE_PRESENT);
+        else
+            plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
+    }
     __atomic_store_n(&t->host_tid, (int32_t)syscall(__NR_gettid), __ATOMIC_RELEASE);
 #endif
     crash_handler_install();
@@ -1708,10 +1714,11 @@ static uint32_t g_aff_last_hash;
 static int32_t g_aff_self_pinned_tid;
 static int g_aff_self_pinned_mode;
 static int g_aff_last_mode;
+static bool g_aff_epoch_repin;
 
-static void kernel_aff_demote_guests_locked(void) {
+static void kernel_aff_demote_guests_locked(bool all_live) {
     for (KThread *t = g_threads; t; t = t->anext) {
-        if (!t->aff_promoted) continue;
+        if (!all_live && !t->aff_promoted) continue;
         int32_t tid = __atomic_load_n(&t->host_tid, __ATOMIC_ACQUIRE);
         if (tid > 0 && !t->finished) plat_thread_pin_role(tid, PLAT_CPU_ROLE_ALL);
         t->aff_promoted = false;
@@ -1723,9 +1730,11 @@ static uint32_t g_aff_last_epoch;
 void kernel_affinity_tick(void) {
     int mode = plat_cpu_affinity_mode();
     if (mode == 0 && g_aff_last_mode == 0) return;
-    if (mode == 0 || (mode == 3 && g_aff_last_mode != 0 && g_aff_last_mode != 3)) {
+    int prev_mode = g_aff_last_mode;
+    bool was_isolated = (prev_mode == PLAT_CPU_AFFINITY_X925_SOLO || prev_mode == PLAT_CPU_AFFINITY_PRIME_PAIR);
+    if (mode == 0 || (mode == 3 && prev_mode != 0 && prev_mode != 3)) {
         pthread_mutex_lock(&g_klock);
-        kernel_aff_demote_guests_locked();
+        kernel_aff_demote_guests_locked(was_isolated);
         pthread_mutex_unlock(&g_klock);
         if (mode == 0 && g_aff_self_pinned_tid > 0 && g_aff_self_pinned_mode != 0)
             plat_thread_pin_role(0, PLAT_CPU_ROLE_ALL);
@@ -1737,8 +1746,11 @@ void kernel_affinity_tick(void) {
         g_aff_last_hash = 0;
         g_aff_last_ns = 0;
         g_aff_last_mode = mode;
+        g_aff_epoch_repin = false;
         if (mode == 0) return;
     }
+    bool isolate_render = (mode == PLAT_CPU_AFFINITY_X925_SOLO || mode == PLAT_CPU_AFFINITY_PRIME_PAIR);
+    if (isolate_render && !was_isolated) g_aff_epoch_repin = true;
     g_aff_last_mode = mode;
     uint32_t epoch = plat_cpu_affinity_epoch();
     if (epoch != g_aff_last_epoch) {
@@ -1747,6 +1759,7 @@ void kernel_affinity_tick(void) {
         g_aff_self_pinned_mode = 0;
         g_aff_last_ns = 0;
         g_aff_last_hash = 0;
+        g_aff_epoch_repin = isolate_render;
         pthread_mutex_lock(&g_klock);
         for (KThread *t = g_threads; t; t = t->anext) t->aff_promoted = false;
         pthread_mutex_unlock(&g_klock);
@@ -1825,7 +1838,6 @@ void kernel_affinity_tick(void) {
     }
 
     KThread *main_t = __atomic_load_n(&g_main_thread, __ATOMIC_ACQUIRE);
-    bool isolate_render = (mode == PLAT_CPU_AFFINITY_X925_SOLO);
     for (KThread *t = g_threads; t; t = t->anext) {
         int32_t tid = __atomic_load_n(&t->host_tid, __ATOMIC_ACQUIRE);
         if (!t->started || t->finished || tid <= 0 || tid == self_tid) continue;
@@ -1833,11 +1845,12 @@ void kernel_affinity_tick(void) {
                      (isolate_render && t == main_t));
         if (want && !t->aff_promoted) {
             if (plat_thread_pin_role(tid, PLAT_CPU_ROLE_GUEST_HOT)) t->aff_promoted = true;
-        } else if (!want && t->aff_promoted) {
+        } else if (!want && (t->aff_promoted || (isolate_render && g_aff_epoch_repin))) {
             int demote_role = isolate_render ? PLAT_CPU_ROLE_AUX : PLAT_CPU_ROLE_ALL;
             if (plat_thread_pin_role(tid, demote_role)) t->aff_promoted = false;
         }
     }
+    g_aff_epoch_repin = false;
     for (int i = 0; i < 3; i++) {
         if (top[i] && top[i]->aff_promoted && top_tid[i] > 0) {
             hot_tids[nhot] = top_tid[i];
@@ -1880,6 +1893,7 @@ void kernel_reset(void) {
     g_aff_self_pinned_tid = 0;
     g_aff_self_pinned_mode = 0;
     g_aff_last_mode = 0;
+    g_aff_epoch_repin = false;
     plat_adpf_set_guest_tids(NULL, 0);
     pthread_mutex_lock(&c0_m);
     memset(cq, 0, sizeof cq);

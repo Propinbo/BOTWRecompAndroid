@@ -14,6 +14,7 @@ uint64_t plat_now_ns(void) {
 static atomic_int ran;
 #ifdef __ANDROID__
 static int mock_aff_mode;
+static uint32_t mock_aff_epoch;
 static int mock_pin_all_calls;
 static int mock_pin_hot_calls;
 static int mock_pin_aux_calls;
@@ -22,7 +23,7 @@ static int32_t mock_last_adpf_tids[3];
 static int mock_last_adpf_count = -1;
 
 int plat_cpu_affinity_mode(void) { return mock_aff_mode; }
-uint32_t plat_cpu_affinity_epoch(void) { return 0; }
+uint32_t plat_cpu_affinity_epoch(void) { return mock_aff_epoch; }
 bool plat_adpf_guests_enabled(void) { return true; }
 bool plat_thread_pin_role(int32_t tid, int role) {
     (void)tid;
@@ -159,8 +160,32 @@ int main(void) {
     kernel_affinity_tick();
     assert(!promoted.aff_promoted && mock_pin_aux_calls == 1 && mock_pin_all_calls == 0);
 
+    // Stage S18 Lens 3 regression tests:
+    // A) Leaving mode 5 (PRIME_PAIR) -> mode 0 MUST restore PLAT_CPU_ROLE_ALL on ALL live guests (including !aff_promoted cold threads on 0x0f).
+    KThread cold = {.started = true, .finished = false, .host_tid = 23456, .aff_promoted = false};
+    promoted.anext = &cold;
+    cold.anext = &pending;
+    promoted.aff_promoted = true;
+    g_aff_last_mode = PLAT_CPU_AFFINITY_PRIME_PAIR;
+    mock_aff_mode = 0;
+    mock_pin_all_calls = 0;
+    kernel_affinity_tick();
+    assert(!promoted.aff_promoted && !cold.aff_promoted && mock_pin_all_calls == 3 && g_aff_self_pinned_tid == 0);
+
+    // B) Epoch bump (resume / ADPF update) in mode 5 MUST re-pin cold unpromoted guest threads to PLAT_CPU_ROLE_AUX on first post-sample tick.
+    g_aff_last_mode = PLAT_CPU_AFFINITY_PRIME_PAIR;
+    mock_aff_mode = PLAT_CPU_AFFINITY_PRIME_PAIR;
+    mock_aff_epoch = 1;
+    mock_pin_aux_calls = 0;
+    kernel_affinity_tick();  // dt_ns == 0 baseline sample, arms g_aff_epoch_repin
+    assert(g_aff_epoch_repin);
+    g_aff_last_ns = plat_now_ns() - 2000000000ull;
+    kernel_affinity_tick();  // post-sample tick repins both cold/unpromoted live threads to AUX (0x0f)
+    assert(!g_aff_epoch_repin && mock_pin_aux_calls == 2);
+
     g_threads = NULL;
     g_aff_last_mode = 0;
+    mock_aff_epoch = 0;
 #endif
     puts("PASS: affinity validation, 100 queued migrations, safe handoff, reboot wakeup");
 }

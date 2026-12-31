@@ -1517,8 +1517,8 @@ static uint64_t read_online_cpu_mask(void) {
 }
 
 static void plat_cpu_topo_init(void) {
-    // LARECOMP_CPU_AFFINITY=0..4: override automatic heterogeneous cluster/worker pinning (0=off, 1=cluster,
-    // 2=split, 3=render+workers only, 4=opt-in X925 solo).
+    // LARECOMP_CPU_AFFINITY=0..5: override automatic heterogeneous cluster/worker pinning (0=off, 1=cluster,
+    // 2=split, 3=render+workers only, 4=opt-in X925 solo, 5=prime+adjacent pair for 1+3+4 SoCs).
     const char *e = getenv("LARECOMP_CPU_AFFINITY");
     g_cpu_aff_env_set = (e != NULL);
     int mode = e ? atoi(e) : 0;
@@ -1612,13 +1612,19 @@ void plat_cpu_set_auto_affinity(int mode) {
     if (atomic_load_explicit(&g_cpu_auto_mode, memory_order_relaxed) == mode) return;
     int prev = atomic_exchange_explicit(&g_cpu_auto_mode, mode, memory_order_acq_rel);
     if (prev != mode && !g_cpu_aff_env_set) {
-        bump_cpu_affinity_epoch(false, "auto-affinity");
+        bump_cpu_affinity_epoch(mode == PLAT_CPU_AFFINITY_PRIME_PAIR || mode == PLAT_CPU_AFFINITY_X925_SOLO,
+                                "auto-affinity");
     }
 }
 
 bool plat_cpu_is_dual_6plus2(void) {
     pthread_once(&g_topo_once, plat_cpu_topo_init);
     return g_cpu_topo.valid && g_cpu_topo.dual_6plus2;
+}
+
+bool plat_cpu_supports_prime_pair(void) {
+    pthread_once(&g_topo_once, plat_cpu_topo_init);
+    return plat_cpu_topo_supports_prime_pair(&g_cpu_topo);
 }
 
 int plat_cpu_affinity_mode(void) {
@@ -1646,9 +1652,12 @@ uint32_t plat_cpu_affinity_epoch(void) {
     return atomic_load_explicit(&g_aff_resume_gen, memory_order_acquire);
 }
 
+static _Atomic bool g_prime_pair_big_fb;
+
 static void bump_cpu_affinity_epoch(bool clear_solo_fallback, const char *why) {
     if (clear_solo_fallback) {
         atomic_store_explicit(&g_x925_solo_fallen_back, false, memory_order_release);
+        atomic_store_explicit(&g_prime_pair_big_fb, false, memory_order_release);
     }
     uint32_t gen = atomic_fetch_add_explicit(&g_aff_resume_gen, 1, memory_order_acq_rel) + 1;
     LOG("[android] %s: reapplying CPU affinity (epoch=%u)\n", why, gen);
@@ -1768,15 +1777,58 @@ bool plat_render_verify_solo_affinity(void) {
     return false;
 }
 
+bool plat_render_verify_prime_pair_affinity(void) {
+    if (plat_cpu_affinity_mode() != PLAT_CPU_AFFINITY_PRIME_PAIR) return true;
+    bool fb = atomic_load_explicit(&g_prime_pair_big_fb, memory_order_acquire);
+    uint64_t got = 0;
+    bool retried_ok = false;
+    if (plat_prime_pair_verify_mask(&g_cpu_topo, fb, android_read_self_cpu_mask, android_write_self_cpu_mask,
+                                    NULL, &got, &retried_ok)) {
+        if (retried_ok) {
+            static _Atomic uint32_t s_pp_restore_cnt;
+            uint32_t n = atomic_fetch_add_explicit(&s_pp_restore_cnt, 1, memory_order_relaxed) + 1;
+            if (n <= 5u || (n & 63u) == 0u) {
+                uint64_t want = fb ? g_cpu_topo.big_mask : g_cpu_topo.render_pair_mask;
+                LOG("[android] PRIME_PAIR affinity restored to 0x%llx (was 0x%llx, count=%u)\n",
+                    (unsigned long long)want, (unsigned long long)got, n);
+            }
+        }
+        return true;
+    }
+    if (!fb) {
+        atomic_store_explicit(&g_prime_pair_big_fb, true, memory_order_release);
+        uint64_t big = g_cpu_topo.big_mask ? g_cpu_topo.big_mask : g_cpu_topo.allowed_mask;
+        apply_cpu_mask(0, big);
+        LOG("[android] PRIME_PAIR mask 0x%llx reset/rejected (got=0x%llx); falling back render thread to big 0x%llx "
+            "(guests remain on 0x%llx)\n",
+            (unsigned long long)g_cpu_topo.render_pair_mask, (unsigned long long)got,
+            (unsigned long long)big, (unsigned long long)g_cpu_topo.mid_big_mask);
+    }
+    return false;
+}
+
 void plat_render_thread_pin(void) {
     int mode = plat_cpu_affinity_mode();
     if (mode != 0 && g_cpu_topo.valid) {
         uint64_t rmask = plat_cpu_topo_mask_for_role(&g_cpu_topo, mode, PLAT_CPU_ROLE_RENDER);
+        if (mode == PLAT_CPU_AFFINITY_PRIME_PAIR && atomic_load_explicit(&g_prime_pair_big_fb, memory_order_acquire))
+            rmask = g_cpu_topo.big_mask ? g_cpu_topo.big_mask : rmask;
         errno = 0;
-        bool ok = plat_thread_pin_role(0, PLAT_CPU_ROLE_RENDER);
+        bool ok = rmask ? apply_cpu_mask(0, rmask) : false;
         LOG("[android] render thread pinned to cluster 0x%llx (%d cores): %s\n",
             (unsigned long long)rmask, plat_cpu_popcnt64(rmask), ok ? "ok" : (errno ? strerror(errno) : "unavailable"));
         if (!ok && mode == PLAT_CPU_AFFINITY_X925_SOLO) x925_solo_fallback_to_big(0);
+        else if (!ok && mode == PLAT_CPU_AFFINITY_PRIME_PAIR) {
+            bool first = !atomic_exchange_explicit(&g_prime_pair_big_fb, true, memory_order_acq_rel);
+            uint64_t fb = g_cpu_topo.big_mask ? g_cpu_topo.big_mask : g_cpu_topo.allowed_mask;
+            if (fb) apply_cpu_mask(0, fb);
+            if (first) {
+                LOG("[android] PRIME_PAIR initial pin 0x%llx rejected; falling back render thread to big 0x%llx "
+                    "(guests remain on 0x%llx)\n",
+                    (unsigned long long)rmask, (unsigned long long)fb,
+                    (unsigned long long)g_cpu_topo.mid_big_mask);
+            }
+        }
         return;
     }
     if (g_cpu_topo.valid) plat_thread_pin_role(0, PLAT_CPU_ROLE_ALL);
@@ -1810,7 +1862,7 @@ void plat_render_thread_pin(void) {
 
 void plat_thread_unpin(void) {
     int mode = plat_cpu_affinity_mode();
-    if (mode == PLAT_CPU_AFFINITY_X925_SOLO && g_cpu_topo.valid) {
+    if ((mode == PLAT_CPU_AFFINITY_X925_SOLO || mode == PLAT_CPU_AFFINITY_PRIME_PAIR) && g_cpu_topo.valid) {
         plat_thread_pin_role(0, PLAT_CPU_ROLE_AUX);
         uclamp_min_thread();
         return;

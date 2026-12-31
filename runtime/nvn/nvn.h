@@ -54,13 +54,25 @@ typedef struct {
     uint8_t target, ds_mode, base_level, num_levels;
     uint8_t swizzle[4];
 } NvnTextureView;
+#ifdef __cplusplus
+static_assert(sizeof(NvnTextureView) <= 16, "NVNtextureView is 16 bytes in NVN 55");
+#else
 _Static_assert(sizeof(NvnTextureView) <= 16, "NVNtextureView is 16 bytes in NVN 55");
+#endif
 
 typedef struct {
     NvnTexture *tex;
     NvnTextureView view;
     bool has_view;
+    uint8_t fmt_flags;  // accessed atomically via __atomic_* in objects.c / ds_set_cache.h (C11 & C++17 safe)
+    uint16_t fmt_pad;
+    uint32_t flags_gen;
 } NvnTexEntry;
+#ifdef __cplusplus
+static_assert(sizeof(NvnTexEntry) <= 32, "NvnTexEntry fits in original 32-byte slot without growth");
+#else
+_Static_assert(sizeof(NvnTexEntry) <= 32, "NvnTexEntry fits in original 32-byte slot without growth");
+#endif
 
 typedef struct NvnDescPool {
     uint64_t addr;

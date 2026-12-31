@@ -1235,6 +1235,7 @@ NVN(nvnTexturePoolFinalize) {
     NvnTexEntry *entries = d->entries;
     for (int i = 0; i < d->count; i++) {
         NvnTexture *t = entries[i].tex;
+        __atomic_store_n(&entries[i].fmt_flags, 0u, __ATOMIC_RELEASE);
         entries[i].tex = NULL;
         if (t) texture_retire(t);
     }
@@ -1298,8 +1299,18 @@ RT_ON_RESET(slot_old_reset) {  // (every texture goes with the reset)
 static void slot_apply(void *arg) {
     SlotReg *r = arg;
     NvnTexEntry *e = &((NvnTexEntry *)r->d->entries)[r->id];
+    __atomic_store_n(&e->fmt_flags, 0u, __ATOMIC_RELEASE);
     NvnTexture *old = e->tex, *t = r->t;
-    e->tex = t;  // (its reference was taken when it was registered: register_texture)
+    e->has_view = r->has_view;
+    if (e->has_view) e->view = r->view;
+    // the object's own swizzle, where it shares its texture with an object of another (texture_same_storage)
+    if (t && r->has_sw && memcmp(r->sw, t->swizzle, 4) && !(e->has_view && (e->view.setmask & 8))) {
+        if (!e->has_view) memset(&e->view, 0, sizeof e->view);
+        e->has_view = true;
+        e->view.setmask |= 8;
+        memcpy(e->view.swizzle, r->sw, 4);
+    }
+    __atomic_store_n(&e->tex, t, __ATOMIC_RELEASE);  // (its reference was taken when it was registered: register_texture)
     if (old) {
         pthread_mutex_lock(&slot_m);
         if (slot_nold == slot_cap) {
@@ -1310,15 +1321,7 @@ static void slot_apply(void *arg) {
         slot_old[slot_nold++] = old;
         pthread_mutex_unlock(&slot_m);
     }
-    e->has_view = r->has_view;
-    if (e->has_view) e->view = r->view;
-    // the object's own swizzle, where it shares its texture with an object of another (texture_same_storage)
-    if (t && r->has_sw && memcmp(r->sw, t->swizzle, 4) && !(e->has_view && (e->view.setmask & 8))) {
-        if (!e->has_view) memset(&e->view, 0, sizeof e->view);
-        e->has_view = true;
-        e->view.setmask |= 8;
-        memcpy(e->view.swizzle, r->sw, 4);
-    }
+    __atomic_store_n(&e->fmt_flags, 0u, __ATOMIC_RELEASE);
     static int watch_id = -2;  // LARECOMP_WATCH_TEXID=<hex id>: its registrations (texture, view)
     if (watch_id == -2) watch_id = getenv("LARECOMP_WATCH_TEXID") ? (int)strtol(getenv("LARECOMP_WATCH_TEXID"), NULL, 16) : -1;
     if (r->id == watch_id || (watch_id == 0x7fffffff && t && t->width == 320 && t->height == 180 && t->levels == 5))  // (7fffffff: the bloom chain)

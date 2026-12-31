@@ -12,7 +12,8 @@ static float smoothstep_(float e0, float e1, float x) {
 }
 
 static float pq_luma(const float c[3]) {
-    return 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
+    float l = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
+    return l > 0.0f ? l : 0.0f;
 }
 
 static float pq_luma1(const float c[3], float pq_scale) {
@@ -20,7 +21,9 @@ static float pq_luma1(const float c[3], float pq_scale) {
     float g = c[1] > 0.0f ? c[1] : 0.0f;
     float b = c[2] > 0.0f ? c[2] : 0.0f;
     float l = 0.299f * r + 0.587f * g + 0.114f * b;
-    return pq_scale > 0.0f ? vk_hdr_sgsr_luma_fwd(l, pq_scale) : l;
+    if (pq_scale > 0.0f) return vk_hdr_sgsr_luma_fwd(l, pq_scale);
+    if (pq_scale < 0.0f) return vk_wcg_sgsr_luma_fwd(l);
+    return l;
 }
 
 static float fast_lanczos2(float x) {
@@ -112,6 +115,9 @@ static void ref_sgsr1_pixel(const float img[6][6][3], int w, int h, float fx, fl
         if (pq_scale > 0.0f) {
             float lr = max_y - min_y;
             sharp *= mixf_(1.0f, 0.35f, smoothstep_(0.22f, 0.45f, lr));
+        } else if (pq_scale < 0.0f) {
+            float lr = max_y - min_y;
+            sharp *= mixf_(1.0f, 0.35f, smoothstep_(0.38f, 0.78f, lr));
         }
         *eff_sharp = sharp;
         float delta_y = clampf_(sharp * final_y, min_y, max_y) - cdelta;
@@ -133,6 +139,20 @@ static void ref_sgsr1_pixel(const float img[6][6][3], int w, int h, float fx, fl
                     } else {
                         col[c] = fmaxf(col[c] * gain, 0.0f);
                     }
+                }
+            }
+        } else if (pq_scale < 0.0f) {
+            float lin_bil = pq_luma(col);
+            if (lin_bil > 1e-4f) {
+                float min_y2 = fminf(fminf(l00, l10), fminf(l01, l11));
+                float max_y2 = fmaxf(fmaxf(l00, l10), fmaxf(l01, l11));
+                float pq_new = clampf_(lC + delta_y, min_y2, max_y2);
+                float lin_new = vk_wcg_sgsr_luma_inv(pq_new);
+                float gain = lin_new / fmaxf(lin_bil, 1e-4f);
+                for (int c = 0; c < 3; c++) {
+                    float mn = fminf(fminf(p00[c], p10[c]), fminf(p01[c], p11[c]));
+                    float mx = fmaxf(fmaxf(p00[c], p10[c]), fmaxf(p01[c], p11[c]));
+                    col[c] = clampf_(col[c] * gain, mn, mx);
                 }
             }
         } else {
@@ -315,6 +335,85 @@ int main(void) {
                 }
             }
         }
+    }
+
+    // 8. Stage S18 Safeguard 1: Linear 10-bit SDR Display P3 (pqScale < 0.0) perceptual sqrt-luma scaling,
+    // proportional contrast damper (smoothstep 0.38..0.78), and color-safe multiplicative luma application.
+    {
+        assert(vk_wcg_sgsr_luma_fwd(0.0f) == 0.0f);
+        assert(vk_wcg_sgsr_luma_fwd(-0.0f) == 0.0f);
+        assert(vk_wcg_sgsr_luma_fwd(-0.5f) == 0.0f);
+        assert(vk_wcg_sgsr_luma_fwd(NAN) == 0.0f);
+        assert(vk_wcg_sgsr_luma_fwd(2.0f) == 1.0f);
+        assert(vk_wcg_sgsr_luma_inv(0.0f) == 0.0f);
+        assert(vk_wcg_sgsr_luma_inv(-0.25f) == 0.0f);
+        assert(vk_wcg_sgsr_luma_inv(NAN) == 0.0f);
+        assert(fabsf(vk_wcg_sgsr_luma_inv(vk_wcg_sgsr_luma_fwd(0.25f)) - 0.25f) < 1e-6f);
+
+        // 8d. Sub-threshold near-black luma (linBil <= 1e-4) must remain finite with zero divide-by-zero blowup.
+        float dark_black[6][6][3];
+        for (int y = 0; y < 6; y++)
+            for (int x = 0; x < 6; x++) {
+                float v = (y >= 3) ? 5e-5f : 0.0f;
+                dark_black[y][x][0] = v; dark_black[y][x][1] = v; dark_black[y][x][2] = v;
+            }
+        {
+            float out[3], eff_s = 0.0f;
+            bool hit = false;
+            ref_sgsr1_pixel(dark_black, 6, 6, 2.35f, 2.40f, 1.15f, -1.0f, true, out, &hit, &eff_s);
+            for (int c = 0; c < 3; c++) assert(isfinite(out[c]) && out[c] >= 0.0f && out[c] <= 5e-5f + 1e-6f);
+        }
+
+        // 8a. Normal mid-tone texture contrast (linear 0.04..0.20 -> sqrt 0.20..0.447, lr=0.247 <= 0.38):
+        // MUST keep full 1.15 sharpness (NOT blurred by raw PQ 0.22..0.45 thresholds!).
+        float mid_tex[6][6][3];
+        for (int y = 0; y < 6; y++)
+            for (int x = 0; x < 6; x++) {
+                float v = (y >= 3) ? 0.20f : 0.04f;
+                mid_tex[y][x][0] = v * 0.70f;
+                mid_tex[y][x][1] = v * 1.10f;
+                mid_tex[y][x][2] = v * 0.50f;
+            }
+        float out[3], eff_s = 0.0f;
+        bool hit = false;
+        ref_sgsr1_pixel(mid_tex, 6, 6, 2.35f, 2.40f, 1.15f, -1.0f, true, out, &hit, &eff_s);
+        assert(hit);
+        assert(fabsf(eff_s - 1.15f) < 1e-4f);
+
+        // 8b. Extreme backlit foliage-vs-sky silhouette (linear 0.02 vs 0.96 -> sqrt 0.141 vs 0.980, lr=0.839 >= 0.78):
+        // MUST damp sharpness to 0.35x and stay strictly inside 2x2 neighborhood.
+        float foliage_sky[6][6][3];
+        for (int y = 0; y < 6; y++)
+            for (int x = 0; x < 6; x++) {
+                if (y >= 3) {
+                    foliage_sky[y][x][0] = 0.92f; foliage_sky[y][x][1] = 0.97f; foliage_sky[y][x][2] = 0.99f;
+                } else {
+                    foliage_sky[y][x][0] = 0.01f; foliage_sky[y][x][1] = 0.025f; foliage_sky[y][x][2] = 0.008f;
+                }
+            }
+        ref_sgsr1_pixel(foliage_sky, 6, 6, 2.35f, 2.45f, 1.15f, -1.0f, true, out, &hit, &eff_s);
+        assert(hit);
+        assert(eff_s < 1.15f * 0.40f);
+        for (int c = 0; c < 3; c++) {
+            float mn = fminf(foliage_sky[2][2][c], foliage_sky[3][2][c]);
+            float mx = fmaxf(foliage_sky[2][2][c], foliage_sky[3][2][c]);
+            assert(isfinite(out[c]) && out[c] >= mn - 1e-5f && out[c] <= mx + 1e-5f);
+        }
+
+        // 8c. Saturated dark foliage chromaticity ratio preserved under multiplicative scaling (no hue shift / desat).
+        float leaf_hue[6][6][3];
+        const float r0 = 0.18f, g0 = 0.80f, b0 = 0.10f;
+        for (int y = 0; y < 6; y++)
+            for (int x = 0; x < 6; x++) {
+                float k = (y >= 3) ? 0.35f : 0.06f;
+                leaf_hue[y][x][0] = k * r0;
+                leaf_hue[y][x][1] = k * g0;
+                leaf_hue[y][x][2] = k * b0;
+            }
+        ref_sgsr1_pixel(leaf_hue, 6, 6, 2.35f, 2.35f, 1.15f, -1.0f, true, out, &hit, &eff_s);
+        assert(hit);
+        assert(fabsf(out[0] / out[1] - r0 / g0) < 1e-4f);
+        assert(fabsf(out[2] / out[1] - b0 / g0) < 1e-4f);
     }
 
     printf("test_sgsr1_pq: PASS\n");

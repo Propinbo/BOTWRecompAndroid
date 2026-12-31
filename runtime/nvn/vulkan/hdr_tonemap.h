@@ -202,6 +202,18 @@ static inline float vk_hdr_sgsr_luma_inv(float u, float pq_scale) {
     return (q2 * q2) / pq_scale;
 }
 
+// Perceptual gamma-2.0 luma pair for linear 10-bit SDR Display P3 SGSR1 (pqScale < 0.0, matches sgsr1.frag / edge_aa.frag).
+static inline float vk_wcg_sgsr_luma_fwd(float lin_luma) {
+    if (!(lin_luma > 0.0f)) return 0.0f;
+    if (lin_luma > 1.0f) lin_luma = 1.0f;
+    return sqrtf(lin_luma);
+}
+
+static inline float vk_wcg_sgsr_luma_inv(float u) {
+    if (!(u > 0.0f)) return 0.0f;
+    return u * u;
+}
+
 // Ambient-linked Auto HDR Paper White profiles:
 // - DEFAULT (One UI / Tab S11): [140, 225] nits over normalized brightness [0.08, 0.85].
 // - PROXDR  (OPPO / OnePlus ProXDR): [203, 275] nits over normalized brightness [0.06, 0.85]

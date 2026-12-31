@@ -215,7 +215,7 @@ static inline void vk_bc_set_affinity(uint64_t mask) { vk_bc_set_affinity_tid(0,
 static inline uint64_t vk_bc_capture_fast_mask(int threads) {
     if (plat_cpu_affinity_mode && plat_cpu_role_mask) {
         int m = plat_cpu_affinity_mode();
-        if (m == 4) {
+        if (m == 4 || m == 5) {
             uint64_t x4_mask = plat_cpu_role_mask(3 /* PLAT_CPU_ROLE_GUEST_HOT */);
             if (x4_mask) return x4_mask;
         }

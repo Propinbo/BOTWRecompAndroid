@@ -92,9 +92,17 @@ static inline bool vk_sampler_shared_world3d_ok(const bool *tex_world3d_ok, size
     return true;
 }
 
+// lod_bias_mode: 0 = untouched guest bias, 1 = world-3D ultra sharpen (-0.585),
+// 2 = alpha-tested (uses_discard) anti-shimmer floor (suppress synthetic negative bias, clamp floor to 0.0f while preserving positive guest bias).
 static inline float vk_sampler_apply_lod_bias(float base_bias, uint8_t lod_bias_mode, float max_sampler_lod_bias) {
-    if (!lod_bias_mode) return base_bias;
-    float bias = base_bias - 0.585f;
+    float bias = base_bias;
+    if (lod_bias_mode == 1u) {
+        bias = base_bias - 0.585f;
+    } else if (lod_bias_mode == 2u) {
+        bias = base_bias > 0.0f ? base_bias : 0.0f;
+    } else {
+        return base_bias;
+    }
     if (max_sampler_lod_bias >= 0.0f) {
         if (bias < -max_sampler_lod_bias) bias = -max_sampler_lod_bias;
         if (bias > max_sampler_lod_bias) bias = max_sampler_lod_bias;
